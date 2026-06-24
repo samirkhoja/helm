@@ -85,8 +85,6 @@ function fileNameFromPath(path: string): string {
   return lastSlash >= 0 ? path.slice(lastSlash + 1) : path;
 }
 
-const fileListRefreshIntervalMs = 2000;
-
 /* ── Hook ─────────────────────────────────────────────────────── */
 
 export type PaletteMode = "sessions" | "actions" | "files";
@@ -145,7 +143,6 @@ export function useCommandPalette(options: UseCommandPaletteOptions) {
     }
 
     let cancelled = false;
-    let requestInFlight = false;
     const requestId = fileListRequestIdRef.current + 1;
     fileListRequestIdRef.current = requestId;
 
@@ -162,47 +159,28 @@ export function useCommandPalette(options: UseCommandPaletteOptions) {
       setFilesLoading(true);
     }
 
-    const refreshFileList = (showLoading: boolean) => {
-      if (cancelled || requestInFlight) {
-        return;
-      }
-
-      requestInFlight = true;
-      if (showLoading) {
-        setFilesLoading(true);
-      }
-
-      listWorktreeFiles(activeWorktreeId).then(
-        (files) => {
-          if (cancelled || fileListRequestIdRef.current !== requestId) {
-            return;
-          }
-          filesCacheRef.current = { worktreeId: activeWorktreeId, files };
-          setFileList(files);
-          setFilesLoading(false);
-        },
-        () => {
-          if (cancelled || fileListRequestIdRef.current !== requestId) {
-            return;
-          }
-          if (filesCacheRef.current?.worktreeId !== activeWorktreeId) {
-            setFileList([]);
-          }
-          setFilesLoading(false);
-        },
-      ).finally(() => {
-        requestInFlight = false;
-      });
-    };
-
-    refreshFileList(!cachedFiles);
-    const intervalId = window.setInterval(() => {
-      refreshFileList(false);
-    }, fileListRefreshIntervalMs);
+    void listWorktreeFiles(activeWorktreeId).then(
+      (files) => {
+        if (cancelled || fileListRequestIdRef.current !== requestId) {
+          return;
+        }
+        filesCacheRef.current = { worktreeId: activeWorktreeId, files };
+        setFileList(files);
+        setFilesLoading(false);
+      },
+      () => {
+        if (cancelled || fileListRequestIdRef.current !== requestId) {
+          return;
+        }
+        if (filesCacheRef.current?.worktreeId !== activeWorktreeId) {
+          setFileList([]);
+        }
+        setFilesLoading(false);
+      },
+    );
 
     return () => {
       cancelled = true;
-      window.clearInterval(intervalId);
     };
   }, [open, mode, activeWorktreeId]);
 

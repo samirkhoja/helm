@@ -78,6 +78,12 @@ import {
 } from "./utils/appShell";
 
 const splashLogoPath = "/helm-logo.png";
+const maxShellOutputHistoryChars = 1_000_000;
+
+type ShellOutputHistory = {
+  chunks: string[];
+  chars: number;
+};
 
 interface UIState {
   snapshot: AppSnapshot | null;
@@ -225,9 +231,12 @@ function App() {
   const filesPanelRef = useRef<FilesPanelHandle>(null);
   const fallbackActivationRef = useRef(0);
   const shellRequestRef = useRef(0);
-  const activeShellSessionRef = useRef<number | null>(null);
-  const desiredShellWorktreeIdRef = useRef<number | null>(null);
-  const pendingShellOutputRef = useRef(new Map<number, string[]>());
+  const previousActiveSessionIdRef = useRef<number | null>(null);
+  const shellOutputHistoryRef = useRef(
+    new Map<number, ShellOutputHistory>(),
+  );
+  const shellTerminalHydratedSessionRef = useRef<number | null>(null);
+  const openShellWorktreeIdsRef = useRef(new Set<number>());
   const [shellRailLoading, setShellRailLoading] = useState(false);
   const [shellRailError, setShellRailError] = useState<string | null>(null);
   const [shellPanelSessionIds, setShellPanelSessionIds] = useState<Set<number>>(
@@ -297,23 +306,69 @@ function App() {
     () => new Set(visibleSessions.map((session) => session.id)),
     [visibleSessions],
   );
-  desiredShellWorktreeIdRef.current = shellPanelActive
-    ? (activeWorktree?.id ?? null)
-    : null;
+  const utilityShellSessionIds = useMemo(
+    () =>
+      new Set(
+        sessions
+          .filter((session) => session.role === "utility-shell")
+          .map((session) => session.id),
+      ),
+    [sessions],
+  );
+  const utilityShellSessionByWorktreeId = useMemo(
+    () =>
+      new Map(
+        sessions
+          .filter((session) => session.role === "utility-shell")
+          .map((session) => [session.worktreeId, session]),
+      ),
+    [sessions],
+  );
+  const openShellWorktreeIds = useMemo(() => {
+    const ids = new Set<number>();
+    for (const session of visibleSessions) {
+      if (shellPanelSessionIds.has(session.id)) {
+        ids.add(session.worktreeId);
+      }
+    }
+    return ids;
+  }, [shellPanelSessionIds, visibleSessions]);
+  openShellWorktreeIdsRef.current = openShellWorktreeIds;
 
-  const bufferShellOutput = (sessionId: number, data: string) => {
-    const current = pendingShellOutputRef.current.get(sessionId) ?? [];
-    current.push(data);
-    pendingShellOutputRef.current.set(sessionId, current);
+  const recordShellOutput = (sessionId: number, data: string) => {
+    const retainedData =
+      data.length > maxShellOutputHistoryChars
+        ? data.slice(-maxShellOutputHistoryChars)
+        : data;
+    const history = shellOutputHistoryRef.current.get(sessionId) ?? {
+      chunks: [],
+      chars: 0,
+    };
+
+    history.chunks.push(retainedData);
+    history.chars += retainedData.length;
+    while (
+      history.chars > maxShellOutputHistoryChars &&
+      history.chunks.length > 1
+    ) {
+      history.chars -= history.chunks.shift()?.length ?? 0;
+    }
+    shellOutputHistoryRef.current.set(sessionId, history);
   };
 
-  const flushBufferedShellOutput = (sessionId: number) => {
-    const buffered = pendingShellOutputRef.current.get(sessionId);
-    if (!buffered?.length || !shellTerminalRef.current) {
+  const hydrateShellTerminal = (sessionId: number) => {
+    if (
+      shellTerminalHydratedSessionRef.current === sessionId ||
+      !shellTerminalRef.current
+    ) {
       return;
     }
-    pendingShellOutputRef.current.delete(sessionId);
-    shellTerminalRef.current.writeOutput(sessionId, buffered.join(""));
+
+    const history = shellOutputHistoryRef.current.get(sessionId);
+    if (history?.chunks.length) {
+      shellTerminalRef.current.writeOutput(sessionId, history.chunks.join(""));
+    }
+    shellTerminalHydratedSessionRef.current = sessionId;
   };
 
   const activeSessionLabel = resolvedActiveSession
@@ -442,17 +497,55 @@ function App() {
     [],
   );
 
+  const closeUtilityShellForSession = useCallback(
+    (sessionId: number) => {
+      const session = visibleSessions.find((item) => item.id === sessionId);
+      const shellSession = session
+        ? (utilityShellSessionByWorktreeId.get(session.worktreeId) ?? null)
+        : null;
+      if (!session || !shellSession) {
+        return;
+      }
+
+      const shellStillOpenForWorktree = visibleSessions.some(
+        (item) =>
+          item.id !== sessionId &&
+          item.worktreeId === session.worktreeId &&
+          shellPanelSessionIds.has(item.id),
+      );
+      if (shellStillOpenForWorktree) {
+        return;
+      }
+
+      shellOutputHistoryRef.current.delete(shellSession.id);
+      if (shellTerminalHydratedSessionRef.current === shellSession.id) {
+        shellTerminalHydratedSessionRef.current = null;
+      }
+      void killSession(shellSession.id)
+        .then((nextSnapshot) => {
+          dispatch({ type: "setSnapshot", snapshot: nextSnapshot });
+        })
+        .catch((error) => {
+          handleError(error);
+        });
+    },
+    [shellPanelSessionIds, utilityShellSessionByWorktreeId, visibleSessions],
+  );
+
   const closeActiveUtilityPanel = useCallback(async () => {
     const closingShellPanel =
       activeSessionId > 0 &&
       paneLayout.diffPanelOpen &&
       paneLayout.utilityPanelTab === "shell";
-    if (closingShellPanel) {
+    const didClose = await fileEditorShell.closeUtilityPanel();
+    if (didClose && closingShellPanel) {
       setShellPanelOpenForSession(activeSessionId, false);
+      closeUtilityShellForSession(activeSessionId);
     }
-    return await fileEditorShell.closeUtilityPanel();
+    return didClose;
   }, [
     activeSessionId,
+    closeUtilityShellForSession,
     fileEditorShell,
     paneLayout.diffPanelOpen,
     paneLayout.utilityPanelTab,
@@ -465,10 +558,14 @@ function App() {
     }
 
     if (activeSessionShellPanelOpen) {
-      setShellPanelOpenForSession(activeSessionId, false);
       if (paneLayout.diffPanelOpen && paneLayout.utilityPanelTab === "shell") {
-        return await fileEditorShell.closeUtilityPanel();
+        const didClose = await fileEditorShell.closeUtilityPanel();
+        if (!didClose) {
+          return false;
+        }
       }
+      setShellPanelOpenForSession(activeSessionId, false);
+      closeUtilityShellForSession(activeSessionId);
       return true;
     }
 
@@ -480,6 +577,7 @@ function App() {
   }, [
     activeSessionId,
     activeSessionShellPanelOpen,
+    closeUtilityShellForSession,
     fileEditorShell,
     paneLayout.diffPanelOpen,
     paneLayout.utilityPanelTab,
@@ -491,10 +589,19 @@ function App() {
       const didToggle = await fileEditorShell.toggleUtilityPanel(tab);
       if (didToggle && activeSessionId) {
         setShellPanelOpenForSession(activeSessionId, false);
+        if (activeSessionShellPanelOpen) {
+          closeUtilityShellForSession(activeSessionId);
+        }
       }
       return didToggle;
     },
-    [activeSessionId, fileEditorShell, setShellPanelOpenForSession],
+    [
+      activeSessionId,
+      activeSessionShellPanelOpen,
+      closeUtilityShellForSession,
+      fileEditorShell,
+      setShellPanelOpenForSession,
+    ],
   );
 
   useWailsEvent<[SessionOutputEvent]>("session:output", (payload) => {
@@ -503,16 +610,24 @@ function App() {
       sessionActivity.handleSessionOutput(payload);
       return;
     }
-    if (payload.sessionId === activeUtilityShellSession?.id) {
+    const isActiveUtilityShell =
+      payload.sessionId === activeUtilityShellSession?.id;
+    if (isActiveUtilityShell && shellPanelActive) {
+      const wasHydrated =
+        shellTerminalHydratedSessionRef.current === payload.sessionId;
+      recordShellOutput(payload.sessionId, payload.data);
+
       if (shellTerminalRef.current) {
+        if (!wasHydrated) {
+          hydrateShellTerminal(payload.sessionId);
+          return;
+        }
         shellTerminalRef.current.writeOutput(payload.sessionId, payload.data);
-      } else {
-        bufferShellOutput(payload.sessionId, payload.data);
       }
       return;
     }
     if (shellPanelActive && shellRailLoading) {
-      bufferShellOutput(payload.sessionId, payload.data);
+      recordShellOutput(payload.sessionId, payload.data);
     }
   });
 
@@ -598,6 +713,40 @@ function App() {
   }, [visibleSessionIds]);
 
   useEffect(() => {
+    const previousSessionId = previousActiveSessionIdRef.current;
+    previousActiveSessionIdRef.current = activeSessionId || null;
+    if (
+      !previousSessionId ||
+      previousSessionId === activeSessionId ||
+      !shellPanelSessionIds.has(previousSessionId)
+    ) {
+      return;
+    }
+
+    setShellPanelOpenForSession(previousSessionId, false);
+    closeUtilityShellForSession(previousSessionId);
+  }, [
+    activeSessionId,
+    closeUtilityShellForSession,
+    setShellPanelOpenForSession,
+    shellPanelSessionIds,
+  ]);
+
+  useEffect(() => {
+    for (const sessionId of shellOutputHistoryRef.current.keys()) {
+      if (!utilityShellSessionIds.has(sessionId)) {
+        shellOutputHistoryRef.current.delete(sessionId);
+      }
+    }
+    if (
+      shellTerminalHydratedSessionRef.current &&
+      !utilityShellSessionIds.has(shellTerminalHydratedSessionRef.current)
+    ) {
+      shellTerminalHydratedSessionRef.current = null;
+    }
+  }, [utilityShellSessionIds]);
+
+  useEffect(() => {
     if (!activeSessionId) {
       if (paneLayout.diffPanelOpen && paneLayout.utilityPanelTab === "shell") {
         paneLayout.closeUtilityPanel();
@@ -624,45 +773,18 @@ function App() {
 
   useEffect(() => {
     if (shellPanelActive && activeUtilityShellSession) {
-      const staleShellSessionId = activeShellSessionRef.current;
-      activeShellSessionRef.current = activeUtilityShellSession.id;
       setShellRailLoading(false);
       setShellRailError(null);
-      if (
-        staleShellSessionId &&
-        staleShellSessionId !== activeUtilityShellSession.id
-      ) {
-        void killSession(staleShellSessionId)
-          .then((nextSnapshot) => {
-            dispatch({ type: "setSnapshot", snapshot: nextSnapshot });
-          })
-          .catch((error) => {
-            handleError(error);
-          });
-      }
       return;
     }
 
-    const staleShellSessionId = activeShellSessionRef.current;
-    activeShellSessionRef.current = null;
     setShellRailLoading(false);
     setShellRailError(null);
-    if (!staleShellSessionId) {
-      return;
-    }
-
-    void killSession(staleShellSessionId)
-      .then((nextSnapshot) => {
-        dispatch({ type: "setSnapshot", snapshot: nextSnapshot });
-      })
-      .catch((error) => {
-        handleError(error);
-      });
   }, [activeUtilityShellSession, shellPanelActive]);
 
   useEffect(() => {
     if (!shellPanelActive) {
-      pendingShellOutputRef.current.clear();
+      shellTerminalHydratedSessionRef.current = null;
       return;
     }
     if (!activeUtilityShellSession) {
@@ -670,7 +792,7 @@ function App() {
     }
 
     const frame = window.requestAnimationFrame(() => {
-      flushBufferedShellOutput(activeUtilityShellSession.id);
+      hydrateShellTerminal(activeUtilityShellSession.id);
     });
     return () => {
       window.cancelAnimationFrame(frame);
@@ -698,7 +820,6 @@ function App() {
 
     const requestId = shellRequestRef.current + 1;
     shellRequestRef.current = requestId;
-    pendingShellOutputRef.current.clear();
     setShellRailLoading(true);
     setShellRailError(null);
 
@@ -711,14 +832,16 @@ function App() {
         const requestStillActive = shellRequestRef.current === requestId;
 
         if (!requestStillActive) {
-          if (
-            ensuredShellSession &&
-            desiredShellWorktreeIdRef.current !== activeWorktree.id
-          ) {
+          if (!ensuredShellSession) {
+            return;
+          }
+          if (!openShellWorktreeIdsRef.current.has(activeWorktree.id)) {
             void killSession(ensuredShellSession.id).catch((error) => {
               handleError(error);
             });
+            return;
           }
+          dispatch({ type: "setSnapshot", snapshot: nextSnapshot });
           return;
         }
 

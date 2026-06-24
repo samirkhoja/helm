@@ -400,21 +400,7 @@ export function useDiffPanel(options: UseDiffPanelOptions) {
     }
 
     void loadWorktreeDiff(activeWorktreeId, true);
-
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== "visible") {
-        return;
-      }
-      void loadWorktreeDiff(activeWorktreeId, false);
-      if (mode === "history") {
-        void loadCommitHistory(activeWorktreeId, true);
-      }
-    }, 8000);
-
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [activeWorktreeId, enabled, mode]);
+  }, [activeWorktreeId, enabled]);
 
   useEffect(() => {
     if (!enabled || !activeWorktreeId || !diffState.data?.isGitRepo || mode !== "history") {

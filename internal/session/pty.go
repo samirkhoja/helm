@@ -137,10 +137,23 @@ func (h *ptyHandle) readLoop() {
 func (h *ptyHandle) outputLoop() {
 	defer close(h.outputDone)
 
-	ticker := time.NewTicker(h.flushInterval)
-	defer ticker.Stop()
-
 	var pending bytes.Buffer
+	var flushTimer *time.Timer
+	var flushTimerC <-chan time.Time
+
+	stopFlushTimer := func() {
+		if flushTimer == nil {
+			return
+		}
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
+			}
+		}
+		flushTimer = nil
+		flushTimerC = nil
+	}
 	flush := func() {
 		if pending.Len() == 0 {
 			return
@@ -150,7 +163,20 @@ func (h *ptyHandle) outputLoop() {
 			Data:      pending.String(),
 		})
 		pending.Reset()
+		stopFlushTimer()
 	}
+	scheduleFlush := func() {
+		if flushTimer != nil {
+			return
+		}
+		if h.flushInterval <= 0 {
+			flush()
+			return
+		}
+		flushTimer = time.NewTimer(h.flushInterval)
+		flushTimerC = flushTimer.C
+	}
+	defer stopFlushTimer()
 
 	for {
 		select {
@@ -162,8 +188,12 @@ func (h *ptyHandle) outputLoop() {
 			_, _ = pending.Write(chunk)
 			if pending.Len() >= h.flushBytes {
 				flush()
+			} else {
+				scheduleFlush()
 			}
-		case <-ticker.C:
+		case <-flushTimerC:
+			flushTimer = nil
+			flushTimerC = nil
 			flush()
 		}
 	}

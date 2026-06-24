@@ -6,7 +6,6 @@ import (
 	"os"
 
 	"helm-wails/internal/peer"
-	"helm-wails/internal/session"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -25,21 +24,6 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) > 1 && os.Args[1] == "session-launch" {
-		cli := session.LaunchCLI{}
-		if err := cli.Run(os.Args[2:]); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "session-watch" {
-		cli := session.SessionWatchCLI{}
-		if err := cli.Run(os.Args[2:]); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-
 	app, err := NewApp()
 	if err != nil {
 		log.Fatal(err)

@@ -699,6 +699,7 @@ func TestManagerEnsureWorktreeShellSessionIsEphemeralAndCleanedUp(t *testing.T) 
 	if primarySession.Role != SessionRolePrimary {
 		t.Fatalf("primary session role = %q, want %q", primarySession.Role, SessionRolePrimary)
 	}
+	manager.awaitSessionStorage(primarySession.ID)
 
 	snapshot, err = manager.EnsureWorktreeShellSession(worktree.ID)
 	if err != nil {

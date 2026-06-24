@@ -16,7 +16,7 @@ import (
 
 const (
 	peerHeartbeatInterval  = 5 * time.Second
-	peerPollInterval       = 1 * time.Second
+	peerPollInterval       = peerHeartbeatInterval
 	peerExpiryWindow       = persist.PeerLiveWindow
 	peerRecentMessageLimit = 50
 )
@@ -64,6 +64,7 @@ type peerRuntime struct {
 	lastDigest     string
 	stopCh         chan struct{}
 	doneCh         chan struct{}
+	wakeCh         chan struct{}
 }
 
 func newPeerRuntime(store persist.Store, support *peer.SupportManager, writeFunc func(int, string) error, onChange func()) *peerRuntime {
@@ -82,6 +83,7 @@ func newPeerRuntime(store persist.Store, support *peer.SupportManager, writeFunc
 		localByPeerID:  map[string]*localPeerState{},
 		stopCh:         make(chan struct{}),
 		doneCh:         make(chan struct{}),
+		wakeCh:         make(chan struct{}, 1),
 	}
 }
 
@@ -251,6 +253,7 @@ func (r *peerRuntime) registerSession(sessionID int, launch *peerLaunchState, wo
 	r.localByPeerID[state.PeerID] = state
 	r.snapshotValid = false
 	r.mu.Unlock()
+	r.wake()
 	return nil
 }
 
@@ -269,12 +272,14 @@ func (r *peerRuntime) unregisterSession(sessionID int, reason string) {
 	r.mu.Unlock()
 
 	if state == nil {
+		r.wake()
 		return
 	}
 
 	_ = r.store.FailPeerMessages(state.PeerID, time.Now(), reason)
 	_ = r.store.RemovePeerRegistration(state.PeerID)
 	r.removePeerTokenFile(state.PeerID)
+	r.wake()
 }
 
 func (r *peerRuntime) invalidateSnapshot() {
@@ -412,36 +417,79 @@ func (r *peerRuntime) buildSnapshot() PeerStateDTO {
 func (r *peerRuntime) watchLoop() {
 	defer close(r.doneCh)
 
-	ticker := time.NewTicker(peerPollInterval)
-	defer ticker.Stop()
+	var ticker *time.Ticker
+	var tickerC <-chan time.Time
 
-	lastHeartbeatAt := time.Now().Add(-peerHeartbeatInterval)
-	r.refreshSnapshot(false)
+	stopTicker := func() {
+		if ticker == nil {
+			return
+		}
+		ticker.Stop()
+		ticker = nil
+		tickerC = nil
+	}
+	defer stopTicker()
+
+	refreshActivity := func() {
+		if r.hasLocalPeers() {
+			if ticker != nil {
+				return
+			}
+			r.tick()
+			ticker = time.NewTicker(peerPollInterval)
+			tickerC = ticker.C
+			return
+		}
+
+		stopTicker()
+		r.refreshSnapshot(true)
+	}
 
 	for {
 		select {
 		case <-r.stopCh:
 			return
-		case <-ticker.C:
-			lastHeartbeatAt = r.tick(lastHeartbeatAt)
+		case <-r.wakeCh:
+			refreshActivity()
+		case <-tickerC:
+			if !r.hasLocalPeers() {
+				refreshActivity()
+				continue
+			}
+			r.tick()
 		}
 	}
 }
 
-func (r *peerRuntime) tick(lastHeartbeatAt time.Time) time.Time {
+func (r *peerRuntime) wake() {
 	if r == nil {
-		return lastHeartbeatAt
+		return
+	}
+	select {
+	case r.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (r *peerRuntime) hasLocalPeers() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.localByPeerID) > 0
+}
+
+func (r *peerRuntime) tick() {
+	if r == nil {
+		return
 	}
 
 	now := time.Now()
-	if now.Sub(lastHeartbeatAt) >= peerHeartbeatInterval {
-		_ = r.heartbeat(now)
-		_ = r.store.ExpireStalePeers(now.Add(-peerExpiryWindow), now, "peer session is offline")
-		lastHeartbeatAt = now
-	}
+	_ = r.heartbeat(now)
+	_ = r.store.ExpireStalePeers(now.Add(-peerExpiryWindow), now, "peer session is offline")
 	_ = r.deliverQueued(now)
 	_, _ = r.refreshSnapshot(true)
-	return lastHeartbeatAt
 }
 
 func (r *peerRuntime) heartbeat(now time.Time) error {

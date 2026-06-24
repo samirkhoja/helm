@@ -156,7 +156,7 @@ func TestShellAdapterDefinitionsUseResolvedEnvDiffForDirectMatch(t *testing.T) {
 	}
 }
 
-func TestShellCommandInvocationsUseManagedLaunchHelper(t *testing.T) {
+func TestShellCommandInvocationsRunAdaptersDirectly(t *testing.T) {
 	t.Parallel()
 
 	definition := shellAdapterDefinition{
@@ -167,24 +167,19 @@ func TestShellCommandInvocationsUseManagedLaunchHelper(t *testing.T) {
 		},
 	}
 
-	bourne := bourneCommandInvocation(definition, true)
-	if !strings.Contains(bourne, "helm session-launch --") {
-		t.Fatalf("bourne invocation = %q, want managed launch helper", bourne)
+	bourne := bourneCommandInvocation(definition)
+	if strings.Contains(bourne, "session-launch") {
+		t.Fatalf("bourne invocation = %q, want direct adapter command", bourne)
 	}
 
-	fish := fishCommandInvocation(definition, true)
-	if !strings.Contains(fish, "helm session-launch --") {
-		t.Fatalf("fish invocation = %q, want managed launch helper", fish)
+	fish := fishCommandInvocation(definition)
+	if strings.Contains(fish, "session-launch") {
+		t.Fatalf("fish invocation = %q, want direct adapter command", fish)
 	}
 
-	quoted := shellQuotedCommand(definition, true)
-	if !strings.Contains(quoted, "helm session-launch --") {
-		t.Fatalf("quoted command = %q, want managed launch helper", quoted)
-	}
-
-	fallback := shellQuotedCommand(definition, false)
-	if strings.Contains(fallback, "helm session-launch --") {
-		t.Fatalf("fallback quoted command = %q, want direct invocation without managed launch helper", fallback)
+	quoted := shellQuotedCommand(definition)
+	if strings.Contains(quoted, "session-launch") {
+		t.Fatalf("quoted command = %q, want direct adapter command", quoted)
 	}
 }
 
@@ -213,7 +208,7 @@ func TestRenderBashIntegrationPreservesExistingHooks(t *testing.T) {
 		"existing_prompt() { :; }",
 		"PROMPT_COMMAND=(existing_prompt)",
 		"trap 'printf previous >/dev/null' DEBUG",
-		renderBashIntegration(definitions, "shell", "", false),
+		renderBashIntegration(definitions, "shell", ""),
 		"",
 	}, "\n")
 	if err := os.WriteFile(scriptPath, []byte(rcfile), 0o644); err != nil {

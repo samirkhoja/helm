@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { listWorktreeEntries } from "../backend";
 import type { FileDirectoryState } from "./filesPanelTypes";
@@ -23,6 +23,11 @@ function hasPathValue(path: string, list: string[]) {
 type UseFileBrowserTreeOptions = {
   activeWorktreeId: number | null;
   enabled: boolean;
+};
+
+type LoadDirectoryOptions = {
+  force?: boolean;
+  showLoading?: boolean;
 };
 
 export function useFileBrowserTree(options: UseFileBrowserTreeOptions) {
@@ -55,73 +60,86 @@ export function useFileBrowserTree(options: UseFileBrowserTreeOptions) {
     setExpandedDirectoryPaths([]);
   }, [activeWorktreeId]);
 
-  const loadDirectory = async (path: string) => {
-    if (!activeWorktreeId) {
-      return;
-    }
-
-    const directoryKey = normalizeDirectoryKey(path);
-    const worktreeId = activeWorktreeId;
-    const existing = directoryStatesRef.current[directoryKey];
-    if (existing?.loaded || pendingDirectoryLoadsRef.current.has(directoryKey)) {
-      return;
-    }
-
-    pendingDirectoryLoadsRef.current.add(directoryKey);
-
-    setDirectoryStates((current) => ({
-      ...current,
-      [directoryKey]: {
-        error: null,
-        items: current[directoryKey]?.items ?? [],
-        loaded: false,
-        loading: true,
-      },
-    }));
-
-    try {
-      const items = await listWorktreeEntries(
-        worktreeId,
-        directoryKey === rootDirectoryKey ? "" : directoryKey,
-      );
-      if (currentWorktreeIdRef.current !== worktreeId) {
+  const loadDirectory = useCallback(
+    async (path: string, loadOptions: LoadDirectoryOptions = {}) => {
+      if (!activeWorktreeId) {
         return;
       }
 
-      setDirectoryStates((current) => ({
-        ...current,
-        [directoryKey]: {
-          error: null,
-          items,
-          loaded: true,
-          loading: false,
-        },
-      }));
-    } catch (error) {
-      if (currentWorktreeIdRef.current !== worktreeId) {
+      const force = loadOptions.force ?? false;
+      const showLoading = loadOptions.showLoading ?? true;
+      const directoryKey = normalizeDirectoryKey(path);
+      const worktreeId = activeWorktreeId;
+      const existing = directoryStatesRef.current[directoryKey];
+      if (
+        (!force && existing?.loaded) ||
+        pendingDirectoryLoadsRef.current.has(directoryKey)
+      ) {
         return;
       }
 
-      setDirectoryStates((current) => ({
-        ...current,
-        [directoryKey]: {
-          error: String(error),
-          items: current[directoryKey]?.items ?? [],
-          loaded: false,
-          loading: false,
-        },
-      }));
-    } finally {
-      pendingDirectoryLoadsRef.current.delete(directoryKey);
-    }
-  };
+      pendingDirectoryLoadsRef.current.add(directoryKey);
+
+      if (showLoading || !existing?.loaded) {
+        setDirectoryStates((current) => ({
+          ...current,
+          [directoryKey]: {
+            error: null,
+            items: current[directoryKey]?.items ?? [],
+            loaded: false,
+            loading: true,
+          },
+        }));
+      }
+
+      try {
+        const items = await listWorktreeEntries(
+          worktreeId,
+          directoryKey === rootDirectoryKey ? "" : directoryKey,
+        );
+        if (currentWorktreeIdRef.current !== worktreeId) {
+          return;
+        }
+
+        setDirectoryStates((current) => ({
+          ...current,
+          [directoryKey]: {
+            error: null,
+            items,
+            loaded: true,
+            loading: false,
+          },
+        }));
+      } catch (error) {
+        if (currentWorktreeIdRef.current !== worktreeId) {
+          return;
+        }
+
+        setDirectoryStates((current) => ({
+          ...current,
+          [directoryKey]: {
+            error: String(error),
+            items: current[directoryKey]?.items ?? [],
+            loaded: false,
+            loading: false,
+          },
+        }));
+      } finally {
+        pendingDirectoryLoadsRef.current.delete(directoryKey);
+      }
+    },
+    [activeWorktreeId],
+  );
 
   useEffect(() => {
     if (!enabled || !activeWorktreeId) {
       return;
     }
-    void loadDirectory(rootDirectoryKey);
-  }, [activeWorktreeId, enabled]);
+    void loadDirectory(rootDirectoryKey, {
+      force: true,
+      showLoading: false,
+    });
+  }, [activeWorktreeId, enabled, loadDirectory]);
 
   const toggleDirectory = (path: string) => {
     const directoryKey = normalizeDirectoryKey(path);
@@ -134,7 +152,10 @@ export function useFileBrowserTree(options: UseFileBrowserTreeOptions) {
     );
 
     if (!isExpanded) {
-      void loadDirectory(directoryKey);
+      void loadDirectory(directoryKey, {
+        force: true,
+        showLoading: false,
+      });
     }
   };
 

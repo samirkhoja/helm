@@ -36,7 +36,6 @@ type shellLaunchPlan struct {
 	SupportDir        string
 	ManualBootCommand string
 	ModeTracking      bool
-	UseManagedLaunch  bool
 }
 
 type shellAdapterCacheKey struct {
@@ -89,12 +88,10 @@ func (m *Manager) prepareShellBackedLaunch(
 		requestedSpec.Args = append([]string(nil), requestedDef.Args...)
 	}
 
-	useManagedLaunch := m.peerRuntime != nil
 	plan := shellLaunchPlan{
-		ShellSpec:        shellSpec,
-		RequestedSpec:    requestedSpec,
-		PeerLaunch:       peerLaunch,
-		UseManagedLaunch: useManagedLaunch,
+		ShellSpec:     shellSpec,
+		RequestedSpec: requestedSpec,
+		PeerLaunch:    peerLaunch,
 	}
 
 	if requestedAgentID != "shell" {
@@ -104,14 +101,7 @@ func (m *Manager) prepareShellBackedLaunch(
 		}
 		plan.ManualBootCommand = shellQuotedCommand(
 			m.restoreBootDefinition(requestedDef, requestedAgentID, restoreSession),
-			useManagedLaunch,
 		)
-	}
-
-	if useManagedLaunch {
-		plan.ShellSpec.Env = mergeLaunchEnv(plan.ShellSpec.Env, map[string]string{
-			"HELM_APP_PID": strconv.Itoa(os.Getpid()),
-		})
 	}
 
 	switch filepath.Base(shellSpec.Command) {
@@ -292,7 +282,7 @@ func configureZshShellLaunch(plan *shellLaunchPlan, definitions map[string]shell
 	}
 
 	helmPath := filepath.Join(supportDir, "helm.zsh")
-	if err := os.WriteFile(helmPath, []byte(renderZshIntegration(definitions, requestedAgentID, plan.ManualBootCommand, plan.UseManagedLaunch)), 0o644); err != nil {
+	if err := os.WriteFile(helmPath, []byte(renderZshIntegration(definitions, requestedAgentID, plan.ManualBootCommand)), 0o644); err != nil {
 		_ = os.RemoveAll(supportDir)
 		return err
 	}
@@ -382,7 +372,7 @@ func configureBashShellLaunch(plan *shellLaunchPlan, definitions map[string]shel
 	bashrcPath := filepath.Join(supportDir, "bashrc")
 	content := strings.Join([]string{
 		`[[ -r "$HOME/.bashrc" ]] && source "$HOME/.bashrc"`,
-		renderBashIntegration(definitions, requestedAgentID, plan.ManualBootCommand, plan.UseManagedLaunch),
+		renderBashIntegration(definitions, requestedAgentID, plan.ManualBootCommand),
 		"",
 	}, "\n")
 	if err := os.WriteFile(bashrcPath, []byte(content), 0o644); err != nil {
@@ -406,7 +396,7 @@ func configureFishShellLaunch(plan *shellLaunchPlan, definitions map[string]shel
 	}
 
 	helmPath := filepath.Join(supportDir, "helm.fish")
-	if err := os.WriteFile(helmPath, []byte(renderFishIntegration(definitions, requestedAgentID, plan.ManualBootCommand, plan.UseManagedLaunch)), 0o644); err != nil {
+	if err := os.WriteFile(helmPath, []byte(renderFishIntegration(definitions, requestedAgentID, plan.ManualBootCommand)), 0o644); err != nil {
 		_ = os.RemoveAll(supportDir)
 		return err
 	}
@@ -420,14 +410,14 @@ func configureFishShellLaunch(plan *shellLaunchPlan, definitions map[string]shel
 	return nil
 }
 
-func renderZshIntegration(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string, useManagedLaunch bool) string {
+func renderZshIntegration(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string) string {
 	lines := []string{
 		"__helm_emit_mode() {",
 		`  printf '\033]%s;adapter=%s\007' "$HELM_SESSION_OSC_ID" "$1"`,
 		"}",
 		"",
 	}
-	lines = append(lines, renderBourneAdapterFunctions(definitions, requestedAgentID, manualBootCommand, useManagedLaunch)...)
+	lines = append(lines, renderBourneAdapterFunctions(definitions, requestedAgentID, manualBootCommand)...)
 	lines = append(lines,
 		"__helm_match_path_adapter() {",
 		`  case "$1" in`,
@@ -468,14 +458,14 @@ func renderZshIntegration(definitions map[string]shellAdapterDefinition, request
 	return strings.Join(lines, "\n")
 }
 
-func renderBashIntegration(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string, useManagedLaunch bool) string {
+func renderBashIntegration(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string) string {
 	lines := []string{
 		"__helm_emit_mode() {",
 		`  printf '\033]%s;adapter=%s\007' "$HELM_SESSION_OSC_ID" "$1"`,
 		"}",
 		"",
 	}
-	lines = append(lines, renderBourneAdapterFunctions(definitions, requestedAgentID, manualBootCommand, useManagedLaunch)...)
+	lines = append(lines, renderBourneAdapterFunctions(definitions, requestedAgentID, manualBootCommand)...)
 	lines = append(lines,
 		"__helm_match_path_adapter() {",
 		`  case "$1" in`,
@@ -564,14 +554,14 @@ func renderBashIntegration(definitions map[string]shellAdapterDefinition, reques
 	return strings.Join(lines, "\n")
 }
 
-func renderFishIntegration(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string, useManagedLaunch bool) string {
+func renderFishIntegration(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string) string {
 	lines := []string{
 		"function __helm_emit_mode",
 		`  printf '\e]%s;adapter=%s\a' "$HELM_SESSION_OSC_ID" "$argv[1]"`,
 		"end",
 		"",
 	}
-	lines = append(lines, renderFishAdapterFunctions(definitions, requestedAgentID, manualBootCommand, useManagedLaunch)...)
+	lines = append(lines, renderFishAdapterFunctions(definitions, requestedAgentID, manualBootCommand)...)
 	lines = append(lines,
 		"function __helm_match_path_adapter",
 		"  switch $argv[1]",
@@ -612,7 +602,7 @@ func renderFishIntegration(definitions map[string]shellAdapterDefinition, reques
 	return strings.Join(lines, "\n")
 }
 
-func renderBourneAdapterFunctions(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string, useManagedLaunch bool) []string {
+func renderBourneAdapterFunctions(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string) []string {
 	items := orderedDefinitions(definitions)
 	lines := []string{}
 	for _, def := range items {
@@ -622,7 +612,7 @@ func renderBourneAdapterFunctions(definitions map[string]shellAdapterDefinition,
 		}
 		lines = append(lines,
 			fmt.Sprintf("%s() {", def.LaunchFunc),
-			fmt.Sprintf("  %s", bourneCommandInvocation(def, useManagedLaunch)),
+			fmt.Sprintf("  %s", bourneCommandInvocation(def)),
 			"}",
 			fmt.Sprintf("%s() {", def.WrapFunc),
 			fmt.Sprintf("  __helm_emit_mode %s", shellSingleQuote(def.ID)),
@@ -639,7 +629,7 @@ func renderBourneAdapterFunctions(definitions map[string]shellAdapterDefinition,
 	return lines
 }
 
-func renderFishAdapterFunctions(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string, useManagedLaunch bool) []string {
+func renderFishAdapterFunctions(definitions map[string]shellAdapterDefinition, requestedAgentID string, manualBootCommand string) []string {
 	items := orderedDefinitions(definitions)
 	lines := []string{}
 	for _, def := range items {
@@ -649,7 +639,7 @@ func renderFishAdapterFunctions(definitions map[string]shellAdapterDefinition, r
 		}
 		lines = append(lines,
 			fmt.Sprintf("function %s", def.LaunchFunc),
-			fmt.Sprintf("  %s", fishCommandInvocation(def, useManagedLaunch)),
+			fmt.Sprintf("  %s", fishCommandInvocation(def)),
 			"end",
 			fmt.Sprintf("function %s", def.WrapperName),
 			fmt.Sprintf("  __helm_emit_mode %s", def.ID),
@@ -837,23 +827,23 @@ func fishSingleQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `\'`) + "'"
 }
 
-func bourneCommandInvocation(def shellAdapterDefinition, useManagedLaunch bool) string {
-	parts := quotedShellCommandParts(def, useManagedLaunch, shellSingleQuote)
+func bourneCommandInvocation(def shellAdapterDefinition) string {
+	parts := quotedShellCommandParts(def, shellSingleQuote)
 	parts = append(parts, `"$@"`)
 	return strings.Join(parts, " ")
 }
 
-func fishCommandInvocation(def shellAdapterDefinition, useManagedLaunch bool) string {
-	parts := quotedShellCommandParts(def, useManagedLaunch, fishSingleQuote)
+func fishCommandInvocation(def shellAdapterDefinition) string {
+	parts := quotedShellCommandParts(def, fishSingleQuote)
 	parts = append(parts, "$argv")
 	return strings.Join(parts, " ")
 }
 
-func shellQuotedCommand(def shellAdapterDefinition, useManagedLaunch bool) string {
-	return strings.Join(quotedShellCommandParts(def, useManagedLaunch, shellSingleQuote), " ")
+func shellQuotedCommand(def shellAdapterDefinition) string {
+	return strings.Join(quotedShellCommandParts(def, shellSingleQuote), " ")
 }
 
-func quotedShellCommandParts(def shellAdapterDefinition, useManagedLaunch bool, quote func(string) string) []string {
+func quotedShellCommandParts(def shellAdapterDefinition, quote func(string) string) []string {
 	parts := make([]string, 0, len(def.Env)+len(def.Args)+6)
 	envKeys := make([]string, 0, len(def.Env))
 	for key := range def.Env {
@@ -865,9 +855,6 @@ func quotedShellCommandParts(def shellAdapterDefinition, useManagedLaunch bool, 
 		for _, key := range envKeys {
 			parts = append(parts, key+"="+quote(def.Env[key]))
 		}
-	}
-	if useManagedLaunch {
-		parts = append(parts, "helm", "session-launch", "--")
 	}
 	parts = append(parts, quote(def.Command))
 	for _, arg := range def.Args {

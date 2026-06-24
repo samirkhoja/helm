@@ -6,12 +6,82 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"helm-wails/internal/peer"
 	persist "helm-wails/internal/state"
 )
+
+type peerPollingStore struct {
+	persist.Store
+
+	mu                 sync.Mutex
+	queuedCalls        int
+	registrationCalls  int
+	recentMessageCalls int
+}
+
+func (s *peerPollingStore) ListQueuedPeerMessagesForRuntime(runtimeInstanceID string, limit int) ([]persist.PeerMessageRecord, error) {
+	s.mu.Lock()
+	s.queuedCalls++
+	s.mu.Unlock()
+	return s.Store.ListQueuedPeerMessagesForRuntime(runtimeInstanceID, limit)
+}
+
+func (s *peerPollingStore) ListPeerRegistrations(filter persist.PeerListFilter) ([]persist.PeerRegistrationRecord, error) {
+	s.mu.Lock()
+	s.registrationCalls++
+	s.mu.Unlock()
+	return s.Store.ListPeerRegistrations(filter)
+}
+
+func (s *peerPollingStore) ListRecentPeerMessages(limit int) ([]persist.PeerMessageRecord, error) {
+	s.mu.Lock()
+	s.recentMessageCalls++
+	s.mu.Unlock()
+	return s.Store.ListRecentPeerMessages(limit)
+}
+
+func (s *peerPollingStore) pollCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.queuedCalls + s.registrationCalls + s.recentMessageCalls
+}
+
+func TestPeerRuntimeSleepsUntilAPeerSessionRegisters(t *testing.T) {
+	baseStore, err := persist.OpenSQLiteStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = baseStore.Close()
+	})
+
+	store := &peerPollingStore{Store: baseStore}
+	runtime := newPeerRuntime(store, nil, func(int, string) error { return nil }, nil)
+	runtime.start()
+	t.Cleanup(runtime.stop)
+
+	time.Sleep(25 * time.Millisecond)
+	if got := store.pollCalls(); got != 0 {
+		t.Fatalf("idle peer polls = %d, want 0", got)
+	}
+
+	if err := runtime.registerSession(1, &peerLaunchState{PeerID: "peer-1", Token: "token"}, "/tmp/repo", "repo-key", "codex", "codex", "Peer", "Peer"); err != nil {
+		t.Fatalf("registerSession() error = %v", err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if store.pollCalls() > 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("peer runtime did not start polling after session registration")
+}
 
 func TestPeerRuntimeDeliverQueuedWritesInterruptAndDedupes(t *testing.T) {
 	t.Parallel()
