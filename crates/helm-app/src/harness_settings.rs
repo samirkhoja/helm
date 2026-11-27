@@ -3,8 +3,9 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use helm_harness::{
@@ -13,10 +14,15 @@ use helm_harness::{
 
 use crate::app_state::{self, AppState, data_dir};
 use crate::items::{self, icon};
+use crate::login_terminal::LoginRequest;
 use crate::theme::palette;
 
 pub enum SettingsEvent {
     Close,
+    /// Open the sign-in terminal.
+    Login(LoginRequest),
+    /// A key was saved for this harness; threads waiting on it can retry.
+    KeySaved(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +35,11 @@ pub struct HarnessSettings {
     pub tab: SettingsTab,
     search: Entity<InputState>,
     query: String,
+    /// The harness whose API key is being entered, and the field.
+    key_for: Option<String>,
+    key_input: Entity<InputState>,
+    /// A problem to show on one harness's card.
+    problem: Option<(String, String)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -50,6 +61,9 @@ impl HarnessSettings {
             tab: SettingsTab::Yours,
             search,
             query: String::new(),
+            key_for: None,
+            key_input: items::api_key_input(window, cx),
+            problem: None,
             _subscriptions: subscriptions,
         }
     }
@@ -109,7 +123,7 @@ impl HarnessSettings {
         let state = AppState::global(cx);
         let id = harness.id.clone();
         let is_default = state.is_default(&id);
-        let installing = state.installing.contains(&id);
+        let installing = state.is_installing(&id);
         let install_error = state.install_errors.get(&id).cloned();
         let availability = state.availability(&id).cloned();
         let runs = state.env().and_then(|env| {
@@ -235,7 +249,158 @@ impl HarnessSettings {
                         .child(hint),
                 )
             })
+            .children(self.render_sign_in_row(harness, cx))
             .into_any_element()
+    }
+
+    /// Signing in to a harness from here: its login command in Helm's
+    /// terminal, and its API key in the Keychain.
+    fn render_sign_in_row(&self, harness: &Harness, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let variable = harness.api_key_env.clone();
+        let login = AppState::global(cx).login_command(harness);
+        if login.is_none() && variable.is_none() {
+            return None;
+        }
+        let id = harness.id.clone();
+        let saved = variable.as_ref().is_some_and(|variable| {
+            AppState::global(cx)
+                .api_key_variables(&id)
+                .contains(variable)
+        });
+        let editing = self.key_for.as_deref() == Some(id.as_str());
+        let problem = self
+            .problem
+            .as_ref()
+            .filter(|(harness, _)| *harness == id)
+            .map(|(_, text)| text.clone());
+        let mut row = h_flex().pl(px(24.)).pt_1().gap_1p5().flex_wrap();
+        if login.is_some() {
+            let harness = harness.clone();
+            row = row.child(
+                Button::new(SharedString::from(format!("login-{id}")))
+                    .label("Sign in")
+                    .icon(Icon::new(IconName::Terminal))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Run its sign-in here, in Helm")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let env = AppState::global(cx).env_or_inherited();
+                        match LoginRequest::command(&harness, &env) {
+                            Ok(request) => cx.emit(SettingsEvent::Login(request)),
+                            Err(error) => this.problem = Some((harness.id.clone(), error)),
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        if let Some(variable) = variable.clone() {
+            if saved {
+                let (id, remove) = (id.clone(), variable.clone());
+                row = row
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette::success())
+                            .child(format!("{variable} saved in your Keychain")),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("key-remove-{id}")))
+                            .label("Remove")
+                            .ghost()
+                            .xsmall()
+                            .on_click(move |_, _, cx| {
+                                app_state::forget_api_key(&id, &remove, cx);
+                                cx.refresh_windows();
+                            }),
+                    );
+            } else if !editing {
+                let id = id.clone();
+                row = row.child(
+                    Button::new(SharedString::from(format!("key-add-{id}")))
+                        .label("Add API key")
+                        .ghost()
+                        .xsmall()
+                        .tooltip(format!(
+                            "Kept in your Keychain, given to the agent as {variable}"
+                        ))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.key_for = Some(id.clone());
+                            this.key_input
+                                .update(cx, |input, cx| input.focus(window, cx));
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        let editor = (editing && !saved).then(|| {
+            let variable = variable.clone().unwrap_or_default();
+            let id = id.clone();
+            let cancel_id = SharedString::from(format!("key-cancel-{id}"));
+            h_flex()
+                .pl(px(24.))
+                .pt_1p5()
+                .gap_2()
+                .child(items::framed_field(&self.key_input))
+                .child(
+                    Button::new(SharedString::from(format!("key-save-{id}")))
+                        .label(format!("Save as {variable}"))
+                        .primary()
+                        .small()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            let key = this.key_input.read(cx).value().trim().to_string();
+                            if key.is_empty() {
+                                return;
+                            }
+                            this.key_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.key_for = None;
+                            this.save_key(id.clone(), variable.clone(), key, cx);
+                        })),
+                )
+                .child(
+                    Button::new(cancel_id)
+                        .label("Cancel")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.key_for = None;
+                            cx.notify();
+                        })),
+                )
+        });
+        Some(
+            v_flex()
+                .child(row)
+                .children(editor)
+                .when_some(problem, |column, problem| {
+                    column.child(
+                        div()
+                            .pl(px(24.))
+                            .text_xs()
+                            .text_color(palette::danger())
+                            .child(problem),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn save_key(&mut self, harness: String, variable: String, key: String, cx: &mut Context<Self>) {
+        let save = app_state::save_api_key(&harness, &variable, key, cx);
+        cx.spawn(async move |this, cx| {
+            let saved = save.await;
+            let _ = this.update(cx, |this, cx| {
+                match saved {
+                    Ok(()) => {
+                        this.problem = None;
+                        cx.emit(SettingsEvent::KeySaved(harness));
+                    }
+                    Err(error) => this.problem = Some((harness, error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_registry_entry(&self, entry: &RegistryEntry, listed: bool) -> AnyElement {
@@ -410,6 +575,7 @@ impl Render for HarnessSettings {
         let refreshing = state.registry_refreshing;
         let registry_error = state.registry_error.clone();
         let overrides_error = state.overrides_error.clone();
+        let (xcode_tools, xcode_bridge) = (state.xcode_tools(), helm_sim::xcode::tools_known());
 
         let listed_cards: Vec<AnyElement> = listed
             .iter()
@@ -501,6 +667,35 @@ impl Render for HarnessSettings {
                                 )
                             }),
                     )
+                    .when(cfg!(target_os = "macos"), |page| {
+                        page.child(
+                            v_flex()
+                                .gap_2()
+                                .child(section("Tools"))
+                                .child(
+                                    Checkbox::new("xcode-tools")
+                                        .text_sm()
+                                        .label("Give agents Xcode's tools in Xcode projects")
+                                        .checked(xcode_tools && xcode_bridge != Some(false))
+                                        .disabled(xcode_bridge == Some(false))
+                                        .on_click(|checked: &bool, _, cx| {
+                                            cx.global_mut::<AppState>().set_xcode_tools(*checked);
+                                            cx.refresh_windows();
+                                        }),
+                                )
+                                .child(div().pl_6().text_xs().text_color(palette::subtle()).child(
+                                    if xcode_bridge == Some(false) {
+                                        "Needs Xcode 26.3 or later, selected with xcode-select."
+                                    } else {
+                                        "In a folder with an Xcode project, workspace or Swift \
+                                         package, agents also get Xcode's own tools (building, \
+                                         testing, build logs, SwiftUI previews and documentation) \
+                                         through xcrun mcpbridge. Xcode asks you to allow each \
+                                         agent the first time. Applies to agents started from now on."
+                                    },
+                                )),
+                        )
+                    })
                     .child(
                         v_flex()
                             .gap_2()

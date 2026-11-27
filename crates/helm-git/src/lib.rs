@@ -64,6 +64,16 @@ pub struct Repo {
     env: Vec<(OsString, OsString)>,
 }
 
+/// The branch checked out in the worktree that contains `path`, with a
+/// single git call (no [`Repo::discover`] first).
+pub fn current_branch_at(path: &Path) -> Option<String> {
+    Repo {
+        root: path.to_path_buf(),
+        env: Vec::new(),
+    }
+    .current_branch()
+}
+
 impl Repo {
     /// The worktree containing `path`, if it is inside one.
     pub fn discover(path: &Path) -> Option<Self> {
@@ -174,6 +184,15 @@ impl Repo {
         let remote = self.push_remote(&branch)?;
         self.run(&["push", "--set-upstream", &remote, &branch])?;
         Ok(format!("Pushed {branch} to {remote}."))
+    }
+
+    /// The checked-out branch; `None` when HEAD is detached.
+    pub fn current_branch(&self) -> Option<String> {
+        let output = self
+            .run(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()?;
+        let branch = output.trim();
+        (!branch.is_empty()).then(|| branch.to_string())
     }
 
     /// Whether the repository has a commit to branch from.

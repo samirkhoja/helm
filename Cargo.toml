@@ -17,6 +17,7 @@ helm-harness = { path = "crates/helm-harness" }
 helm-store = { path = "crates/helm-store" }
 helm-git = { path = "crates/helm-git" }
 helm-mcp = { path = "crates/helm-mcp" }
+helm-sim = { path = "crates/helm-sim" }
 
 # Fast-moving dependencies are pinned exactly; upgrade them deliberately.
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }

@@ -44,7 +44,8 @@ pub struct AgentInfo {
     pub name: Option<String>,
     pub version: Option<String>,
     pub load_session: bool,
-    pub auth_methods: Vec<String>,
+    /// The ways to sign in it offers.
+    pub auth_methods: Vec<AuthChoice>,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +120,8 @@ pub enum AgentOutput {
         /// Why the previous attempt failed, if one was made.
         error: Option<String>,
     },
+    /// A mid-session [`AgentCommand::Authenticate`] succeeded.
+    SignedIn,
     /// The connection failed (startup error, authentication required, protocol error).
     Failed {
         message: String,
@@ -137,18 +140,80 @@ pub struct AuthChoice {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
-    /// The agent wants its own CLI run in a terminal; Helm can't do it in-app.
+    /// The agent wants its own program run interactively, in a terminal,
+    /// with `terminal_args` added and `terminal_env` set.
     pub in_terminal: bool,
+    pub terminal_args: Vec<String>,
+    pub terminal_env: Vec<(String, String)>,
+    /// For an agent method that reads an API key from the environment, the
+    /// key's provider (`_meta["api-key"].provider`, such as `openai`).
+    pub api_key_provider: Option<String>,
+}
+
+impl AuthChoice {
+    /// The environment variable an API-key method reads its key from.
+    pub fn api_key_variable(&self) -> Option<String> {
+        self.api_key_provider.as_deref().map(provider_variable)
+    }
+}
+
+/// The environment variable for a key from `provider`, as agents name it in
+/// ACP (`_meta["api-key"].provider`).
+pub fn provider_variable(provider: &str) -> String {
+    match provider.to_ascii_lowercase().as_str() {
+        "openai" => "OPENAI_API_KEY".into(),
+        "anthropic" => "ANTHROPIC_API_KEY".into(),
+        "google" | "gemini" => "GEMINI_API_KEY".into(),
+        other => format!(
+            "{}_API_KEY",
+            other
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        ),
+    }
 }
 
 fn auth_choices(methods: &[acp::AuthMethod]) -> Vec<AuthChoice> {
     methods
         .iter()
-        .map(|method| AuthChoice {
-            id: method.id().0.to_string(),
-            name: method.name().to_string(),
-            description: method.description().map(str::to_string),
-            in_terminal: matches!(method, acp::AuthMethod::Terminal(_)),
+        .map(|method| {
+            let (terminal_args, terminal_env, api_key_provider) = match method {
+                acp::AuthMethod::Terminal(terminal) => {
+                    let mut env: Vec<(String, String)> = terminal
+                        .env
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect();
+                    env.sort();
+                    (terminal.args.clone(), env, None)
+                }
+                acp::AuthMethod::Agent(agent) => {
+                    let provider = agent
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("api-key"))
+                        .and_then(|key| key.get("provider"))
+                        .and_then(|provider| provider.as_str())
+                        .map(str::to_string);
+                    (Vec::new(), Vec::new(), provider)
+                }
+                #[allow(unreachable_patterns)]
+                _ => (Vec::new(), Vec::new(), None),
+            };
+            AuthChoice {
+                id: method.id().0.to_string(),
+                name: method.name().to_string(),
+                description: method.description().map(str::to_string),
+                in_terminal: matches!(method, acp::AuthMethod::Terminal(_)),
+                terminal_args,
+                terminal_env,
+                api_key_provider,
+            }
         })
         .collect()
 }
@@ -168,6 +233,10 @@ pub struct SessionSetup {
     pub mcp_servers: Vec<McpServerSpec>,
     /// Instructions appended to the agent's own, where it supports that.
     pub system_prompt: Option<String>,
+    /// Environment variables that hold API keys the user saved for this
+    /// agent. When opening a session needs sign-in, the connection signs in
+    /// with the method that reads one of them before asking the user.
+    pub api_keys: Vec<String>,
 }
 
 impl SessionSetup {
@@ -398,11 +467,7 @@ async fn run_session(
             .map(|info| info.title.clone().unwrap_or_else(|| info.name.clone())),
         version: init.agent_info.as_ref().map(|info| info.version.clone()),
         load_session: init.agent_capabilities.load_session,
-        auth_methods: init
-            .auth_methods
-            .iter()
-            .map(|method| method.name().to_string())
-            .collect(),
+        auth_methods: auth_choices(&init.auth_methods),
     };
 
     let can_resume = init
@@ -419,7 +484,16 @@ async fn run_session(
         .flatten();
     let system_prompt_applied = system_prompt.is_some();
     let servers = setup.servers();
-    let methods = auth_choices(&init.auth_methods);
+    let methods = agent.auth_methods.clone();
+    // A saved API key is tried once, the first time a session needs sign-in.
+    let mut key_method = methods
+        .iter()
+        .find(|method| {
+            method
+                .api_key_variable()
+                .is_some_and(|variable| setup.api_keys.contains(&variable))
+        })
+        .map(|method| method.id.clone());
     let mut deferred: std::collections::VecDeque<AgentCommand> = Default::default();
     let (session_id, offered_options, modes, origin) = loop {
         let opened = match resume.clone() {
@@ -460,13 +534,25 @@ async fn run_session(
                     SessionOrigin::New,
                 );
             }
-            Err(error)
-                if error.code == acp::ErrorCode::AuthRequired
-                    && methods.iter().any(|method| !method.in_terminal) =>
-            {
+            // Sign-in needed: report it even when the agent offers no way to
+            // sign in over ACP (the client may run its login command), and
+            // wait. The client restarts the agent once the user signed in
+            // outside the session.
+            Err(error) if error.code == acp::ErrorCode::AuthRequired => {
+                let error = match key_method.take() {
+                    Some(method_id) => match connection
+                        .send_request(acp::AuthenticateRequest::new(method_id))
+                        .block_task()
+                        .await
+                    {
+                        Ok(_) => continue,
+                        Err(error) => Some(error.message),
+                    },
+                    None => None,
+                };
                 let _ = output.try_send(AgentOutput::NeedsAuth {
                     methods: methods.clone(),
-                    error: None,
+                    error,
                 });
                 if !wait_for_sign_in(&connection, &commands, &output, &methods, &mut deferred)
                     .await?
@@ -479,7 +565,12 @@ async fn run_session(
                 if error.code == acp::ErrorCode::AuthRequired || !agent.auth_methods.is_empty() {
                     message.push_str(&format!(
                         "\nThe agent may need you to sign in ({}).",
-                        agent.auth_methods.join(", ")
+                        agent
+                            .auth_methods
+                            .iter()
+                            .map(|method| method.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
                 let _ = output.try_send(AgentOutput::Failed {
@@ -582,7 +673,7 @@ async fn run_session(
                     });
                 }
                 let _ = output.try_send(AgentOutput::Events(events));
-                if signed_out && methods.iter().any(|method| !method.in_terminal) {
+                if signed_out {
                     let _ = output.try_send(AgentOutput::NeedsAuth {
                         methods: methods.clone(),
                         error: None,
@@ -591,15 +682,20 @@ async fn run_session(
             }
             AgentCommand::Cancel => {}
             AgentCommand::Authenticate { method_id } => {
-                if let Err(error) = connection
+                match connection
                     .send_request(acp::AuthenticateRequest::new(method_id))
                     .block_task()
                     .await
                 {
-                    let _ = output.try_send(AgentOutput::NeedsAuth {
-                        methods: methods.clone(),
-                        error: Some(error.message),
-                    });
+                    Ok(_) => {
+                        let _ = output.try_send(AgentOutput::SignedIn);
+                    }
+                    Err(error) => {
+                        let _ = output.try_send(AgentOutput::NeedsAuth {
+                            methods: methods.clone(),
+                            error: Some(error.message),
+                        });
+                    }
                 }
             }
             AgentCommand::SetConfig { option_id, value } => {
@@ -748,5 +844,18 @@ async fn wait_for_sign_in(
             Ok(AgentCommand::Cancel) => {}
             Ok(other) => deferred.push_back(other),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_variable;
+
+    #[test]
+    fn providers_map_to_their_usual_variables() {
+        assert_eq!(provider_variable("openai"), "OPENAI_API_KEY");
+        assert_eq!(provider_variable("Anthropic"), "ANTHROPIC_API_KEY");
+        assert_eq!(provider_variable("google"), "GEMINI_API_KEY");
+        assert_eq!(provider_variable("mistral-ai"), "MISTRAL_AI_API_KEY");
     }
 }

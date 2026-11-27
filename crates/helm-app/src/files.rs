@@ -169,11 +169,7 @@ impl Render for FilesPanel {
     }
 }
 
-pub enum PreviewEvent {
-    Close,
-}
-
-/// A read-only view of one file, shown in place of the thread.
+/// A read-only view of one file, in a rail tab.
 pub struct FilePreview {
     root: PathBuf,
     path: String,
@@ -182,8 +178,6 @@ pub struct FilePreview {
     line: Option<u32>,
     scroll: UniformListScrollHandle,
 }
-
-impl EventEmitter<PreviewEvent> for FilePreview {}
 
 impl FilePreview {
     pub fn new(root: PathBuf, path: String, line: Option<u32>) -> Self {
@@ -261,10 +255,9 @@ impl Render for FilePreview {
             )
             .child(
                 Button::new("preview-open")
-                    .label("Open in editor")
                     .icon(Icon::new(IconName::ExternalLink))
                     .ghost()
-                    .small()
+                    .tooltip("Open in your editor")
                     .on_click({
                         let absolute = absolute.clone();
                         move |_, _, cx| cx.open_with_system(&absolute)
@@ -276,13 +269,6 @@ impl Render for FilePreview {
                     .ghost()
                     .tooltip("Reveal in Finder")
                     .on_click(move |_, _, cx| cx.reveal_path(&absolute)),
-            )
-            .child(
-                Button::new("preview-close")
-                    .icon(Icon::new(IconName::Close))
-                    .ghost()
-                    .tooltip("Close (Esc)")
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(PreviewEvent::Close))),
             );
 
         let body = match &self.lines {

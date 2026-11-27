@@ -49,6 +49,13 @@ pub struct Harness {
     pub env: Vec<(String, String)>,
     /// How to sign in when the agent reports that authentication is required.
     pub login_hint: Option<String>,
+    /// The agent's own login command (a program on PATH and its args), which
+    /// Helm can run in its sign-in terminal.
+    pub login_command: Option<Vec<String>>,
+    /// What to do once that command is running (shown beside it).
+    pub login_note: Option<String>,
+    /// The environment variable an API key for this agent goes in.
+    pub api_key_env: Option<String>,
     pub source: HarnessSource,
     pub website: Option<String>,
 }
@@ -82,6 +89,9 @@ impl Harness {
             launches,
             env: Vec::new(),
             login_hint: None,
+            login_command: None,
+            login_note: None,
+            api_key_env: None,
             source: HarnessSource::BuiltIn,
             website: None,
         }
@@ -89,6 +99,18 @@ impl Harness {
 
     pub fn login_hint(mut self, hint: &str) -> Self {
         self.login_hint = Some(hint.into());
+        self
+    }
+
+    /// The login command Helm can run for this agent, and what to do in it.
+    pub fn login(mut self, command: &[&str], note: Option<&str>) -> Self {
+        self.login_command = Some(command.iter().map(|part| part.to_string()).collect());
+        self.login_note = note.map(str::to_string);
+        self
+    }
+
+    pub fn api_key_env(mut self, name: &str) -> Self {
+        self.api_key_env = Some(name.into());
         self
     }
 
@@ -131,6 +153,23 @@ impl Harness {
             env: vars,
             cwd: cwd.to_path_buf(),
         })
+    }
+
+    /// The agent's own login command, ready to run: its program found on
+    /// PATH (or as given, when absolute) and its arguments.
+    pub fn login_program(&self, env: &Environment) -> Result<(PathBuf, Vec<String>), String> {
+        let command = self
+            .login_command
+            .as_deref()
+            .filter(|command| !command.is_empty())
+            .ok_or_else(|| format!("Helm doesn't know how to sign in to {}.", self.name))?;
+        let program = find_program(&command[0], env.path()).ok_or_else(|| {
+            format!(
+                "`{}` isn't installed, so Helm can't run {}'s sign-in.",
+                command[0], self.name
+            )
+        })?;
+        Ok((program, command[1..].to_vec()))
     }
 
     /// Downloads and installs the harness's pinned binary. Blocking.

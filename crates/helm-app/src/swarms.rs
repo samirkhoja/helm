@@ -313,8 +313,8 @@ impl Swarms {
             .find(|swarm| swarm.agent_by_thread(thread).is_some())?;
         let agent = swarm.agent_by_thread(thread)?;
         let mut setup = SessionSetup {
-            mcp_servers: Vec::new(),
             system_prompt: Some(swarm.briefing(&agent.handle)),
+            ..SessionSetup::default()
         };
         if let Some(hub) = &self.hub
             && let Ok(command) = std::env::current_exe()

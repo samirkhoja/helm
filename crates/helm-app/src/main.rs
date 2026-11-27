@@ -13,8 +13,12 @@ mod dev;
 mod files;
 mod harness_settings;
 mod items;
+mod login_terminal;
+mod secrets;
+mod simulator;
 mod swarm_view;
 mod swarms;
+mod terminal;
 mod theme;
 mod thread;
 mod thread_view;
@@ -36,15 +40,24 @@ fn main() {
     gpui_kit::application()
         .with_assets(assets::AppAssets)
         .run(|cx| {
+            #[cfg(target_os = "macos")]
+            name_app();
             gpui_kit::init(cx);
             theme::init(cx);
             app_state::init(cx);
             actions::init(cx);
+            terminal::init(cx);
+            simulator::init(cx);
 
             let bounds = Bounds::centered(None, size(px(1440.), px(920.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.), px(620.))),
+                // The toolbar is 44 px tall: centre the traffic lights in it.
+                titlebar: Some(TitlebarOptions {
+                    traffic_light_position: Some(point(px(16.), px(15.))),
+                    ..TitleBar::title_bar_options()
+                }),
                 ..TitleBar::window_options()
             };
             let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
@@ -57,6 +70,69 @@ fn main() {
             let _ = (window, workspace);
             cx.activate(true);
         });
+}
+
+/// Run outside an app bundle (`cargo run`), macOS shows the app under its
+/// executable's name, "helm", in the menu bar, the Dock and ⌘Tab. That name
+/// is LaunchServices' display name for the running app; once the app has
+/// checked in, it's set to "Helm". These calls aren't public API (Chromium
+/// names its helper processes the same way); if they're missing, the name
+/// stays as it was. A packaged Helm.app gets its name from its Info.plist,
+/// so this does nothing there.
+#[cfg(target_os = "macos")]
+fn name_app() {
+    use std::ffi::c_void;
+
+    use objc2_foundation::{NSBundle, NSString};
+
+    if NSBundle::mainBundle().bundleIdentifier().is_some() {
+        return;
+    }
+
+    type CurrentAsn = unsafe extern "C" fn() -> *const c_void;
+    type SetItem = unsafe extern "C" fn(
+        i32,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *mut *const c_void,
+    ) -> i32;
+    /// `kLSDefaultSessionID`.
+    const DEFAULT_SESSION: i32 = -2;
+
+    // SAFETY: the symbols are looked up by name and only called when present,
+    // with the signatures LaunchServices has had since macOS 10.6; the name is
+    // a live NSString, toll-free bridged to CFString.
+    unsafe {
+        let services = libc::dlopen(
+            c"/System/Library/Frameworks/CoreServices.framework/CoreServices".as_ptr(),
+            libc::RTLD_LAZY,
+        );
+        if services.is_null() {
+            return;
+        }
+        let current = libc::dlsym(services, c"_LSGetCurrentApplicationASN".as_ptr());
+        let set = libc::dlsym(services, c"_LSSetApplicationInformationItem".as_ptr());
+        let key = libc::dlsym(services, c"_kLSDisplayNameKey".as_ptr()) as *const *const c_void;
+        if current.is_null() || set.is_null() || key.is_null() || (*key).is_null() {
+            return;
+        }
+        let current: CurrentAsn = std::mem::transmute(current);
+        let set: SetItem = std::mem::transmute(set);
+        let asn = current();
+        if asn.is_null() {
+            return;
+        }
+        let name = NSString::from_str("Helm");
+        let name: *const NSString = &*name;
+        set(
+            DEFAULT_SESSION,
+            asn,
+            *key,
+            name.cast(),
+            std::ptr::null_mut(),
+        );
+    }
 }
 
 fn init_logging() {

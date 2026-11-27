@@ -129,7 +129,7 @@ fn builtins_take_registry_pins_but_keep_local_installs_first() {
     );
     assert!(matches!(
         &codex.launches[1],
-        LaunchKind::Npx { package, .. } if package == "@agentclientprotocol/codex-acp@9.9.9"
+        LaunchKind::Npx { package, .. } if package == "@agentclientprotocol/codex-acp@<=9.9.9"
     ));
     assert_eq!(
         codex.source,
@@ -173,6 +173,7 @@ fn pickers_list_built_ins_and_added_agents() {
         added: vec!["alpha".into(), "no-such-agent".into()],
         hidden: vec!["kiro".into()],
         default: None,
+        keys: Vec::new(),
     };
     let listed = ids(&prefs);
     assert_eq!(listed.last().map(String::as_str), Some("alpha"));
@@ -186,6 +187,7 @@ fn harnesses_json_adds_replaces_and_adjusts() {
         r#"[
           { "id": "mine", "name": "Mine", "command": "/opt/mine/bin/agent", "args": ["--acp"] },
           { "id": "codex-acp", "env": { "OPENAI_API_KEY": "sk-test" } },
+          { "id": "fake", "login": ["fake-login", "--now"], "api_key_env": "FAKE_KEY" },
           { "id": "goose", "command": "goose-nightly", "args": ["acp"] },
           { "id": "kiro", "disabled": true }
         ]"#,
@@ -203,6 +205,25 @@ fn harnesses_json_adds_replaces_and_adjusts() {
         2,
         "env-only overrides keep the launches"
     );
+
+    // Login commands and key variables can be set without replacing launches.
+    let claude = catalog.get("claude-acp").unwrap();
+    assert_eq!(
+        claude.login_command.as_deref(),
+        Some(&["claude".to_string()][..])
+    );
+    assert_eq!(claude.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
+    let mine = parse_overrides(
+        r#"[{ "id": "x", "command": "x", "login": ["x", "login"], "api_key_env": "X_KEY" }]"#,
+    )
+    .unwrap();
+    let custom = Catalog::new(Vec::new(), &mine);
+    let x = custom.get("x").unwrap();
+    assert_eq!(
+        x.login_command,
+        Some(vec!["x".to_string(), "login".to_string()])
+    );
+    assert_eq!(x.api_key_env.as_deref(), Some("X_KEY"));
 
     let goose = catalog.get("goose").unwrap();
     assert!(

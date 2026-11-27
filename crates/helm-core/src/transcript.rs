@@ -137,6 +137,18 @@ impl Transcript {
         })
     }
 
+    /// The prompt that started `turn`, and who sent it.
+    pub fn prompt(&self, turn: u32) -> Option<(&str, TurnOrigin)> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::User {
+                turn: prompt_turn,
+                text,
+                origin,
+            } if *prompt_turn == turn => Some((text.as_str(), *origin)),
+            _ => None,
+        })
+    }
+
     /// The text of the last agent reply, if any.
     pub fn last_agent_text(&self) -> Option<&str> {
         self.items.iter().rev().find_map(|item| match item {

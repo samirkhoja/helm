@@ -15,6 +15,13 @@ use serde_json::{Value, json};
 const SESSION_ID: &str = "fake-session-1";
 
 static SIGNED_IN: AtomicBool = AtomicBool::new(true);
+
+/// `FAKE_ACP_AUTH`: `1` (an agent sign-in method), `key` (an API key from
+/// `OPENAI_API_KEY`), or `file:<path>` (signed in once the file exists, with
+/// no sign-in method over ACP).
+fn auth_mode() -> Option<String> {
+    std::env::var("FAKE_ACP_AUTH").ok()
+}
 static TOOL_IDS: AtomicU64 = AtomicU64::new(1);
 
 /// What the client set the session up with.
@@ -71,9 +78,9 @@ fn mcp_call(tool: &str, arguments: Value) -> Result<(bool, String), String> {
 
 fn main() {
     let cancelled = Arc::new(AtomicBool::new(false));
-    // FAKE_ACP_AUTH=1: sessions need a sign-in first.
+    // FAKE_ACP_AUTH=1 or =key: sessions need a sign-in first.
     SIGNED_IN.store(
-        !std::env::var("FAKE_ACP_AUTH").is_ok_and(|value| value == "1"),
+        !matches!(auth_mode().as_deref(), Some("1") | Some("key")),
         Ordering::SeqCst,
     );
     let result = futures::executor::block_on(run(cancelled));
@@ -99,13 +106,21 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                     sessions = sessions.system_prompt(acp::SessionSystemPromptCapabilities::new());
                 }
                 let can_load = !std::env::var("FAKE_ACP_NO_LOAD").is_ok_and(|value| value == "1");
-                let auth_methods = if SIGNED_IN.load(Ordering::SeqCst) {
-                    Vec::new()
-                } else {
-                    vec![acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
+                let auth_methods = match (SIGNED_IN.load(Ordering::SeqCst), auth_mode().as_deref())
+                {
+                    (true, _) => Vec::new(),
+                    // Like Codex: an API key, read from the environment.
+                    (false, Some("key")) => {
+                        let mut meta = serde_json::Map::new();
+                        meta.insert("api-key".into(), json!({ "provider": "openai" }));
+                        vec![acp::AuthMethod::Agent(
+                            acp::AuthMethodAgent::new("api-key", "API Key").meta(meta),
+                        )]
+                    }
+                    (false, _) => vec![acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
                         "fake-login",
                         "Sign in with Fake",
-                    ))]
+                    ))],
                 };
                 responder.respond(
                     acp::InitializeResponse::new(request.protocol_version)
@@ -141,17 +156,20 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                         "replayed answer".into(),
                     )),
                 ))?;
-                responder.respond(
-                    acp::LoadSessionResponse::new().config_options(vec![model_option("smart")]),
-                )
+                responder.respond(acp::LoadSessionResponse::new().config_options(options("smart")))
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
             async move |request: acp::AuthenticateRequest, responder, _cx| {
-                if request.method_id.0.as_ref() == "fake-login" {
+                let key_set = std::env::var("OPENAI_API_KEY").is_ok_and(|key| !key.is_empty());
+                if request.method_id.0.as_ref() == "fake-login"
+                    || (request.method_id.0.as_ref() == "api-key" && key_set)
+                {
                     SIGNED_IN.store(true, Ordering::SeqCst);
                     responder.respond(acp::AuthenticateResponse::new())
+                } else if request.method_id.0.as_ref() == "api-key" {
+                    responder.respond_with_error(agent_client_protocol::Error::auth_required())
                 } else {
                     responder.respond_with_error(agent_client_protocol::Error::invalid_params())
                 }
@@ -165,9 +183,8 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                     &request.mcp_servers,
                     request.system_prompt.as_ref(),
                 );
-                responder.respond(
-                    acp::ResumeSessionResponse::new().config_options(vec![model_option("smart")]),
-                )
+                responder
+                    .respond(acp::ResumeSessionResponse::new().config_options(options("smart")))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -183,8 +200,7 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                     request.system_prompt.as_ref(),
                 );
                 responder.respond(
-                    acp::NewSessionResponse::new(SESSION_ID)
-                        .config_options(vec![model_option("fast")]),
+                    acp::NewSessionResponse::new(SESSION_ID).config_options(options("fast")),
                 )
             },
             agent_client_protocol::on_receive_request!(),
@@ -195,9 +211,24 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                     acp::SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
                     _ => "fast".to_string(),
                 };
-                responder.respond(acp::SetSessionConfigOptionResponse::new(vec![
-                    model_option(&value),
-                ]))
+                let id = request.config_id.0.to_string();
+                let model = if id == "model" {
+                    value
+                } else {
+                    let mut settings = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
+                    settings.insert(id, value);
+                    settings
+                        .get("model")
+                        .cloned()
+                        .unwrap_or_else(|| "fast".to_string())
+                };
+                if request.config_id.0.as_ref() == "model" {
+                    SETTINGS
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert("model".into(), model.clone());
+                }
+                responder.respond(acp::SetSessionConfigOptionResponse::new(options(&model)))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -216,6 +247,16 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                 let cancelled = cancelled.clone();
                 async move |request: acp::PromptRequest, responder, cx| {
                     cancelled.store(false, Ordering::SeqCst);
+                    // Like Claude Code: signed in only once its CLI stored
+                    // credentials, which the agent checks on each prompt.
+                    if let Some(file) = auth_mode()
+                        .as_deref()
+                        .and_then(|mode| mode.strip_prefix("file:"))
+                        && !std::path::Path::new(file).exists()
+                    {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::auth_required());
+                    }
                     let text = request
                         .prompt
                         .iter()
@@ -248,6 +289,61 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
         )
         .connect_to(Stdio::new())
         .await
+}
+
+/// `FAKE_ACP_OPTIONS=full`: also offer effort, mode and fast-mode settings,
+/// like Claude Code does. Their values live here for the session.
+fn extra_options() -> Vec<acp::SessionConfigOption> {
+    if std::env::var("FAKE_ACP_OPTIONS").as_deref() != Ok("full") {
+        return Vec::new();
+    }
+    let settings = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
+    let current = |id: &str, default: &str| {
+        settings
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| default.to_string())
+    };
+    let select = |id: &str, name: &str, default: &str, choices: &[(&str, &str)]| {
+        acp::SessionConfigOption::select(
+            id.to_string(),
+            name.to_string(),
+            current(id, default),
+            choices
+                .iter()
+                .map(|(value, label)| {
+                    acp::SessionConfigSelectOption::new(value.to_string(), label.to_string())
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    vec![
+        select(
+            "effort",
+            "Effort",
+            "high",
+            &[("low", "Low"), ("medium", "Medium"), ("high", "High")],
+        )
+        .category(acp::SessionConfigOptionCategory::ThoughtLevel),
+        select(
+            "mode",
+            "Mode",
+            "auto",
+            &[("default", "Default"), ("auto", "Auto"), ("plan", "Plan")],
+        )
+        .category(acp::SessionConfigOptionCategory::Mode),
+        select("fast", "Fast mode", "off", &[("off", "Off"), ("on", "On")]),
+    ]
+}
+
+static SETTINGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The model option first, then any others.
+fn options(model: &str) -> Vec<acp::SessionConfigOption> {
+    let mut options = vec![model_option(model)];
+    options.extend(extra_options());
+    options
 }
 
 fn model_option(current: &str) -> acp::SessionConfigOption {

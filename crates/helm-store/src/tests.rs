@@ -213,6 +213,70 @@ fn archived_threads_are_not_loaded() {
 }
 
 #[test]
+fn archived_threads_are_listed_and_can_come_back() {
+    let (_dir, store) = temp_store();
+    let p = project("/tmp/demo");
+    let (first, second) = (thread(p.id), thread(p.id));
+    store.save_project(p);
+    store.save_thread(first.clone());
+    store.save_thread(second.clone());
+    store.archive_thread(first.id);
+    store.flush();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store.archive_thread(second.id);
+    store.flush();
+
+    let archived = store.load_archived_threads().unwrap();
+    let ids: Vec<_> = archived.iter().map(|(record, _)| record.id).collect();
+    assert_eq!(ids, vec![second.id, first.id], "newest archived first");
+    assert_eq!(archived[1].0, first);
+    assert!(archived[0].1 >= archived[1].1);
+
+    store.unarchive_thread(first.id);
+    store.flush();
+    assert_eq!(store.load_threads().unwrap(), vec![first]);
+    assert_eq!(store.load_archived_threads().unwrap().len(), 1);
+
+    store.delete_thread(second.id);
+    store.flush();
+    assert!(store.load_archived_threads().unwrap().is_empty());
+}
+
+#[test]
+fn deleting_a_project_deletes_its_threads_and_swarms() {
+    let (_dir, store) = temp_store();
+    let (gone, kept) = (project("/tmp/gone"), project("/tmp/kept"));
+    let (live, archived, other) = (thread(gone.id), thread(gone.id), thread(kept.id));
+    store.save_project(gone.clone());
+    store.save_project(kept.clone());
+    for t in [&live, &archived, &other] {
+        store.save_thread(t.clone());
+        store.append_events(
+            t.id,
+            vec![ThreadEvent::UserPrompt {
+                turn: 1,
+                text: "x".into(),
+                origin: TurnOrigin::User,
+            }],
+        );
+    }
+    store.archive_thread(archived.id);
+    store.save_swarm(&swarm_with_agents(gone.id));
+    store.save_swarm(&swarm_with_agents(kept.id));
+    store.delete_project(gone.id);
+    store.flush();
+
+    assert_eq!(store.load_projects().unwrap(), vec![kept.clone()]);
+    assert_eq!(store.load_threads().unwrap(), vec![other.clone()]);
+    assert!(store.load_archived_threads().unwrap().is_empty());
+    assert!(store.load_events(live.id).unwrap().is_empty());
+    assert_eq!(store.load_events(other.id).unwrap().len(), 1);
+    let swarms = store.load_swarms().unwrap();
+    assert_eq!(swarms.len(), 1);
+    assert_eq!(swarms[0].project, kept.id);
+}
+
+#[test]
 fn imports_project_folders_from_helm_1() {
     let dir = tempfile::tempdir().unwrap();
     let legacy = dir.path().join("state.db");
@@ -319,11 +383,13 @@ fn swarms_round_trip_with_messages() {
     assert_eq!(loaded[0].mail.messages.len(), 1);
     assert!(!loaded[0].mail.messages[0].is_pending_for("bo"));
 
-    // Archiving hides the swarm and its threads.
+    // Archiving hides the swarm and its threads, which aren't listed with
+    // archived solo threads.
     store.archive_swarm(swarm.id);
     store.flush();
     assert!(store.load_swarms().unwrap().is_empty());
     assert!(store.load_threads().unwrap().is_empty());
+    assert!(store.load_archived_threads().unwrap().is_empty());
 }
 
 #[test]

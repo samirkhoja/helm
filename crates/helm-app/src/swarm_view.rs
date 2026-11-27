@@ -13,7 +13,7 @@ use helm_core::swarm::{
     SwarmKind, SwarmRole, SwarmState, TaskStatus,
 };
 use helm_core::{ProjectId, SwarmId, ThreadId};
-use helm_harness::{Availability, Harness};
+use helm_harness::Harness;
 use helm_store::now_ms;
 
 use crate::app_state::AppState;
@@ -26,6 +26,7 @@ use crate::thread::{ThreadModel, ThreadStatus};
 pub const MAX_AGENTS: usize = 8;
 
 /// What the New swarm sheet asks Helm to start.
+#[derive(Clone)]
 pub struct SwarmPlan {
     pub project: ProjectId,
     pub kind: SwarmKind,
@@ -119,7 +120,7 @@ impl SwarmSheet {
             kind: self.kind,
             goal,
             harnesses,
-            worktrees: self.worktrees && self.can_branch,
+            worktrees: self.worktrees,
             max_workers: self.max_workers,
             merge_policy: if self.ask_before_merge {
                 MergePolicy::AskHuman
@@ -129,16 +130,19 @@ impl SwarmSheet {
         }));
     }
 
+    /// The two ways a swarm can work, as two equal cards.
     fn render_mode(&self, cx: &mut Context<Self>) -> AnyElement {
         let option =
             |label: &'static str, detail: &'static str, kind: SwarmKind, cx: &mut Context<Self>| {
                 let selected = self.kind == kind;
-                v_flex()
+                h_flex()
                     .id(label)
                     .flex_1()
-                    .gap_0p5()
-                    .px_3()
-                    .py_2()
+                    .flex_basis(px(0.))
+                    .min_w_0()
+                    .items_start()
+                    .gap_2p5()
+                    .p_3()
                     .rounded_lg()
                     .border_1()
                     .border_color(if selected {
@@ -152,90 +156,189 @@ impl SwarmSheet {
                         palette::base()
                     })
                     .cursor_pointer()
+                    .hover(|card| card.border_color(palette::accent().opacity(0.4)))
                     .on_click(cx.listener(move |sheet, _: &ClickEvent, _, cx| {
                         sheet.kind = kind;
                         cx.notify();
                     }))
+                    .child(radio(selected))
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text())
-                            .child(label),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::text())
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(palette::subtle())
+                                    .child(detail),
+                            ),
                     )
-                    .child(div().text_xs().text_color(palette::subtle()).child(detail))
             };
         h_flex()
+            .w_full()
+            .items_stretch()
             .gap_2()
             .child(option(
                 "Lead + workers",
-                "A lead plans, starts a worker per task, reviews and merges their branches.",
+                "A lead plans the work, starts a worker per task, then reviews and merges each branch.",
                 SwarmKind::Orchestrated,
                 cx,
             ))
             .child(option(
                 "Peers",
-                "Equal agents share a task board and claim tasks as they're ready.",
+                "Equal agents share one task board and claim tasks as they become ready.",
                 SwarmKind::Mesh,
                 cx,
             ))
             .into_any_element()
     }
 
-    fn render_lead_options(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The settings below the agents, as one list of rows.
+    fn render_options(&self, cx: &mut Context<Self>) -> AnyElement {
+        let led = self.kind == SwarmKind::Orchestrated;
         let max = self.max_workers;
+        let row = || h_flex().w_full().min_h(px(44.)).px_3().py_2().gap_3();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if led {
+            rows.push(
+                row()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(palette::text())
+                                    .child("Workers at once"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette::subtle())
+                                    .child("More start as others finish."),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .p(px(2.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(palette::hairline())
+                            .child(
+                                Button::new("workers-fewer")
+                                    .icon(Icon::new(IconName::Minus))
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("Fewer")
+                                    .disabled(max <= 1)
+                                    .on_click(cx.listener(|sheet, _: &ClickEvent, _, cx| {
+                                        sheet.max_workers =
+                                            sheet.max_workers.saturating_sub(1).max(1);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .w(px(22.))
+                                    .text_center()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette::text())
+                                    .child(max.to_string()),
+                            )
+                            .child(
+                                Button::new("workers-more")
+                                    .icon(Icon::new(IconName::Plus))
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip("More")
+                                    .disabled(max as usize >= MAX_AGENTS)
+                                    .on_click(cx.listener(|sheet, _: &ClickEvent, _, cx| {
+                                        sheet.max_workers =
+                                            (sheet.max_workers + 1).min(MAX_AGENTS as u32);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+            rows.push(
+                row()
+                    .child(
+                        Checkbox::new("ask-before-merge")
+                            .text_sm()
+                            .label("Ask me before merging each worker's branch")
+                            .checked(self.ask_before_merge)
+                            .on_click(cx.listener(|sheet, checked: &bool, _, cx| {
+                                sheet.ask_before_merge = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            row()
+                .items_start()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            Checkbox::new("swarm-worktrees")
+                                .text_sm()
+                                .label("Give each agent its own worktree and branch")
+                                .checked(self.worktrees)
+                                .disabled(!self.can_branch)
+                                .on_click(cx.listener(|sheet, checked: &bool, _, cx| {
+                                    sheet.worktrees = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .pl_6()
+                                .text_xs()
+                                .text_color(palette::subtle())
+                                .child(if self.can_branch {
+                                    "Agents can't overwrite each other's work; you merge their \
+                                     branches when you're happy."
+                                } else {
+                                    "Needs a git repository with at least one commit. Agents \
+                                     will share the folder."
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        );
+        let count = rows.len();
         v_flex()
-            .gap_2()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette::muted())
-                            .child("Workers at once"),
-                    )
-                    .child(
-                        Button::new("workers-fewer")
-                            .icon(Icon::new(IconName::Minus))
-                            .ghost()
-                            .xsmall()
-                            .disabled(max <= 1)
-                            .on_click(cx.listener(|sheet, _: &ClickEvent, _, cx| {
-                                sheet.max_workers = sheet.max_workers.saturating_sub(1).max(1);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .w(px(20.))
-                            .text_center()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette::text())
-                            .child(max.to_string()),
-                    )
-                    .child(
-                        Button::new("workers-more")
-                            .icon(Icon::new(IconName::Plus))
-                            .ghost()
-                            .xsmall()
-                            .disabled(max as usize >= MAX_AGENTS)
-                            .on_click(cx.listener(|sheet, _: &ClickEvent, _, cx| {
-                                sheet.max_workers = (sheet.max_workers + 1).min(MAX_AGENTS as u32);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                Checkbox::new("ask-before-merge")
-                    .label("Ask me before merging each worker's branch")
-                    .checked(self.ask_before_merge)
-                    .on_click(cx.listener(|sheet, checked: &bool, _, cx| {
-                        sheet.ask_before_merge = *checked;
-                        cx.notify();
-                    })),
-            )
+            .w_full()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette::hairline())
+            .bg(palette::base())
+            .children(rows.into_iter().enumerate().map(move |(index, row)| {
+                div()
+                    .when(index + 1 < count, |row| {
+                        row.border_b_1().border_color(palette::hairline())
+                    })
+                    .child(row)
+            }))
             .into_any_element()
     }
 
@@ -243,29 +346,40 @@ impl SwarmSheet {
         let choices: Vec<(Harness, String)> = AppState::global(cx)
             .harnesses()
             .iter()
-            .map(|harness| (harness.clone(), harness_label(harness, cx)))
+            .map(|harness| (harness.clone(), items::harness_label(harness, cx)))
             .collect();
         let current = harness.id.clone();
         let this = cx.entity().downgrade();
+        let name = if self.kind == SwarmKind::Orchestrated {
+            "Lead".to_string()
+        } else {
+            format!("@{}", DEFAULT_HANDLES[index])
+        };
         h_flex()
             .w_full()
-            .h(px(40.))
-            .px_3()
+            .h(px(44.))
+            .pl_3()
+            .pr_1p5()
             .gap_3()
             .rounded_lg()
+            .border_1()
+            .border_color(palette::hairline())
             .bg(palette::base())
-            .child(icon(IconName::Bot).text_color(palette::subtle()))
+            .child(items::agent_tile(
+                &harness.id,
+                &harness.name,
+                22.,
+                None,
+                palette::base(),
+            ))
             .child(
                 div()
-                    .w(px(56.))
+                    .w(px(52.))
+                    .flex_shrink_0()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette::text())
-                    .child(if self.kind == SwarmKind::Orchestrated {
-                        "Lead"
-                    } else {
-                        DEFAULT_HANDLES[index]
-                    }),
+                    .child(name),
             )
             .child(
                 Button::new(SharedString::from(format!("agent-harness-{index}")))
@@ -273,6 +387,7 @@ impl SwarmSheet {
                     .ghost()
                     .small()
                     .dropdown_caret(true)
+                    .tooltip("Choose the agent")
                     .dropdown_menu(move |mut menu, _, _| {
                         for (choice, label) in &choices {
                             let (this, chosen) = (this.clone(), choice.clone());
@@ -312,102 +427,124 @@ impl SwarmSheet {
     }
 }
 
-fn harness_label(harness: &Harness, cx: &App) -> String {
-    match AppState::global(cx).availability(&harness.id) {
-        None | Some(Availability::Ready) => harness.name.clone(),
-        Some(Availability::Installable { .. }) => {
-            format!("{} (downloads on first use)", harness.name)
-        }
-        Some(Availability::Missing { .. }) => format!("{} (not installed)", harness.name),
-    }
+/// A radio button's dot, filled when chosen.
+fn radio(selected: bool) -> AnyElement {
+    div()
+        .mt(px(2.))
+        .size(px(16.))
+        .flex_shrink_0()
+        .rounded_full()
+        .border_1()
+        .border_color(if selected {
+            palette::accent()
+        } else {
+            palette::subtle()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(selected, |dot| {
+            dot.child(div().size(px(8.)).rounded_full().bg(palette::accent()))
+        })
+        .into_any_element()
+}
+
+/// A small heading over a part of the sheet.
+fn section(label: &'static str) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette::subtle())
+        .child(label)
 }
 
 impl Render for SwarmSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let empty = self.goal.read(cx).value().trim().is_empty();
         let led = self.kind == SwarmKind::Orchestrated;
         let mode = self.render_mode(cx);
-        let lead_options = led.then(|| self.render_lead_options(cx));
+        let options = self.render_options(cx);
         let shown = if led { 1 } else { self.agents.len() };
         let agents: Vec<AnyElement> = self
             .agents
-            .clone()
             .iter()
             .take(shown)
             .enumerate()
             .map(|(index, harness)| self.render_agent(index, harness, cx))
             .collect();
-        let section = |label: &'static str| {
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::subtle())
-                .child(label)
-        };
+        // The sheet sits 80px from the window's top; it keeps a margin at the
+        // bottom and at the sides, and its middle scrolls when it can't fit.
+        let viewport = window.viewport_size();
+        let width = px(600.).min(viewport.width - px(48.));
+        let max_height = (viewport.height - px(120.)).max(px(320.));
 
-        v_flex()
-            .id("swarm-sheet")
-            .w(px(600.))
-            .max_h(px(720.))
-            .overflow_y_scroll()
-            .rounded_xl()
-            .border_1()
-            .border_color(palette::hairline())
-            .bg(palette::panel_raised())
-            .shadow_lg()
-            .p_5()
-            .gap_4()
+        let header = h_flex()
+            .flex_shrink_0()
+            .px_5()
+            .pt_5()
+            .pb_3()
+            .gap_2()
+            .child(icon(IconName::UsersRound).text_color(palette::accent()))
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(icon(IconName::UsersRound).text_color(palette::accent()))
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::text())
-                            .child("New swarm"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette::subtle())
-                            .child(format!("in {}", self.project_name)),
-                    ),
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::text())
+                    .child("New swarm"),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(palette::subtle())
+                    .child(format!("in {}", self.project_name)),
+            );
+
+        let body = v_flex()
+            .id("swarm-sheet-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_5()
+            .pb_4()
+            .gap_5()
+            .child(
+                v_flex().gap_1p5().child(section("Goal")).child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(palette::hairline())
+                        .bg(palette::base())
+                        .child(Textarea::new(&self.goal).appearance(false)),
+                ),
             )
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(section("Goal"))
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(palette::hairline())
-                            .bg(palette::base())
-                            .child(Textarea::new(&self.goal).appearance(false)),
-                    ),
+                    .child(section("How they work"))
+                    .child(mode),
             )
-            .child(mode)
             .child(
                 v_flex()
                     .gap_1p5()
                     .child(section(if led { "Lead" } else { "Agents" }))
                     .child(
                         div()
+                            .w_full()
+                            .pb_0p5()
                             .text_xs()
                             .text_color(palette::subtle())
                             .child(if led {
-                                "Workers run on the lead's harness unless it picks another."
+                                "Workers run on the lead's agent unless it picks another."
                             } else {
-                                "They share a task board. The first plans it; the others claim \
-                                 tasks as they become ready. Mix harnesses freely."
+                                "The first plans the board; the others claim tasks as they \
+                                 become ready. Mix agents freely."
                             }),
                     )
                     .children(agents)
-                    .children(lead_options)
                     .when(!led && self.agents.len() < MAX_AGENTS, |list| {
                         list.child(
                             h_flex().child(
@@ -417,11 +554,10 @@ impl Render for SwarmSheet {
                                     .ghost()
                                     .small()
                                     .on_click(cx.listener(|sheet, _: &ClickEvent, _, cx| {
-                                        let harness = sheet
-                                            .agents
-                                            .last()
-                                            .cloned()
-                                            .unwrap_or_else(|| AppState::global(cx).default_harness());
+                                        let harness =
+                                            sheet.agents.last().cloned().unwrap_or_else(|| {
+                                                AppState::global(cx).default_harness()
+                                            });
                                         sheet.agents.push(harness);
                                         cx.notify();
                                     })),
@@ -429,53 +565,59 @@ impl Render for SwarmSheet {
                         )
                     }),
             )
+            .child(v_flex().gap_1p5().child(section("Options")).child(options));
+
+        let footer = h_flex()
+            .flex_shrink_0()
+            .px_5()
+            .py_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(palette::hairline())
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        Checkbox::new("swarm-worktrees")
-                            .label("Give each agent its own worktree and branch")
-                            .checked(self.worktrees && self.can_branch)
-                            .disabled(!self.can_branch)
-                            .on_click(cx.listener(|sheet, checked: &bool, _, cx| {
-                                sheet.worktrees = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .pl_6()
-                            .text_xs()
-                            .text_color(palette::subtle())
-                            .child(if self.can_branch {
-                                "Agents can't overwrite each other's work; you merge their branches when you're happy."
-                            } else {
-                                "Needs a git repository with at least one commit. Agents will share the folder."
-                            }),
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(palette::subtle())
+                    .child("⌘↩ starts · Esc cancels"),
+            )
+            .child(
+                Button::new("swarm-cancel")
+                    .label("Cancel")
+                    .ghost()
+                    .on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SwarmSheetEvent::Cancel)),
                     ),
             )
             .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .pt_1()
-                    .child(
-                        Button::new("swarm-cancel")
-                            .label("Cancel")
-                            .ghost()
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.emit(SwarmSheetEvent::Cancel)
-                            })),
-                    )
-                    .child(
-                        Button::new("swarm-start")
-                            .label("Start swarm")
-                            .icon(Icon::new(IconName::Play))
-                            .primary()
-                            .disabled(empty)
-                            .on_click(cx.listener(|sheet, _: &ClickEvent, _, cx| sheet.start(cx))),
-                    ),
-            )
+                Button::new("swarm-start")
+                    .label("Start swarm")
+                    .icon(Icon::new(IconName::Play))
+                    .primary()
+                    .disabled(empty)
+                    .on_click(cx.listener(|sheet, _: &ClickEvent, _, cx| sheet.start(cx))),
+            );
+
+        v_flex()
+            .id("swarm-sheet")
+            .w(width)
+            .max_h(max_height)
+            .rounded_xl()
+            .border_1()
+            .border_color(palette::hairline())
+            .bg(palette::panel_raised())
+            .shadow_lg()
+            .overflow_hidden()
+            // ⌘↩ starts from anywhere in the sheet, the goal included.
+            .capture_key_down(cx.listener(|sheet, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "enter" && event.keystroke.modifiers.platform {
+                    sheet.start(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(header)
+            .child(body)
+            .child(footer)
     }
 }
 

@@ -33,8 +33,19 @@ Pre-release (`0.2.0`), under active development.
 Threads are saved as you work and come back when Helm restarts. Sending a
 message to a restored thread reconnects to the agent's own session when the
 agent supports it (ACP `session/resume` or `session/load`); otherwise Helm
-starts a new session and sends the agent a summary of the thread. Closing a
-thread (⌘W) archives it.
+starts a new session and sends the agent a summary of the thread.
+
+Right-click a thread in the sidebar to **Archive** or **Delete…** it; closing a
+thread (⌘W) archives it too. Archiving stops its agent and moves it to the
+project's **Archived** list at the bottom of the sidebar, where **Restore**
+brings it back with its history. **Delete…** asks first, then removes the
+thread and its history for good. (A swarm's threads are archived with the
+swarm.)
+
+Right-click a project for **New thread**, **New swarm…** and **Remove
+project…**. Removing a project asks first, stops its agents, and deletes its
+threads and swarms from Helm; the folder, its files, and any swarm worktrees
+and branches stay on disk. Open the folder again to add it back.
 
 ## Swarms
 
@@ -49,7 +60,7 @@ when the project has a commit.
   branch. When a worker finishes, its task goes to review and the lead is told;
   it reviews with `worker_diff`, then merges with `worker_merge` or sends the
   work back with `worker_request_changes`. By default you approve each merge
-  from **Needs you**. When everything is merged the lead calls
+  from **Waiting on you**. When everything is merged the lead calls
   `swarm_finish`, and you can **Merge into** your branch and **Remove
   worktrees** from the swarm's Agents tab.
 - **Peers.** Equal agents share the board: the first plans it, and the others
@@ -78,7 +89,7 @@ keeps their branches.
 - **What needs you.** Routine requests are answered by the swarm's policy:
   reads and searches, edits inside the agent's own worktree, and Helm's tools.
   Running commands and anything outside the worktree ask you, in the agent's
-  thread and in the rail's **Needs you** queue, along with merge approvals and
+  thread and under **Waiting on you**, along with merge approvals and
   messages agents write to you.
 - **Outcomes come to the lead.** A worker that finishes, stops without
   finishing, or fails sends the lead a message; the lead never polls. Before a
@@ -87,10 +98,10 @@ keeps their branches.
   task moves, or if Helm starts too many turns on its own. Swarms also come
   back paused after a restart; **Resume** reminds agents of the tasks they hold.
 
-The rail's **Agents** and **Tasks** tabs show each agent's state and the board;
+A swarm thread's rail opens on **Agents** and **Tasks** tabs, which show each agent's state and the board;
 you can message one agent or the whole swarm from there.
 
-![A lead with two workers: the lead asked to merge both, and the merges wait for your approval in Needs you](docs/screenshots/swarm-lead.png)
+![A lead with two workers: the lead asked to merge both, and the merges wait for your approval](docs/screenshots/swarm-lead.png)
 
 Helm keeps its data in `helm.db` under `~/Library/Application Support/helm/`
 on macOS (`~/.config/helm/` on Linux, `%AppData%\helm\` on Windows). Set
@@ -107,7 +118,7 @@ terminal are found even when Helm is started from Finder.
 
 ## Agents
 
-**Agents** (⌘,, or the gear in the sidebar) lists the harnesses threads and
+**Agents** (⌘,, or **Agents and settings** at the bottom of the sidebar) lists the harnesses threads and
 swarms can run, and what each will actually run. For every agent Helm tries
 your own install first (a program on your `PATH`), then a build it downloads
 and verifies, then the pinned `npx` or `uvx` package.
@@ -142,11 +153,44 @@ and verifies, then the pinned `npx` or `uvx` package.
 Google Antigravity is published only as a binary: Helm downloads its pinned
 build (about 100 MB) the first time you use it.
 
-When an agent asks you to sign in over ACP (Antigravity and Gemini CLI do), the
-thread shows a sign-in card and the rail lists it under "Needs you"; your
-message is sent once you're signed in. Agents that sign in through their own CLI
-say so in the thread (for example run `claude` and then `/login`, or
-`codex login`).
+### Signing in
+
+You sign in without leaving Helm. When an agent needs you to sign in, the
+thread shows a sign-in card and it's listed under **Waiting on you**. Once
+you're signed in, Helm sends your message again. The card offers whichever
+of these the agent supports:
+
+- **The agent's own sign-in** over ACP (Antigravity and Gemini CLI offer one).
+- **Sign in with `<command>`**: runs the agent's login command (`claude`, then
+  `/login`; `codex login`; `gemini`; `copilot`; `opencode auth login`; …) in
+  a terminal sheet inside Helm. Links it prints show up as buttons, ⌘V pastes
+  a code, and closing the sheet tries again. Helm offers this only when the
+  command is installed.
+- **Use an API key**: the key goes into the operating system's credential
+  store (the macOS Keychain), never into Helm's database or files, and Helm
+  passes it to the agent as an environment variable (`ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`, `GEMINI_API_KEY`, …) each time it starts. When the agent
+  asks to sign in and offers a sign-in by API key, Helm uses the saved key
+  without asking.
+
+**Settings → Agents** has the same **Sign in** and **Add API key** buttons for
+each agent, and **Remove** forgets a saved key. In `harnesses.json`, `login`
+sets an agent's login command and `api_key_env` sets the variable for its key:
+
+```json
+[{ "id": "my-agent", "command": "my-agent", "login": ["my-agent", "login"], "api_key_env": "MY_AGENT_KEY" }]
+```
+
+### Xcode's tools
+
+On a Mac with Xcode 26.3 or later, an agent working in a folder with an Xcode
+project, a workspace or a `Package.swift` (at the top or one folder down) also
+gets Xcode's own tools: building, testing, build logs, SwiftUI previews and
+documentation. Helm adds Xcode's tool server (`xcrun mcpbridge`) to the agent's
+session, so this works with any agent. Xcode asks you to allow each agent the
+first time it connects. The tools act on the project open in Xcode, so swarm
+agents working in their own git worktrees don't get them. **Agents and
+settings → Tools** turns it off for agents started afterwards.
 
 ## Running
 
@@ -155,9 +199,37 @@ cargo run -p helm-app -- /path/to/project
 ```
 
 Without a path, Helm opens the current directory as a project. Every thread's
-state shows in the sidebar, and permission requests from all threads collect in
-the rail's "Needs you" queue, counted in the title bar. Pick the agent in
-the composer before sending the first message. `HELM_HARNESS=<id>` sets the
+state shows in the sidebar: each thread has its agent's lettered tile, with a
+dot while it runs (blue), needs you (amber), finished unread (clay) or failed
+(red). Permission requests from all threads, sign-ins and merge approvals
+collect in the **Waiting on you** tab, which the item at the top of the sidebar
+opens and counts. Pick the
+agent from the tile in the composer. You can switch agents in the middle of a
+thread too (when it isn't mid-turn): the new agent gets a summary of the
+conversation and the plan with your next message, is told the folder already
+has the earlier agent's changes, and carries on. The model and the agent's
+other settings can be chosen before the first message too: Helm remembers what
+each agent offered when it last started a session (the first time, it starts
+the agent once just to ask), and the agent itself starts with your first
+message. The
+composer starts as one line and grows with the text, up to ten lines; once the
+text wraps, the model picker and the agent's settings move underneath it.
+
+The rail on the right (⌥⌘B) is a row of tabs you open with **+** and close
+with ×: **Changes** (the folder's diffs), **Files** (its tree), a
+**Terminal** (a login shell in the folder; open as many as you like), single
+files (from Files or the palette's `/` search), **Thread details**, on a Mac with
+Xcode a **Simulator** (pick a simulated iPhone or iPad, start it, and watch its
+screen live, every frame, while the tab shows; on a foldable it follows
+whichever screen is lit. Click to tap and drag to swipe; once you've clicked
+the screen, typing (and ⌘V) goes to the simulator, and the header has Home and
+Lock buttons. The live picture comes from Xcode's own simulator
+frameworks; if they can't be used, the tab falls back to screenshots a few
+times a second; there's one Simulator, which every folder's tab shows), and
+for a swarm, **Agents** and **Tasks**. Each project folder and worktree keeps
+its own tabs, so switching threads brings back that folder's tabs and its
+terminals keep running. Drag the rail's left edge to make it wider or narrower (double-click
+the edge to put it back); Helm remembers the width. `HELM_HARNESS=<id>` sets the
 default agent (`claude-acp`, `codex-acp`, `gemini`, `antigravity-acp`, `github-copilot-cli`,
 `opencode`, `goose`, `cursor`, `kiro`, or `fake` for the scripted test agent).
 
@@ -165,7 +237,7 @@ default agent (`claude-acp`, `codex-acp`, `gemini`, `antigravity-acp`, `github-c
 |---|---|
 | ⌘N | New thread |
 | ⌘O | Open project |
-| ⌘W | Close thread |
+| ⌘W | Close (archive) the thread |
 | ⌘. | Stop the running turn |
 | ⌘⇧[ / ⌘⇧] | Previous / next thread |
 | ⌘B / ⌥⌘B | Toggle sidebar / rail |

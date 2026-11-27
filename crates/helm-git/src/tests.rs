@@ -45,6 +45,16 @@ fn repo() -> (tempfile::TempDir, Repo) {
 }
 
 #[test]
+fn names_the_current_branch() {
+    let (dir, repo) = repo();
+    assert_eq!(repo.current_branch().as_deref(), Some("main"));
+    git(dir.path(), &["checkout", "-q", "-b", "feature/x"]);
+    assert_eq!(repo.current_branch().as_deref(), Some("feature/x"));
+    git(dir.path(), &["checkout", "-q", "--detach"]);
+    assert_eq!(repo.current_branch(), None);
+}
+
+#[test]
 fn discovers_the_root_from_a_subfolder() {
     let (dir, _) = repo();
     std::fs::create_dir(dir.path().join("sub")).unwrap();

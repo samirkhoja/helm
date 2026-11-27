@@ -48,6 +48,13 @@ impl Environment {
     pub fn path(&self) -> &str {
         self.get("PATH").unwrap_or("")
     }
+
+    /// The user's shell (`SHELL`, else zsh).
+    pub fn shell(&self) -> &str {
+        self.get("SHELL")
+            .filter(|shell| !shell.is_empty())
+            .unwrap_or("/bin/zsh")
+    }
 }
 
 /// Resolves PATH from the user's interactive login shell, so a Helm launched
@@ -58,7 +65,7 @@ pub fn resolve_login_shell_env() -> Environment {
     if cfg!(windows) {
         return env;
     }
-    match login_shell_path(env.get("SHELL").unwrap_or("/bin/zsh")) {
+    match login_shell_path(env.shell()) {
         Ok(path) => env.set("PATH", path),
         Err(error) => {
             env.warning = Some(format!(
@@ -115,8 +122,12 @@ fn extract_path(output: &str) -> Result<String, String> {
     Ok(rest[..end].trim().to_string())
 }
 
-/// Finds an executable on a PATH string (not the process PATH).
+/// Finds an executable on a PATH string (not the process PATH). An absolute
+/// path is checked as is.
 pub fn find_program(name: &str, path: &str) -> Option<PathBuf> {
+    if Path::new(name).is_absolute() {
+        return is_executable(Path::new(name)).then(|| PathBuf::from(name));
+    }
     let candidates: Vec<String> = if cfg!(windows) {
         ["", ".exe", ".cmd", ".bat"]
             .iter()
@@ -172,6 +183,9 @@ mod tests {
         let path = std::env::var("PATH").unwrap_or_default();
         assert!(find_program("sh", &path).is_some());
         assert!(find_program("definitely-not-a-program-helm", &path).is_none());
+        // An absolute path is taken as is, wherever PATH points.
+        assert!(find_program("/bin/sh", "").is_some());
+        assert!(find_program("/definitely/not/here", &path).is_none());
     }
 
     #[test]

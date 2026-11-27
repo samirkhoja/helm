@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use helm_core::{ThreadEvent, ThreadId};
+use helm_core::{ProjectId, ThreadEvent, ThreadId};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use crate::coalesce::coalesce;
@@ -24,6 +24,8 @@ pub enum Op {
     },
     DeleteThread(ThreadId),
     ArchiveThread(ThreadId),
+    UnarchiveThread(ThreadId),
+    DeleteProject(ProjectId),
     SaveSwarm {
         id: String,
         project_id: String,
@@ -145,6 +147,20 @@ fn apply_op(
             tx.execute(
                 "UPDATE threads SET archived_at = ?2 WHERE id = ?1",
                 params![thread.to_string(), now_ms()],
+            )?;
+        }
+        Op::UnarchiveThread(thread) => {
+            tx.execute(
+                "UPDATE threads SET archived_at = NULL WHERE id = ?1",
+                params![thread.to_string()],
+            )?;
+        }
+        Op::DeleteProject(project) => {
+            // Its threads (with their events) and swarms (with their
+            // messages) go too, by cascade.
+            tx.execute(
+                "DELETE FROM projects WHERE id = ?1",
+                params![project.to_string()],
             )?;
         }
         Op::SaveSwarm {

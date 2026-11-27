@@ -69,6 +69,9 @@ impl RegistryEntry {
             launches: self.launches.clone(),
             env: self.env.clone(),
             login_hint: None,
+            login_command: None,
+            login_note: None,
+            api_key_env: None,
             source: HarnessSource::Registry {
                 version: self.version.clone(),
             },
@@ -194,7 +197,7 @@ fn entry(agent: RawAgent) -> Option<RegistryEntry> {
     if let Some(npx) = agent.distribution.npx {
         env.extend(npx.env);
         launches.push(LaunchKind::Npx {
-            package: npx.package,
+            package: at_most(&npx.package),
             args: npx.args,
         });
     }
@@ -220,6 +223,51 @@ fn entry(agent: RawAgent) -> Option<RegistryEntry> {
         env: env.into_iter().collect(),
         unverified,
     })
+}
+
+/// `name@1.2.3` becomes `name@<=1.2.3`: npm picks the newest version the
+/// user's npm settings allow (`min-release-age`, `before`), never one newer
+/// than the registry lists. An exact pin would fail outright for a release
+/// younger than the user's minimum age.
+fn at_most(package: &str) -> String {
+    // A scoped name starts with `@`; the version follows the last `@`.
+    let Some(at) = package.rfind('@').filter(|at| *at > 0) else {
+        return package.to_string();
+    };
+    let (name, version) = (&package[..at], &package[at + 1..]);
+    let semver = !version.is_empty()
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+')
+        && version.starts_with(|c: char| c.is_ascii_digit());
+    if semver {
+        format!("{name}@<={version}")
+    } else {
+        package.to_string()
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::at_most;
+
+    #[test]
+    fn exact_npm_pins_become_upper_bounds() {
+        assert_eq!(at_most("alpha-acp@1.2.3"), "alpha-acp@<=1.2.3");
+        assert_eq!(
+            at_most("@agentclientprotocol/claude-agent-acp@0.113.0"),
+            "@agentclientprotocol/claude-agent-acp@<=0.113.0"
+        );
+        assert_eq!(
+            at_most("@scope/pkg@2.0.0-beta.1"),
+            "@scope/pkg@<=2.0.0-beta.1"
+        );
+        // Unpinned names, tags and ranges are left alone.
+        assert_eq!(at_most("@scope/pkg"), "@scope/pkg");
+        assert_eq!(at_most("pkg"), "pkg");
+        assert_eq!(at_most("pkg@latest"), "pkg@latest");
+        assert_eq!(at_most("pkg@^1.2.0"), "pkg@^1.2.0");
+    }
 }
 
 /// Helm's copy of the registry, in `<data>/registry/`.

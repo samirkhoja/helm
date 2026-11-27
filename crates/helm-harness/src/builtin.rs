@@ -39,7 +39,12 @@ pub fn builtin_harnesses() -> Vec<Harness> {
                 npx("@agentclientprotocol/claude-agent-acp", &[]),
             ],
         )
-        .login_hint("Run `claude` in a terminal and sign in with `/login`."),
+        .login_hint("Run `claude` in a terminal and sign in with `/login`.")
+        .login(
+            &["claude"],
+            Some("Type /login, choose how to sign in, and follow the steps."),
+        )
+        .api_key_env("ANTHROPIC_API_KEY"),
         Harness::new(
             "codex-acp",
             "Codex",
@@ -49,7 +54,9 @@ pub fn builtin_harnesses() -> Vec<Harness> {
                 npx("@agentclientprotocol/codex-acp", &[]),
             ],
         )
-        .login_hint("Run `codex login` in a terminal."),
+        .login_hint("Run `codex login` in a terminal.")
+        .login(&["codex", "login"], None)
+        .api_key_env("OPENAI_API_KEY"),
         Harness::new(
             "gemini",
             "Gemini CLI",
@@ -59,7 +66,12 @@ pub fn builtin_harnesses() -> Vec<Harness> {
                 npx("@google/gemini-cli", &["--acp"]),
             ],
         )
-        .login_hint("Run `gemini` in a terminal and choose a sign-in method."),
+        .login_hint("Run `gemini` in a terminal and choose a sign-in method.")
+        .login(
+            &["gemini"],
+            Some("Choose a sign-in method and follow the steps."),
+        )
+        .api_key_env("GEMINI_API_KEY"),
         Harness::new(
             "antigravity-acp",
             "Google Antigravity",
@@ -79,28 +91,32 @@ pub fn builtin_harnesses() -> Vec<Harness> {
                 npx("@github/copilot", &["--acp"]),
             ],
         )
-        .login_hint("Run `copilot` in a terminal and sign in with `/login`."),
+        .login_hint("Run `copilot` in a terminal and sign in with `/login`.")
+        .login(&["copilot"], Some("Type /login and follow the steps.")),
         Harness::new(
             "opencode",
             "OpenCode",
             "OpenCode, with any model provider.",
             vec![program("opencode", &["acp"])],
         )
-        .login_hint("Run `opencode auth login` in a terminal."),
+        .login_hint("Run `opencode auth login` in a terminal.")
+        .login(&["opencode", "auth", "login"], None),
         Harness::new(
             "goose",
             "goose",
             "Block's goose, with any model provider.",
             vec![program("goose", &["acp"])],
         )
-        .login_hint("Run `goose configure` in a terminal."),
+        .login_hint("Run `goose configure` in a terminal.")
+        .login(&["goose", "configure"], None),
         Harness::new(
             "cursor",
             "Cursor",
             "Cursor's agent CLI.",
             vec![program("cursor-agent", &["acp"])],
         )
-        .login_hint("Run `cursor-agent login` in a terminal."),
+        .login_hint("Run `cursor-agent login` in a terminal.")
+        .login(&["cursor-agent", "login"], None),
         Harness::new(
             "kiro",
             "Kiro CLI",

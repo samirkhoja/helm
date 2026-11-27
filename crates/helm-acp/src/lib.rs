@@ -12,7 +12,7 @@ mod process;
 
 pub use connection::{
     AgentCommand, AgentHandle, AgentInfo, AgentOutput, AuthChoice, McpServerSpec,
-    PendingPermission, SessionOrigin, SessionReady, SessionSetup, start,
+    PendingPermission, SessionOrigin, SessionReady, SessionSetup, provider_variable, start,
 };
 pub use normalize::normalize_update;
 pub use process::AgentLaunch;

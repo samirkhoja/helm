@@ -16,7 +16,7 @@ use std::sync::mpsc;
 
 use anyhow::{Context as _, Result};
 use helm_core::swarm::{Swarm, SwarmMessage};
-use helm_core::{SwarmId, ThreadEvent, ThreadId};
+use helm_core::{ProjectId, SwarmId, ThreadEvent, ThreadId};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 pub use records::{ProjectRecord, ThreadRecord, now_ms};
@@ -68,6 +68,16 @@ impl Store {
     /// Hides a thread from the sidebar, keeping its history.
     pub fn archive_thread(&self, thread: ThreadId) {
         self.send(Op::ArchiveThread(thread));
+    }
+
+    /// Deletes a project with all its threads, their histories and its swarms.
+    pub fn delete_project(&self, project: ProjectId) {
+        self.send(Op::DeleteProject(project));
+    }
+
+    /// Brings an archived thread back.
+    pub fn unarchive_thread(&self, thread: ThreadId) {
+        self.send(Op::UnarchiveThread(thread));
     }
 
     /// Saves a swarm's roster, settings and board (not its messages).
@@ -122,12 +132,27 @@ impl Store {
     /// Threads that are not archived, most recently active first.
     pub fn load_threads(&self) -> Result<Vec<ThreadRecord>> {
         let conn = open_connection(&self.path)?;
-        let mut statement = conn.prepare(
-            "SELECT id, project_id, title, harness_id, root_path, agent_name, acp_session_id,
-                    unread, next_turn, created_at, updated_at, swarm_id
-             FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {} FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC",
+            ThreadRecord::COLUMNS
+        ))?;
         let rows = statement.query_map([], ThreadRecord::from_row)?;
+        rows.filter_map(skip_bad_row).collect()
+    }
+
+    /// Archived threads outside swarms (a swarm's threads go with it), most
+    /// recently archived first, each with when it was archived.
+    pub fn load_archived_threads(&self) -> Result<Vec<(ThreadRecord, i64)>> {
+        let conn = open_connection(&self.path)?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {}, archived_at FROM threads
+             WHERE archived_at IS NOT NULL AND swarm_id IS NULL ORDER BY archived_at DESC",
+            ThreadRecord::COLUMNS
+        ))?;
+        let rows = statement.query_map([], |row| {
+            let archived_at: i64 = row.get(ThreadRecord::COLUMN_COUNT)?;
+            Ok(ThreadRecord::from_row(row)?.map(|record| (record, archived_at)))
+        })?;
         rows.filter_map(skip_bad_row).collect()
     }
 

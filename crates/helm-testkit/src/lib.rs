@@ -20,7 +20,8 @@
 //!   permission, and report whether the edit was applied.
 //!
 //! Environment switches: `FAKE_ACP_SKIP_TESTS=1` (peers don't ask to run
-//! tests), `FAKE_ACP_AUTH=1` (sign-in required),
+//! tests), `FAKE_ACP_AUTH=1` (sign-in required; also `key` for an API key in
+//! `OPENAI_API_KEY`, or `file:<path>` for "signed in once the file exists"),
 //! `FAKE_ACP_NO_LOAD=1`, `FAKE_ACP_RESUME=1`, `FAKE_ACP_SYSTEM_PROMPT=1`
 //! (accepts a system prompt) and `FAKE_ACP_WRITE=1` (swarm tasks write a file
 //! in the session's folder).

@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -17,11 +18,11 @@ use crate::thread::ThreadStatus;
 pub fn tool_icon(kind: ToolKind) -> IconName {
     match kind {
         ToolKind::Read => IconName::FileText,
-        ToolKind::Edit => IconName::FilePen,
-        ToolKind::Delete => IconName::CircleX,
-        ToolKind::Move => IconName::Move,
-        ToolKind::Search => IconName::TextSearch,
-        ToolKind::Execute => IconName::Terminal,
+        ToolKind::Edit => IconName::FilePenLine,
+        ToolKind::Delete => IconName::Trash,
+        ToolKind::Move => IconName::ArrowRightLeft,
+        ToolKind::Search => IconName::Search,
+        ToolKind::Execute => IconName::SquareTerminal,
         ToolKind::Think => IconName::Brain,
         ToolKind::Fetch => IconName::Globe,
         ToolKind::SwitchMode => IconName::ArrowRightLeft,
@@ -100,6 +101,112 @@ pub fn status_icon(look: Option<&StatusLook>) -> AnyElement {
             .into_any_element(),
         None => slot.into_any_element(),
     }
+}
+
+/// An agent's tile: one or two letters on a tint of its colour. Letters,
+/// not vendor logos, so every agent from the registry gets one.
+pub fn agent_mark(harness_id: &str, name: &str) -> (SharedString, Hsla) {
+    let known = match harness_id {
+        "claude-acp" => Some(("C", palette::accent())),
+        "codex-acp" => Some(("Cx", palette::sand())),
+        "gemini" => Some(("G", palette::running())),
+        "github-copilot-cli" => Some(("Co", palette::review())),
+        "opencode" => Some(("O", palette::success())),
+        "goose" => Some(("Gs", palette::attention())),
+        "cursor" => Some(("Cu", palette::muted())),
+        "antigravity-acp" => Some(("Ag", palette::wheat())),
+        "kiro" => Some(("K", palette::review())),
+        _ => None,
+    };
+    match known {
+        Some((letters, color)) => (letters.into(), color),
+        None => {
+            let letter = name
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".into());
+            (letter.into(), palette::muted())
+        }
+    }
+}
+
+/// A dot on an agent tile's corner: blue while running, amber when it
+/// needs you, clay when unread, red when it failed. Always paired with a
+/// word somewhere in the row.
+pub fn status_dot(status: &ThreadStatus, unread: bool) -> Option<Hsla> {
+    match status {
+        ThreadStatus::Starting | ThreadStatus::Running => Some(palette::running()),
+        ThreadStatus::NeedsApproval | ThreadStatus::NeedsSignIn => Some(palette::attention()),
+        ThreadStatus::Failed => Some(palette::danger()),
+        _ if unread => Some(palette::accent()),
+        _ => None,
+    }
+}
+
+/// The agent tile, `size` px square, with an optional status dot whose
+/// ring matches `ring` (the background it sits on).
+pub fn agent_tile(
+    harness_id: &str,
+    name: &str,
+    size: f32,
+    dot: Option<Hsla>,
+    ring: Hsla,
+) -> AnyElement {
+    let (letters, color) = agent_mark(harness_id, name);
+    let font = if letters.len() > 1 {
+        size * 0.48
+    } else {
+        size * 0.54
+    };
+    let dot_size = if size >= 20. { 8. } else { 7. };
+    div()
+        .relative()
+        .flex_shrink_0()
+        .size(px(size))
+        .rounded(px(size * 0.3))
+        .bg(color.opacity(0.16))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(font))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color)
+        .child(letters)
+        .when_some(dot, |tile, dot| {
+            tile.child(
+                div()
+                    .absolute()
+                    .right(px(-3.))
+                    .bottom(px(-3.))
+                    .size(px(dot_size + 4.))
+                    .rounded_full()
+                    .bg(ring)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(dot_size)).rounded_full().bg(dot)),
+            )
+        })
+        .into_any_element()
+}
+
+/// A swarm's tile: the group icon on a soft tint of the accent.
+pub fn swarm_tile(size: f32) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .size(px(size))
+        .rounded(px(size * 0.3))
+        .bg(palette::accent().opacity(0.10))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            Icon::new(IconName::UsersRound)
+                .with_size(px(size * 0.7))
+                .text_color(palette::accent()),
+        )
+        .into_any_element()
 }
 
 pub fn icon(name: IconName) -> Icon {
@@ -350,6 +457,58 @@ pub fn patch_block(patch: &str, cx: &App) -> impl IntoElement + use<> {
                     .child("Diff truncated"),
             )
         })
+}
+
+/// A spinner that is a view of its own, so its animation redraws only
+/// itself rather than the (large) view it sits in.
+pub struct BusySpinner {
+    color: Hsla,
+}
+
+impl BusySpinner {
+    pub fn new(color: Hsla) -> Self {
+        Self { color }
+    }
+}
+
+impl Render for BusySpinner {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Spinner::new().small().color(self.color)
+    }
+}
+
+/// An agent's name for pickers, saying when it isn't ready to run.
+pub fn harness_label(harness: &helm_harness::Harness, cx: &App) -> String {
+    use helm_harness::Availability;
+    match crate::app_state::AppState::global(cx).availability(&harness.id) {
+        None | Some(Availability::Ready) => harness.name.clone(),
+        Some(Availability::Installable { .. }) => {
+            format!("{} (downloads on first use)", harness.name)
+        }
+        Some(Availability::Missing { .. }) => format!("{} (not installed)", harness.name),
+    }
+}
+
+/// A masked field for pasting an API key.
+pub fn api_key_input(window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(true)
+            .placeholder("Paste the API key")
+    })
+}
+
+/// The frame drawn around a text field that has none of its own.
+pub fn framed_field(input: &Entity<InputState>) -> Div {
+    div()
+        .flex_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(palette::hairline())
+        .bg(palette::base())
+        .child(Input::new(input).appearance(false))
 }
 
 #[cfg(test)]

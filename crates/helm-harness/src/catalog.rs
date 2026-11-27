@@ -21,6 +21,9 @@ pub struct HarnessPrefs {
     pub hidden: Vec<String>,
     /// The harness new threads start with.
     pub default: Option<String>,
+    /// API keys saved in the OS credential store, as `harness/VARIABLE`
+    /// (the values are never here).
+    pub keys: Vec<String>,
 }
 
 /// One entry in `harnesses.json`.
@@ -39,6 +42,10 @@ pub struct HarnessOverride {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub disabled: bool,
+    /// A login command Helm can run for it in its sign-in terminal.
+    pub login: Option<Vec<String>>,
+    /// The environment variable an API key for it goes in.
+    pub api_key_env: Option<String>,
 }
 
 /// Where the user's harness definitions live.
@@ -247,6 +254,12 @@ fn apply_override(harness: &mut Harness, entry: &HarnessOverride) {
     if let Some(description) = &entry.description {
         harness.description = description.clone();
     }
+    if let Some(login) = entry.login.clone().filter(|login| !login.is_empty()) {
+        harness.login_command = Some(login);
+    }
+    if let Some(name) = &entry.api_key_env {
+        harness.api_key_env = Some(name.clone());
+    }
     for (key, value) in &entry.env {
         harness.env.retain(|(existing, _)| existing != key);
         harness.env.push((key.clone(), value.clone()));
@@ -266,6 +279,9 @@ fn custom(entry: &HarnessOverride) -> Option<Harness> {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
         login_hint: None,
+        login_command: entry.login.clone().filter(|login| !login.is_empty()),
+        login_note: None,
+        api_key_env: entry.api_key_env.clone(),
         source: HarnessSource::Custom,
         website: None,
     })

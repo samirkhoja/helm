@@ -62,6 +62,12 @@ pub struct ThreadRecord {
 }
 
 impl ThreadRecord {
+    /// The columns [`ThreadRecord::from_row`] reads, in order.
+    pub(crate) const COLUMNS: &'static str = "id, project_id, title, harness_id, root_path, \
+         agent_name, acp_session_id, unread, next_turn, created_at, updated_at, swarm_id";
+    /// How many there are: a query's next column is at this index.
+    pub(crate) const COLUMN_COUNT: usize = 12;
+
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Option<Self>> {
         let id: String = row.get(0)?;
         let project_id: String = row.get(1)?;

@@ -5,10 +5,23 @@
 //! also shown with an icon and a word.
 
 use gpui_kit::component::{Theme, ThemeMode, ThemeTokens};
-use gpui_kit::{App, Hsla, rgb, rgba};
+use gpui_kit::{App, Hsla, rgba};
 
-fn hex(value: u32) -> Hsla {
-    rgb(value).into()
+pub fn hex(value: u32) -> Hsla {
+    gpui_kit::rgb(value).into()
+}
+
+/// The palette's main colors as RGB values, for places that need them raw
+/// (the terminal's color table).
+pub mod rgb {
+    pub const BASE: u32 = 0x1b1a18;
+    pub const TEXT: u32 = 0xece7de;
+    pub const ACCENT: u32 = 0xd9a07f;
+    pub const RUNNING: u32 = 0x8fa9c4;
+    pub const ATTENTION: u32 = 0xd6a85c;
+    pub const REVIEW: u32 = 0xb3a6cf;
+    pub const SUCCESS: u32 = 0x9bb68a;
+    pub const DANGER: u32 = 0xd68a78;
 }
 
 fn hexa(value: u32) -> Hsla {
@@ -21,7 +34,7 @@ pub mod palette {
 
     /// The thread area behind the transcript.
     pub fn base() -> Hsla {
-        hex(0x1b1a18)
+        hex(rgb::BASE)
     }
     /// Sidebar and rail.
     pub fn panel() -> Hsla {
@@ -41,7 +54,7 @@ pub mod palette {
         hexa(0xffeed614)
     }
     pub fn text() -> Hsla {
-        hex(0xece7de)
+        hex(rgb::TEXT)
     }
     pub fn muted() -> Hsla {
         hex(0xb5aea3)
@@ -51,27 +64,27 @@ pub mod palette {
     }
     /// Clay: links, selection and focus.
     pub fn accent() -> Hsla {
-        hex(0xd9a07f)
+        hex(rgb::ACCENT)
     }
     /// An agent is working (dusty blue).
     pub fn running() -> Hsla {
-        hex(0x8fa9c4)
+        hex(rgb::RUNNING)
     }
     /// Something waits on you (ochre).
     pub fn attention() -> Hsla {
-        hex(0xd6a85c)
+        hex(rgb::ATTENTION)
     }
     /// Waiting for review (muted lavender).
     pub fn review() -> Hsla {
-        hex(0xb3a6cf)
+        hex(rgb::REVIEW)
     }
     /// Finished or added (sage).
     pub fn success() -> Hsla {
-        hex(0x9bb68a)
+        hex(rgb::SUCCESS)
     }
     /// Failed or removed (terracotta).
     pub fn danger() -> Hsla {
-        hex(0xd68a78)
+        hex(rgb::DANGER)
     }
     pub fn diff_added_bg() -> Hsla {
         hexa(0x9bb68a1c)
@@ -80,6 +93,14 @@ pub mod palette {
         hexa(0xd68a781c)
     }
     /// A highlighted line, such as a search hit.
+    /// Codex's tile, and the send button.
+    pub fn sand() -> Hsla {
+        hex(0xd9cfbf)
+    }
+    /// Google Antigravity's tile.
+    pub fn wheat() -> Hsla {
+        hex(0xc9b38a)
+    }
     pub fn accent_soft() -> Hsla {
         hexa(0xd9a07f24)
     }

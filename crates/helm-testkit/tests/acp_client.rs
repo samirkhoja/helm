@@ -43,7 +43,7 @@ async fn drive(
                 panic!("agent exited early: {code:?}\n{stderr_tail}")
             }
             AgentOutput::NeedsAuth { methods, .. } => panic!("unexpected sign-in: {methods:?}"),
-            AgentOutput::Ready(_) => {}
+            AgentOutput::Ready(_) | AgentOutput::SignedIn => {}
         }
     }
 }
@@ -384,6 +384,7 @@ fn session_setup_reaches_the_agent() {
             env: vec![],
         }],
         system_prompt: Some("You are ada.\nMore lines.".into()),
+        ..SessionSetup::default()
     };
     for (supported, expected) in [
         (true, "mcp: helm; system prompt: You are ada."),
@@ -405,6 +406,132 @@ fn session_setup_reaches_the_agent() {
         handle.shutdown();
         driver.join().unwrap();
     }
+}
+
+#[test]
+fn api_key_sign_in_reads_the_key_from_the_environment() {
+    // Without a key, the method is offered but refused.
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_AUTH", "key"), ("OPENAI_API_KEY", "")]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    let methods = match futures::executor::block_on(outputs.recv()).unwrap() {
+        AgentOutput::NeedsAuth { methods, .. } => methods,
+        other => panic!("expected a sign-in request, got {other:?}"),
+    };
+    assert_eq!(methods[0].id, "api-key");
+    assert_eq!(methods[0].api_key_provider.as_deref(), Some("openai"));
+    handle.send(AgentCommand::Authenticate {
+        method_id: "api-key".into(),
+    });
+    assert!(matches!(
+        futures::executor::block_on(outputs.recv()).unwrap(),
+        AgentOutput::NeedsAuth { error: Some(_), .. }
+    ));
+    handle.shutdown();
+    driver.join().unwrap();
+
+    // With a key in its environment, the same method signs in.
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_AUTH", "key"), ("OPENAI_API_KEY", "sk-test")]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    assert!(matches!(
+        futures::executor::block_on(outputs.recv()).unwrap(),
+        AgentOutput::NeedsAuth { .. }
+    ));
+    handle.send(AgentCommand::Authenticate {
+        method_id: "api-key".into(),
+    });
+    assert_eq!(ready(&outputs).agent.auth_methods[0].id, "api-key");
+    handle.shutdown();
+    driver.join().unwrap();
+
+    // A key the user saved in Helm is used without asking.
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_AUTH", "key"), ("OPENAI_API_KEY", "sk-test")]),
+        None,
+        SessionSetup {
+            api_keys: vec!["OPENAI_API_KEY".into()],
+            ..SessionSetup::default()
+        },
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    assert_eq!(ready(&outputs).agent.auth_methods[0].id, "api-key");
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn a_turn_can_end_needing_sign_in_without_any_method() {
+    let place = tempfile_dir();
+    let marker = place.join("signed-in");
+    let mode = format!("file:{}", marker.display());
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_AUTH", mode.as_str())]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    let ready = ready(&outputs);
+    assert!(
+        ready.agent.auth_methods.is_empty(),
+        "like Claude Code: no ACP sign-in method"
+    );
+    handle.prompt(1, "plain hello");
+    let mut transcript = Transcript::new();
+    let mut stop = None;
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |_| {},
+        |event| {
+            if let ThreadEvent::TurnEnded { stop_reason, .. } = event {
+                stop = Some(stop_reason.clone());
+                true
+            } else {
+                false
+            }
+        },
+    ));
+    assert_eq!(stop, Some(StopReason::AuthRequired));
+    // The client hears that sign-in is needed, with no way to do it over ACP.
+    match futures::executor::block_on(outputs.recv()).unwrap() {
+        AgentOutput::NeedsAuth { methods, error } => {
+            assert!(methods.is_empty() && error.is_none());
+        }
+        other => panic!("expected a sign-in request, got {other:?}"),
+    }
+
+    // Once the user signs in outside the session, the next prompt works.
+    std::fs::write(&marker, "").unwrap();
+    handle.prompt(2, "plain again");
+    futures::executor::block_on(drive(&outputs, &mut transcript, |_| {}, turn_ended));
+    assert_eq!(transcript.last_agent_text(), Some("You said: plain again"));
+    handle.shutdown();
+    driver.join().unwrap();
+    let _ = std::fs::remove_dir_all(place);
+}
+
+fn tempfile_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "helm-acp-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 mod swarm {
@@ -452,6 +579,7 @@ mod swarm {
                 ],
             }],
             system_prompt: Some(swarm.briefing(handle)),
+            ..SessionSetup::default()
         }
     }
 

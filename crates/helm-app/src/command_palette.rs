@@ -157,8 +157,8 @@ impl Palette {
         palette
     }
 
-    /// Types `query` into the search field (development builds only).
-    #[cfg(feature = "dev-tools")]
+    /// Puts `query` in the search field, as if typed (the rail's "Open a
+    /// file…" starts a `/` file search this way).
     pub fn type_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         self.state
             .update(cx, |state, cx| state.set_query(query.clone(), window, cx));
