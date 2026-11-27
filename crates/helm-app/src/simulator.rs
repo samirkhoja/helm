@@ -7,7 +7,8 @@
 //! every folder's Simulator tab shows.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::SQRT_2;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,10 +20,14 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use helm_sim::{Device, Screen};
+use helm_sim::{Device, Screen, ScreenShape};
 
 use crate::terminal::{SendEscape, SendTab};
 use crate::theme::palette;
+
+/// The frame's bezel, at most, and its colour.
+const BEZEL: f32 = 12.;
+const BEZEL_COLOR: u32 = 0x0d0d0e;
 
 /// How long the tab may go unseen before it stops taking pictures.
 const UNSEEN: Duration = Duration::from_millis(1500);
@@ -112,6 +117,8 @@ pub struct SimulatorView {
     screen_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// A finger is down (the mouse was pressed on the screen).
     touching: bool,
+    /// Each device type's screen outlines, once read (for the frame).
+    shapes: HashMap<String, Vec<(u32, ScreenShape)>>,
     /// Wakes the capture loop when the tab comes back into view.
     shown_again: async_channel::Sender<()>,
     _capture: Task<()>,
@@ -139,6 +146,7 @@ impl SimulatorView {
             focus: cx.focus_handle(),
             screen_bounds: Rc::new(Cell::new(None)),
             touching: false,
+            shapes: HashMap::new(),
             shown_again,
             _capture: cx.spawn(async move |this, cx| capture(this, woken, cx).await),
         }
@@ -295,6 +303,7 @@ impl SimulatorView {
                     return;
                 }
                 self.devices = Some(devices);
+                self.load_shapes(cx);
                 // A device that stopped takes its live screen with it.
                 if self
                     .selected_device()
@@ -523,6 +532,65 @@ impl SimulatorView {
         }
     }
 
+    /// Reads the chosen device's screen outlines from Xcode, once per type.
+    fn load_shapes(&mut self, cx: &mut Context<Self>) {
+        let Some(device_type) = self
+            .selected_device()
+            .map(|device| device.device_type.clone())
+            .filter(|device_type| !self.shapes.contains_key(device_type))
+        else {
+            return;
+        };
+        // Marks it as being read, so it's read once.
+        self.shapes.insert(device_type.clone(), Vec::new());
+        cx.spawn(async move |this, cx| {
+            let shapes = cx
+                .background_executor()
+                .spawn({
+                    let device_type = device_type.clone();
+                    async move { helm_sim::screen_shapes(&device_type) }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.shapes.insert(device_type, shapes);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The shown screen's corner radii, in the picture's pixels and turned
+    /// as the picture is: the frame follows them.
+    fn outline(&self) -> [f32; 4] {
+        let shapes = self
+            .selected_device()
+            .and_then(|device| self.shapes.get(&device.device_type));
+        let (screen, turns) = self.shown_screen();
+        shapes
+            .and_then(|shapes| {
+                shapes
+                    .iter()
+                    .find(|(id, _)| Some(*id) == screen)
+                    .or_else(|| shapes.first())
+            })
+            .map(|(_, shape)| shape.turned(turns))
+            .unwrap_or_default()
+    }
+
+    /// The shown screen's number, if known, and the quarter turns its
+    /// picture was turned to stand upright.
+    fn shown_screen(&self) -> (Option<u32>, u8) {
+        #[cfg(target_os = "macos")]
+        if self.live_active()
+            && let Some(device) = self.live.as_ref().and_then(|live| live.device.as_ref())
+        {
+            let screen = device.screens().get(device.current_screen());
+            return (screen.map(|screen| screen.id), device.current_turns());
+        }
+        // simctl's pictures come upright.
+        (self.display, 0)
+    }
+
     pub fn select(&mut self, udid: String, cx: &mut Context<Self>) {
         if self.selected.as_ref() != Some(&udid) {
             self.stop_live();
@@ -535,6 +603,7 @@ impl SimulatorView {
             self.display_chosen = false;
             self.dark = 0;
             self.error = None;
+            self.load_shapes(cx);
             cx.notify();
         }
     }
@@ -633,7 +702,7 @@ impl SimulatorView {
             .child(div().flex_1())
             .when(screens.len() > 1, |row| {
                 let shown = current_screen
-                    .map(|index| format!("Screen {}", index + 1))
+                    .map(|index| screen_name(&screens, index))
                     .unwrap_or_else(|| "Screen".into());
                 row.child(
                     Button::new("sim-display")
@@ -641,25 +710,18 @@ impl SimulatorView {
                         .ghost()
                         .xsmall()
                         .dropdown_caret(true)
-                        .tooltip("This device has more than one screen")
+                        .tooltip("Which screen to show. Helm follows the lit one until you pick.")
                         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                            for (index, screen) in screens.iter().enumerate() {
+                            for index in 0..screens.len() {
                                 let this = this.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(format!(
-                                        "Screen {} · {}×{}",
-                                        index + 1,
-                                        screen.width,
-                                        screen.height
-                                    ))
-                                    .checked(current_screen == Some(index))
-                                    .on_click(
-                                        move |_, _, cx| {
+                                    PopupMenuItem::new(screen_name(&screens, index))
+                                        .checked(current_screen == Some(index))
+                                        .on_click(move |_, _, cx| {
                                             let _ = this.update(cx, |view, cx| {
                                                 view.choose_screen(index, cx)
                                             });
-                                        },
-                                    ),
+                                        }),
                                 );
                             }
                             menu
@@ -770,13 +832,16 @@ impl SimulatorView {
             let bounds = self.screen_bounds.clone();
             let interactive = self.input().is_some();
             let focused = self.focus.is_focused(window);
-            let problem = self
-                .live
-                .as_ref()
-                .and_then(|live| live.device.as_ref())
-                .and_then(|device| device.input_problem());
+            let device = self.live.as_ref().and_then(|live| live.device.as_ref());
+            let problem = device.and_then(|device| device.input_problem());
+            let reachable = device.is_some_and(|device| device.touches_shown_screen());
+            let picture = frame.size();
+            let picture = (picture.0 as f32, picture.1 as f32);
+            let outline = self.outline();
             let hint: SharedString = if let Some(problem) = problem {
                 format!("View only: {problem}.").into()
+            } else if interactive && !reachable {
+                "Helm can't tap this screen yet.".into()
             } else if !interactive {
                 "View only.".into()
             } else if focused {
@@ -822,27 +887,15 @@ impl SimulatorView {
                                 view.send_key(helm_sim::keys::TAB)
                             }),
                         )
-                        .child(
-                            div()
-                                .relative()
+                        .child(framed(
+                            surface(frame.0.clone())
+                                .object_fit(ObjectFit::Contain)
                                 .size_full()
-                                .child(
-                                    surface(frame.0.clone())
-                                        .object_fit(ObjectFit::Contain)
-                                        .size_full(),
-                                )
-                                .child(
-                                    // Records where the screen is, for clicks.
-                                    canvas(
-                                        move |area, _, _| bounds.set(Some(area)),
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full(),
-                                ),
-                        ),
+                                .into_any_element(),
+                            picture,
+                            outline,
+                            Some(bounds),
+                        )),
                 )
                 .child(
                     div()
@@ -869,20 +922,136 @@ impl SimulatorView {
             }
             return waiting("Getting the screen…");
         };
+        let size = frame.size(0);
+        let picture = (size.width.0 as f32, size.height.0 as f32);
         div()
             .flex_1()
             .min_h_0()
             .p_4()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
+            .child(framed(
                 img(frame)
                     .size_full()
                     .object_fit(ObjectFit::Contain)
-                    .rounded(px(18.)),
-            )
+                    .into_any_element(),
+                picture,
+                self.outline(),
+                None,
+            ))
             .into_any_element()
+    }
+}
+
+/// A device's screen in a simple frame: a dark bezel hugging the picture
+/// and following the screen's own outline (`corners`, its radii in the
+/// picture's pixels), so a foldable's square hinge side shows. `picture` is
+/// drawn fitted inside; `bounds` records where, for clicks.
+fn framed(
+    picture: AnyElement,
+    size: (f32, f32),
+    corners: [f32; 4],
+    bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
+) -> Div {
+    div().relative().size_full().child(picture).child(
+        canvas(
+            move |area, _, _| {
+                if let Some(bounds) = &bounds {
+                    bounds.set(Some(area));
+                }
+            },
+            move |area, _, window, _| paint_bezel(area, size, corners, window),
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
+}
+
+/// Draws the bezel around a `size` picture fitted (contained) in `area`.
+fn paint_bezel(area: Bounds<Pixels>, size: (f32, f32), corners: [f32; 4], window: &mut Window) {
+    let (width, height) = (f32::from(area.size.width), f32::from(area.size.height));
+    if size.0 <= 0. || size.1 <= 0. || width <= 0. || height <= 0. {
+        return;
+    }
+    let scale = (width / size.0).min(height / size.1);
+    let shown = gpui_kit::size(px(size.0 * scale), px(size.1 * scale));
+    let screen = Bounds::new(
+        area.origin
+            + point(
+                (area.size.width - shown.width) / 2.,
+                (area.size.height - shown.height) / 2.,
+            ),
+        shown,
+    );
+    let bezel = (f32::from(shown.width.min(shown.height)) * 0.035).clamp(5., BEZEL);
+    // A ring's inside is rounded by its outside radius less its width, so a
+    // ring `width` wide, rounded by the screen's radius plus that, rounds the
+    // picture's corners off with the screen's own radius.
+    let ring = |width: f32| {
+        let around = |radius: f32| px(radius * scale + width);
+        (
+            screen.dilate(px(width)),
+            Corners {
+                top_left: around(corners[0]),
+                top_right: around(corners[1]),
+                bottom_right: around(corners[2]),
+                bottom_left: around(corners[3]),
+            },
+        )
+    };
+    // Where a corner is very round, the picture's square corner reaches
+    // past the bezel's outside: hide it under a wider ring in the tab's own
+    // colour first.
+    let largest = corners.iter().fold(0f32, |most, radius| most.max(*radius)) * scale;
+    let cover_width = bezel.max(largest * (SQRT_2 - 1.)) + 2.;
+    let (cover, cover_radii) = ring(cover_width);
+    window.paint_quad(quad(
+        cover,
+        cover_radii,
+        transparent_black(),
+        px(cover_width),
+        palette::base(),
+        BorderStyle::Solid,
+    ));
+    let (device, radii) = ring(bezel);
+    window.paint_quad(quad(
+        device,
+        radii,
+        transparent_black(),
+        px(bezel),
+        crate::theme::hex(BEZEL_COLOR),
+        BorderStyle::Solid,
+    ));
+    // A faint edge, so the device stands out from the dark rail.
+    window.paint_quad(quad(
+        device.dilate(px(1.)),
+        Corners {
+            top_left: radii.top_left + px(1.),
+            top_right: radii.top_right + px(1.),
+            bottom_right: radii.bottom_right + px(1.),
+            bottom_left: radii.bottom_left + px(1.),
+        },
+        transparent_black(),
+        px(1.),
+        palette::hairline(),
+        BorderStyle::Solid,
+    ));
+}
+
+/// What to call screen `index`: a foldable's two by where they are (the
+/// inner one is the bigger), any others by number.
+fn screen_name(screens: &[Screen], index: usize) -> String {
+    let area = |screen: &Screen| u64::from(screen.width) * u64::from(screen.height);
+    match screens {
+        [a, b] => {
+            let (this, other) = if index == 0 { (a, b) } else { (b, a) };
+            if area(this) > area(other) {
+                "Inner screen".into()
+            } else {
+                "Outer screen".into()
+            }
+        }
+        _ => format!("Screen {}", index + 1),
     }
 }
 

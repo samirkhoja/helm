@@ -10,7 +10,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::transmute;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -85,6 +85,9 @@ struct Shared {
     current: AtomicUsize,
     /// The screen was picked by hand: don't follow the lit one.
     chosen: AtomicBool,
+    /// Quarter turns clockwise that stand each screen's picture upright (its
+    /// interface turns while its panel stays put).
+    turns: Vec<AtomicU8>,
     converter: Mutex<Converter>,
     on_frame: Box<dyn Fn(Frame) + Send + Sync>,
 }
@@ -119,6 +122,7 @@ unsafe extern "C" {
         destination: &CVPixelBuffer,
     ) -> i32;
     fn VTPixelTransferSessionInvalidate(session: *mut c_void);
+    fn VTSessionSetProperty(session: *mut c_void, key: *const c_void, value: *const c_void) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -173,7 +177,7 @@ impl LiveDevice {
         let register = sel!(
             registerScreenCallbacksWithUUID:callbackQueue:frameCallback:surfacesChangedCallback:propertiesChangedCallback:
         );
-        let mut found: Vec<(Id, Screen)> = Vec::new();
+        let mut found: Vec<(Id, Screen, u8)> = Vec::new();
         for port in unsafe { array(ports) } {
             let descriptor = unsafe {
                 responds(port, sel!(descriptor))
@@ -214,6 +218,7 @@ impl LiveDevice {
                     height: height as u32,
                     id,
                 },
+                unsafe { upright_turns(properties) },
             ));
         }
         if found.is_empty() {
@@ -221,12 +226,16 @@ impl LiveDevice {
         }
 
         let shared = Arc::new(Shared {
-            screens: found.iter().map(|(_, screen)| screen.clone()).collect(),
+            screens: found.iter().map(|(_, screen, _)| screen.clone()).collect(),
             surfaces: Mutex::new(vec![None; found.len()]),
             dark: found.iter().map(|_| AtomicBool::new(false)).collect(),
             sampled: Mutex::new(vec![None; found.len()]),
             current: AtomicUsize::new(0),
             chosen: AtomicBool::new(false),
+            turns: found
+                .iter()
+                .map(|(_, _, turns)| AtomicU8::new(*turns))
+                .collect(),
             converter: Mutex::new(Converter::new()?),
             on_frame,
         });
@@ -234,7 +243,7 @@ impl LiveDevice {
         let queue_ptr = DispatchRetained::as_ptr(&queue).as_ptr() as *mut c_void;
 
         let mut subscriptions = Vec::new();
-        for (index, (descriptor, _)) in found.iter().enumerate() {
+        for (index, (descriptor, _, _)) in found.iter().enumerate() {
             // The blocks cross to CoreSimulator's process, which needs each
             // one's type signature.
             let on_change = {
@@ -250,8 +259,16 @@ impl LiveDevice {
                     },
                 )
             };
-            let on_properties =
-                RcBlock::with_encoding::<_, _, _, PropertiesBlock>(|_properties: Id| {});
+            // The interface turned (a foldable opened, a device rotated).
+            let on_properties = {
+                let shared = shared.clone();
+                RcBlock::with_encoding::<_, _, _, PropertiesBlock>(move |properties: Id| {
+                    let turns = unsafe { upright_turns(properties) };
+                    if shared.turns[index].swap(turns, Ordering::Relaxed) != turns {
+                        shared.changed(index);
+                    }
+                })
+            };
             let uuid = NSUUID::new();
             // The callee copies the blocks.
             msg!(
@@ -291,6 +308,13 @@ impl LiveDevice {
         self.shared.current.load(Ordering::Relaxed)
     }
 
+    /// Quarter turns clockwise the shown screen's frames have been turned to
+    /// stand upright.
+    pub fn current_turns(&self) -> u8 {
+        let index = self.current_screen().min(self.shared.turns.len() - 1);
+        self.shared.turns[index].load(Ordering::Relaxed)
+    }
+
     /// Whether touches, keys and buttons can be sent.
     pub fn has_input(&self) -> bool {
         self.input.is_ok()
@@ -301,23 +325,31 @@ impl LiveDevice {
         self.input.as_ref().err().map(String::as_str)
     }
 
+    /// Whether touches reach the shown screen. Only the main screen (the
+    /// lowest number) takes them: a foldable's inner screen doesn't yet.
+    pub fn touches_shown_screen(&self) -> bool {
+        let screens = &self.shared.screens;
+        let current = &screens[self.current_screen().min(screens.len() - 1)];
+        screens.iter().map(|screen| screen.id).min() == Some(current.id)
+    }
+
     /// A finger on the shown screen at `(x, y)`, as fractions of its width
-    /// and height: put down or moved (`down`), or lifted.
+    /// and height as shown (upright): put down or moved (`down`), or lifted.
     pub fn touch(&self, x: f64, y: f64, down: bool) {
         let Ok(input) = &self.input else {
             return;
         };
-        let screens = &self.shared.screens;
-        let current = &screens[self.current_screen().min(screens.len() - 1)];
-        // The main screen (the lowest number) is the touch screen's usual
-        // target; another screen is named by its number.
-        let main = screens.iter().map(|screen| screen.id).min() == Some(current.id);
-        let target = if main {
-            TOUCH_TARGET
-        } else {
-            current.id | 0x4000_0000
+        if !self.touches_shown_screen() {
+            return;
+        }
+        // The digitizer is the panel's: turn the point back.
+        let (x, y) = match self.current_turns() {
+            1 => (y, 1. - x),
+            2 => (1. - x, 1. - y),
+            3 => (1. - y, x),
+            _ => (x, y),
         };
-        input.touch(x.clamp(0., 1.), y.clamp(0., 1.), down, target);
+        input.touch(x.clamp(0., 1.), y.clamp(0., 1.), down);
     }
 
     /// A key, by its USB HID keyboard usage (see [`crate::key_usage`]).
@@ -456,7 +488,7 @@ impl Input {
         })
     }
 
-    fn touch(&self, x: f64, y: f64, down: bool, target: u32) {
+    fn touch(&self, x: f64, y: f64, down: bool) {
         let mut point = Point { x, y };
         let kind = if down { DOWN } else { UP } as usize;
         // The size is a unit square: the point is already a fraction.
@@ -464,7 +496,8 @@ impl Input {
             width: 1.,
             height: 1.,
         };
-        let message = unsafe { (self.touch)(&mut point, ptr::null_mut(), target, kind, unit, 0) };
+        let message =
+            unsafe { (self.touch)(&mut point, ptr::null_mut(), TOUCH_TARGET, kind, unit, 0) };
         self.send(message);
     }
 
@@ -576,11 +609,12 @@ impl Shared {
         if self.current.load(Ordering::Relaxed) != index {
             return;
         }
+        let turns = self.turns[index].load(Ordering::Relaxed);
         let frame = self
             .converter
             .lock()
             .ok()
-            .and_then(|mut converter| converter.convert(&surface));
+            .and_then(|mut converter| converter.convert(&surface, turns));
         if let Some(frame) = frame {
             (self.on_frame)(Frame(frame));
         }
@@ -612,13 +646,17 @@ fn is_dark(surface: &IOSurfaceRef) -> bool {
 }
 
 /// Turns the screen's BGRA framebuffer into the YUV buffers GPUI draws, on
-/// the GPU (VideoToolbox), into buffers reused from a pool.
+/// the GPU (VideoToolbox), into buffers reused from pools, standing it
+/// upright where the interface is turned.
 struct Converter {
     session: *mut c_void,
-    pool: Option<((usize, usize), CFRetained<CVPixelBufferPool>)>,
+    /// Pools of output buffers, by size (upright and as the panel is).
+    pools: Vec<((usize, usize), CFRetained<CVPixelBufferPool>)>,
+    /// Turns pictures; made the first time one needs turning.
+    rotator: Option<Rotator>,
 }
 
-// SAFETY: the session is only used under the converter's mutex.
+// SAFETY: the sessions are only used under the converter's mutex.
 unsafe impl Send for Converter {}
 
 impl Converter {
@@ -630,11 +668,12 @@ impl Converter {
         }
         Ok(Self {
             session,
-            pool: None,
+            pools: Vec::new(),
+            rotator: None,
         })
     }
 
-    fn convert(&mut self, surface: &IOSurfaceRef) -> Option<CFRetained<CVPixelBuffer>> {
+    fn convert(&mut self, surface: &IOSurfaceRef, turns: u8) -> Option<CFRetained<CVPixelBuffer>> {
         let mut source: *mut CVPixelBuffer = ptr::null_mut();
         let status = unsafe {
             CVPixelBufferCreateWithIOSurface(None, surface, None, NonNull::from(&mut source))
@@ -645,59 +684,84 @@ impl Converter {
         let source = unsafe { CFRetained::from_raw(NonNull::new(source)?) };
         // YUV 4:2:0 wants even sides.
         let size = (surface.width() & !1, surface.height() & !1);
-        let pool = self.pool(size)?;
-        let mut destination: *mut CVPixelBuffer = ptr::null_mut();
+        let converted = self.buffer(size)?;
+        let status =
+            unsafe { VTPixelTransferSessionTransferImage(self.session, &source, &converted) };
+        if status != 0 {
+            return None;
+        }
+        if turns.is_multiple_of(4) {
+            return Some(converted);
+        }
+        let upright = if turns.is_multiple_of(2) {
+            size
+        } else {
+            (size.1, size.0)
+        };
+        let turned = self.buffer(upright)?;
+        if self.rotator.is_none() {
+            self.rotator = Rotator::new();
+        }
+        // Without a rotator (before macOS 13) the picture stays as it is.
+        let turned_ok = self
+            .rotator
+            .as_mut()
+            .is_some_and(|rotator| rotator.turn(&converted, &turned, turns));
+        Some(if turned_ok { turned } else { converted })
+    }
+
+    /// A buffer of `size` from its pool, making the pool on first use.
+    fn buffer(&mut self, size: (usize, usize)) -> Option<CFRetained<CVPixelBuffer>> {
+        if !self.pools.iter().any(|(made_for, _)| *made_for == size) {
+            // A screen's two orientations are plenty to keep.
+            if self.pools.len() >= 2 {
+                self.pools.remove(0);
+            }
+            self.pools.push((size, make_pool(size)?));
+        }
+        let (_, pool) = self.pools.iter().find(|(made_for, _)| *made_for == size)?;
+        let mut buffer: *mut CVPixelBuffer = ptr::null_mut();
         let status = unsafe {
-            CVPixelBufferPool::create_pixel_buffer(None, pool, NonNull::from(&mut destination))
+            CVPixelBufferPool::create_pixel_buffer(None, pool, NonNull::from(&mut buffer))
         };
         if status != 0 {
             return None;
         }
-        let destination = unsafe { CFRetained::from_raw(NonNull::new(destination)?) };
-        let status =
-            unsafe { VTPixelTransferSessionTransferImage(self.session, &source, &destination) };
-        (status == 0).then_some(destination)
+        Some(unsafe { CFRetained::from_raw(NonNull::new(buffer)?) })
     }
+}
 
-    fn pool(&mut self, size: (usize, usize)) -> Option<&CVPixelBufferPool> {
-        if self
-            .pool
-            .as_ref()
-            .is_none_or(|(made_for, _)| *made_for != size)
-        {
-            let format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
-            let width = CFNumber::new_i64(size.0 as i64);
-            let height = CFNumber::new_i64(size.1 as i64);
-            let no_options = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
-            let yes: &CFBoolean = CFBoolean::new(true);
-            let keys: [&CFString; 5] = unsafe {
-                [
-                    kCVPixelBufferPixelFormatTypeKey,
-                    kCVPixelBufferWidthKey,
-                    kCVPixelBufferHeightKey,
-                    kCVPixelBufferIOSurfacePropertiesKey,
-                    kCVPixelBufferMetalCompatibilityKey,
-                ]
-            };
-            let values: [&CFType; 5] = [&format, &width, &height, &no_options, yes];
-            let attributes = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
-            let mut pool: *mut CVPixelBufferPool = ptr::null_mut();
-            let status = unsafe {
-                CVPixelBufferPool::create(
-                    None,
-                    None,
-                    Some(attributes.as_opaque()),
-                    NonNull::from(&mut pool),
-                )
-            };
-            if status != 0 {
-                return None;
-            }
-            let pool = unsafe { CFRetained::from_raw(NonNull::new(pool)?) };
-            self.pool = Some((size, pool));
-        }
-        self.pool.as_ref().map(|(_, pool)| &**pool)
+/// A pool of GPU-backed YUV buffers of one size.
+fn make_pool(size: (usize, usize)) -> Option<CFRetained<CVPixelBufferPool>> {
+    let format = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
+    let width = CFNumber::new_i64(size.0 as i64);
+    let height = CFNumber::new_i64(size.1 as i64);
+    let no_options = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+    let yes: &CFBoolean = CFBoolean::new(true);
+    let keys: [&CFString; 5] = unsafe {
+        [
+            kCVPixelBufferPixelFormatTypeKey,
+            kCVPixelBufferWidthKey,
+            kCVPixelBufferHeightKey,
+            kCVPixelBufferIOSurfacePropertiesKey,
+            kCVPixelBufferMetalCompatibilityKey,
+        ]
+    };
+    let values: [&CFType; 5] = [&format, &width, &height, &no_options, yes];
+    let attributes = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
+    let mut pool: *mut CVPixelBufferPool = ptr::null_mut();
+    let status = unsafe {
+        CVPixelBufferPool::create(
+            None,
+            None,
+            Some(attributes.as_opaque()),
+            NonNull::from(&mut pool),
+        )
+    };
+    if status != 0 {
+        return None;
     }
+    Some(unsafe { CFRetained::from_raw(NonNull::new(pool)?) })
 }
 
 impl Drop for Converter {
@@ -707,6 +771,98 @@ impl Drop for Converter {
             CFRelease(self.session);
         }
     }
+}
+
+type RotationCreateFn = unsafe extern "C" fn(*const c_void, *mut *mut c_void) -> i32;
+type RotateFn = unsafe extern "C" fn(*mut c_void, &CVPixelBuffer, &CVPixelBuffer) -> i32;
+type InvalidateFn = unsafe extern "C" fn(*mut c_void);
+
+/// VideoToolbox's pixel rotation (macOS 13 and later, so looked up rather
+/// than linked: Helm still starts on older systems).
+struct Rotator {
+    session: *mut c_void,
+    rotate: RotateFn,
+    invalidate: InvalidateFn,
+    /// `kVTPixelRotationPropertyKey_Rotation`, and the values for one, two
+    /// and three quarter turns clockwise.
+    key: *const c_void,
+    values: [*const c_void; 3],
+    /// The turns the session is set to.
+    set_to: u8,
+}
+
+impl Rotator {
+    fn new() -> Option<Self> {
+        let symbol = |name: &CStr| {
+            let pointer = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
+            (!pointer.is_null()).then_some(pointer)
+        };
+        // The constants are CFStringRef variables: read the pointer each holds.
+        let constant = |name: &CStr| {
+            symbol(name)
+                .map(|variable| unsafe { *(variable as *const *const c_void) })
+                .filter(|value| !value.is_null())
+        };
+        let create: RotationCreateFn =
+            unsafe { transmute(symbol(c"VTPixelRotationSessionCreate")?) };
+        let rotate: RotateFn = unsafe { transmute(symbol(c"VTPixelRotationSessionRotateImage")?) };
+        let invalidate: InvalidateFn =
+            unsafe { transmute(symbol(c"VTPixelRotationSessionInvalidate")?) };
+        let key = constant(c"kVTPixelRotationPropertyKey_Rotation")?;
+        let values = [
+            constant(c"kVTRotation_CW90")?,
+            constant(c"kVTRotation_180")?,
+            constant(c"kVTRotation_CCW90")?,
+        ];
+        let mut session = ptr::null_mut();
+        if unsafe { create(ptr::null(), &mut session) } != 0 || session.is_null() {
+            return None;
+        }
+        Some(Self {
+            session,
+            rotate,
+            invalidate,
+            key,
+            values,
+            set_to: 0,
+        })
+    }
+
+    /// Writes `source` turned `turns` quarter turns clockwise into
+    /// `destination`; false if it couldn't.
+    fn turn(&mut self, source: &CVPixelBuffer, destination: &CVPixelBuffer, turns: u8) -> bool {
+        let turns = turns % 4;
+        if turns == 0 {
+            return false;
+        }
+        if self.set_to != turns {
+            let value = self.values[turns as usize - 1];
+            if unsafe { VTSessionSetProperty(self.session, self.key, value) } != 0 {
+                return false;
+            }
+            self.set_to = turns;
+        }
+        unsafe { (self.rotate)(self.session, source, destination) == 0 }
+    }
+}
+
+impl Drop for Rotator {
+    fn drop(&mut self) {
+        unsafe {
+            (self.invalidate)(self.session);
+            CFRelease(self.session);
+        }
+    }
+}
+
+/// How far a screen's interface is turned, as quarter turns clockwise that
+/// stand its picture upright (`uiOrientation`, which older runtimes may not
+/// report).
+unsafe fn upright_turns(properties: Id) -> u8 {
+    if !unsafe { responds(properties, sel!(uiOrientation)) } {
+        return 0;
+    }
+    crate::upright_turns(msg!(properties, sel!(uiOrientation); -> i64))
 }
 
 /// Loads CoreSimulator and SimulatorKit, whose protocols the proxies need.

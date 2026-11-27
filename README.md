@@ -13,7 +13,7 @@ JavaScript or HTML. The Go/Wails/React app it replaces is tagged
 `legacy-go-v0.1.2`.
 
 <p align="center">
-  <img src="docs/screenshots/thread.png" alt="A Helm thread showing an agent's reasoning, a proposed edit with its diff, an approved permission request, and the agent's plan" width="1100" />
+  <img src="docs/screenshots/thread.png" alt="A Helm thread: the agent's reasoning, a proposed edit with its diff, the allowed permission request and the agent's plan, with the folder's uncommitted changes in the Changes tab on the right" width="1100" />
 </p>
 
 ## Status
@@ -28,7 +28,7 @@ Pre-release (`0.2.0`), under active development.
 | 3 | Changes and Files inspector (stage, commit, push), command palette | Done |
 | 4 | Swarms as a peer mesh with a shared task board (Helm MCP server) | Done |
 | 5 | Orchestrator swarms: a lead thread that spawns, reviews and merges workers in git worktrees | Done |
-| 6 | Packaging (signed macOS app, Linux, Windows), performance | Planned |
+| 6 | Packaging (a signed, notarized macOS app is done; Linux and Windows next), performance | In progress |
 
 Threads are saved as you work and come back when Helm restarts. Sending a
 message to a restored thread reconnects to the agent's own session when the
@@ -101,7 +101,7 @@ keeps their branches.
 A swarm thread's rail opens on **Agents** and **Tasks** tabs, which show each agent's state and the board;
 you can message one agent or the whole swarm from there.
 
-![A lead with two workers: the lead asked to merge both, and the merges wait for your approval](docs/screenshots/swarm-lead.png)
+![A lead with two workers: both workers finished, the lead asked to merge their work, and the merges wait for your approval](docs/screenshots/swarm-lead.png)
 
 Helm keeps its data in `helm.db` under `~/Library/Application Support/helm/`
 on macOS (`~/.config/helm/` on Linux, `%AppData%\helm\` on Windows). Set
@@ -218,20 +218,42 @@ text wraps, the model picker and the agent's settings move underneath it.
 The rail on the right (⌥⌘B) is a row of tabs you open with **+** and close
 with ×: **Changes** (the folder's diffs), **Files** (its tree), a
 **Terminal** (a login shell in the folder; open as many as you like), single
-files (from Files or the palette's `/` search), **Thread details**, on a Mac with
-Xcode a **Simulator** (pick a simulated iPhone or iPad, start it, and watch its
-screen live, every frame, while the tab shows; on a foldable it follows
-whichever screen is lit. Click to tap and drag to swipe; once you've clicked
-the screen, typing (and ⌘V) goes to the simulator, and the header has Home and
-Lock buttons. The live picture comes from Xcode's own simulator
-frameworks; if they can't be used, the tab falls back to screenshots a few
-times a second; there's one Simulator, which every folder's tab shows), and
-for a swarm, **Agents** and **Tasks**. Each project folder and worktree keeps
-its own tabs, so switching threads brings back that folder's tabs and its
-terminals keep running. Drag the rail's left edge to make it wider or narrower (double-click
-the edge to put it back); Helm remembers the width. `HELM_HARNESS=<id>` sets the
-default agent (`claude-acp`, `codex-acp`, `gemini`, `antigravity-acp`, `github-copilot-cli`,
-`opencode`, `goose`, `cursor`, `kiro`, or `fake` for the scripted test agent).
+files (from Files or the palette's `/` search), **Thread details**, on a Mac
+with Xcode the **Simulator**, and for a swarm, **Agents** and **Tasks**. Each
+project folder and worktree keeps its own tabs, so switching threads brings
+back that folder's tabs and its terminals keep running. Drag the rail's left
+edge to make it wider or narrower (double-click the edge to put it back); Helm
+remembers the width. `HELM_HARNESS=<id>` sets the default agent (`claude-acp`,
+`codex-acp`, `gemini`, `antigravity-acp`, `github-copilot-cli`, `opencode`,
+`goose`, `cursor`, `kiro`, or `fake` for the scripted test agent).
+
+### The iOS Simulator
+
+On a Mac with Xcode, the **Simulator** tab shows an iOS Simulator right next
+to the thread, so you can watch the app an agent is building without leaving
+Helm. Pick a simulated iPhone or iPad from the header and start it there.
+
+![A thread beside the Simulator tab, which shows a closed iPhone Duo live in a device frame, its hinge side straight, with a picker for its outer and inner screens](docs/screenshots/simulator.png)
+
+- **Live.** The screen comes straight from Xcode's simulator frameworks, every
+  frame, while the tab shows. If they can't be used, the tab falls back to
+  screenshots a few times a second.
+- **In a frame.** The screen sits in a simple device frame shaped like the
+  screen itself, from Xcode's description of the device: a phone's rounded
+  corners, an iPad's smaller ones. When the device turns (an iPad in
+  landscape, a foldable opened flat), the picture turns with it.
+- **Hands-on.** Click to tap and drag to swipe. Once you've clicked the screen,
+  typing (and ⌘V) goes to the simulator, and the header has Home and Lock
+  buttons.
+- **Foldables.** The iPhone Duo shows its outer screen while closed, with its
+  straight hinge side, and its wide inner screen once opened. The tab follows
+  whichever screen is lit, and the header lets you pick one. Helm can't tap
+  the inner screen yet.
+- **One simulator.** There's one Simulator for the app; every folder's tab
+  shows it, and it stops watching the device while no tab is in view.
+
+Agents in an Xcode project also get [Xcode's own tools](#xcodes-tools), so they
+can build and test the app you're watching.
 
 | Shortcut | Action |
 |---|---|
@@ -269,6 +291,7 @@ The workspace is split by responsibility:
 | `helm-store` | SQLite store for projects, threads, swarms and their event logs. |
 | `helm-git` | Git through the CLI: status, diffs, staging, commits, pushes, worktrees, files and search. |
 | `helm-mcp` | Helm's swarm MCP server: the local-socket hub and the `helm mcp-bridge` pipe. |
+| `helm-sim` | Xcode: the iOS Simulator (devices, live screen and input) and Xcode's tool server for agents. |
 | `helm-app` | The GPUI desktop app. |
 | `helm-testkit` | A scripted fake ACP agent and end-to-end client tests. |
 

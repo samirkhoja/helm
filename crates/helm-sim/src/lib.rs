@@ -7,7 +7,7 @@
 //! background. Off macOS there is no simulator: [`available`] is false and
 //! there are no devices.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
@@ -18,6 +18,18 @@ pub mod xcode;
 mod live;
 #[cfg(target_os = "macos")]
 pub use live::{Button, Frame, LiveDevice};
+
+/// Quarter turns clockwise that stand a screen's picture upright, from its
+/// interface orientation (`UIInterfaceOrientation`): the panel stays put
+/// while the interface turns, as on a foldable opened flat or a rotated iPad.
+pub fn upright_turns(orientation: i64) -> u8 {
+    match orientation {
+        3 => 1,
+        2 => 2,
+        4 => 3,
+        _ => 0,
+    }
+}
 
 /// The USB HID keyboard usage that types `ch` on a US keyboard, and whether
 /// it needs Shift. Simulator key events are HID usages.
@@ -93,6 +105,9 @@ pub struct Device {
     /// What it runs, as "iOS 27.0".
     pub runtime: String,
     pub state: DeviceState,
+    /// Its device type (`com.apple.CoreSimulator.SimDeviceType.iPhone-Duo`),
+    /// which says how its screens are shaped (see [`screen_shapes`]).
+    pub device_type: String,
     /// The runtime's platform ("iOS", "watchOS", …) and version, for sorting.
     platform: String,
     version: Vec<u32>,
@@ -133,6 +148,84 @@ pub struct Screen {
     pub name: String,
     pub width: u32,
     pub height: u32,
+}
+
+/// The outline of one of a device's screens: its corner radii in pixels,
+/// clockwise from the top left, as the panel is mounted. A foldable's outer
+/// screen has square corners along the hinge.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScreenShape {
+    pub corners: [f32; 4],
+}
+
+impl ScreenShape {
+    /// The corners once the picture is turned `turns` quarter turns clockwise.
+    pub fn turned(self, turns: u8) -> [f32; 4] {
+        let turns = (turns % 4) as usize;
+        std::array::from_fn(|corner| self.corners[(corner + 4 - turns) % 4])
+    }
+}
+
+/// The outlines of a device type's screens, by screen number, from Xcode's
+/// description of the device type. Blocking; empty when it can't be read.
+pub fn screen_shapes(device_type: &str) -> Vec<(u32, ScreenShape)> {
+    if !cfg!(target_os = "macos") || device_type.is_empty() {
+        return Vec::new();
+    }
+    let Some(bundle) = simctl(&["list", "devicetypes", "--json"])
+        .ok()
+        .and_then(|json| bundle_path(&json, device_type))
+    else {
+        return Vec::new();
+    };
+    let capabilities = Path::new(&bundle).join("Contents/Resources/capabilities.plist");
+    Command::new("/usr/bin/plutil")
+        .args(["-extract", "capabilities.displays", "json", "-o", "-"])
+        .arg(capabilities)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_screen_shapes(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+/// Where a device type's bundle is, from `simctl list devicetypes --json`.
+fn bundle_path(json: &str, device_type: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    value
+        .get("devicetypes")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("identifier").and_then(Value::as_str) == Some(device_type))?
+        .get("bundlePath")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Screen outlines from a device type's `displays` (its capabilities), in
+/// pixels: Xcode gives the corner radii in points.
+fn parse_screen_shapes(json: &str) -> Vec<(u32, ScreenShape)> {
+    let Ok(Value::Array(displays)) = serde_json::from_str(json) else {
+        return Vec::new();
+    };
+    displays
+        .iter()
+        .filter_map(|display| {
+            let number = |key: &str| display.get(key).and_then(Value::as_f64);
+            let id = number("screenID")? as u32;
+            let scale = number("scale").unwrap_or(1.) as f32;
+            let corner = |key: &str| number(key).unwrap_or(0.) as f32 * scale;
+            let corners = [
+                corner("cornerRadiusUL"),
+                corner("cornerRadiusUR"),
+                corner("cornerRadiusLR"),
+                corner("cornerRadiusLL"),
+            ];
+            Some((id, ScreenShape { corners }))
+        })
+        .collect()
 }
 
 /// Where Xcode's command-line tools are reached.
@@ -278,6 +371,7 @@ pub fn parse_devices(json: &str) -> Result<Vec<Device>, String> {
                 name: text("name"),
                 runtime: runtime.clone(),
                 state: DeviceState::parse(&text("state")),
+                device_type: text("deviceTypeIdentifier"),
                 platform: platform.clone(),
                 version: version.clone(),
             });
@@ -407,6 +501,47 @@ mod tests {
             ]
         );
         assert!(displays_in("No devices are booted.").is_empty());
+    }
+
+    #[test]
+    fn reads_screen_outlines_in_pixels() {
+        let displays = r#"[
+            {"screenID": 1, "scale": 3, "cornerRadiusUL": 8, "cornerRadiusUR": 59,
+             "cornerRadiusLR": 59, "cornerRadiusLL": 8},
+            {"screenID": 2, "displayType": "tvOut"}
+        ]"#;
+        let shapes = parse_screen_shapes(displays);
+        assert_eq!(
+            shapes,
+            [
+                (
+                    1,
+                    ScreenShape {
+                        corners: [24., 177., 177., 24.]
+                    }
+                ),
+                (2, ScreenShape::default()),
+            ]
+        );
+        // Turned a quarter clockwise, the square hinge side is on top.
+        assert_eq!(shapes[0].1.turned(1), [24., 24., 177., 177.]);
+        assert_eq!(shapes[0].1.turned(4), shapes[0].1.corners);
+        let types =
+            r#"{"devicetypes": [{"identifier": "x.Duo", "bundlePath": "/D/Duo.simdevicetype"}]}"#;
+        assert_eq!(
+            bundle_path(types, "x.Duo").as_deref(),
+            Some("/D/Duo.simdevicetype")
+        );
+        assert_eq!(bundle_path(types, "x.Other"), None);
+    }
+
+    #[test]
+    fn turns_rotated_interfaces_upright() {
+        assert_eq!(upright_turns(1), 0);
+        assert_eq!(upright_turns(3), 1);
+        assert_eq!(upright_turns(2), 2);
+        assert_eq!(upright_turns(4), 3);
+        assert_eq!(upright_turns(0), 0);
     }
 
     #[test]
