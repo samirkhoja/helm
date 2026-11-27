@@ -1,0 +1,752 @@
+//! The per-agent connection actor.
+
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::{Agent, ByteStreams, Client};
+use async_channel::{Receiver, Sender};
+use blocking::Unblock;
+use futures::FutureExt as _;
+use helm_core::{
+    ConfigCategory, ConfigOption, LEGACY_MODE_OPTION_ID, PermissionRequest, StopReason, ThreadEvent,
+};
+
+use crate::normalize::{
+    config_options, legacy_modes, normalize_update, permission_choices, stop_reason, tool_patch,
+    turn_usage,
+};
+
+use crate::process::{AgentLaunch, AgentProcess};
+
+/// Commands the app sends to a running agent.
+#[derive(Clone, Debug)]
+pub enum AgentCommand {
+    /// Start a turn. Prompts sent while a turn runs are queued until it ends.
+    Prompt { turn: u32, text: String },
+    /// Cancel the running turn, if any.
+    Cancel,
+    /// Change a configuration option (model, mode, …). Applied between turns.
+    SetConfig { option_id: String, value: String },
+    /// Sign in with one of the methods from [`AgentOutput::NeedsAuth`].
+    Authenticate { method_id: String },
+    /// Close the session and stop the agent process.
+    Shutdown,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AgentInfo {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub load_session: bool,
+    pub auth_methods: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionReady {
+    pub session_id: String,
+    pub agent: AgentInfo,
+    pub config: Vec<ConfigOption>,
+    /// Whether the agent took [`SessionSetup::system_prompt`]. When it
+    /// didn't, the caller should put the text ahead of its first prompt.
+    pub system_prompt_applied: bool,
+    /// How the session was opened. When a resume was asked for but this is
+    /// [`SessionOrigin::New`], the agent does not remember earlier turns.
+    pub origin: SessionOrigin,
+}
+
+/// How an agent session was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionOrigin {
+    /// A fresh session.
+    New,
+    /// An earlier session continued with `session/resume`.
+    Resumed,
+    /// An earlier session reloaded with `session/load` (its replay is hidden).
+    Loaded,
+}
+
+/// A permission request waiting for a decision. Dropping it without answering
+/// tells the agent the request was cancelled.
+pub struct PendingPermission {
+    pub request: PermissionRequest,
+    reply: Option<Box<dyn FnOnce(Option<String>) + Send>>,
+}
+
+impl PendingPermission {
+    /// Answers with the chosen option, or `None` to cancel.
+    pub fn respond(mut self, option_id: Option<String>) {
+        if let Some(reply) = self.reply.take() {
+            reply(option_id);
+        }
+    }
+}
+
+impl Drop for PendingPermission {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            reply(None);
+        }
+    }
+}
+
+impl fmt::Debug for PendingPermission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingPermission")
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Everything an agent connection reports back, in order.
+#[derive(Debug)]
+pub enum AgentOutput {
+    /// `initialize` and `session/new` succeeded.
+    Ready(SessionReady),
+    /// Normalized session events.
+    Events(Vec<ThreadEvent>),
+    /// The agent asks for permission; answer through [`PendingPermission::respond`].
+    Permission(PendingPermission),
+    /// The agent needs the user to sign in. Answer with
+    /// [`AgentCommand::Authenticate`]; the session starts once it succeeds.
+    NeedsAuth {
+        methods: Vec<AuthChoice>,
+        /// Why the previous attempt failed, if one was made.
+        error: Option<String>,
+    },
+    /// The connection failed (startup error, authentication required, protocol error).
+    Failed {
+        message: String,
+        stderr_tail: String,
+    },
+    /// The agent process exited after a clean shutdown or on its own.
+    Exited {
+        code: Option<i32>,
+        stderr_tail: String,
+    },
+}
+
+/// A way to sign in that the agent offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthChoice {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// The agent wants its own CLI run in a terminal; Helm can't do it in-app.
+    pub in_terminal: bool,
+}
+
+fn auth_choices(methods: &[acp::AuthMethod]) -> Vec<AuthChoice> {
+    methods
+        .iter()
+        .map(|method| AuthChoice {
+            id: method.id().0.to_string(),
+            name: method.name().to_string(),
+            description: method.description().map(str::to_string),
+            in_terminal: matches!(method, acp::AuthMethod::Terminal(_)),
+        })
+        .collect()
+}
+
+/// An MCP server the agent should start for the session (stdio transport).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerSpec {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// What Helm adds to every session it opens for a thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionSetup {
+    pub mcp_servers: Vec<McpServerSpec>,
+    /// Instructions appended to the agent's own, where it supports that.
+    pub system_prompt: Option<String>,
+}
+
+impl SessionSetup {
+    fn servers(&self) -> Vec<acp::McpServer> {
+        self.mcp_servers
+            .iter()
+            .map(|server| {
+                acp::McpServer::Stdio(
+                    acp::McpServerStdio::new(server.name.clone(), server.command.clone())
+                        .args(server.args.clone())
+                        .env(
+                            server
+                                .env
+                                .iter()
+                                .map(|(name, value)| acp::EnvVariable::new(name, value))
+                                .collect(),
+                        ),
+                )
+            })
+            .collect()
+    }
+
+    fn prompt(&self) -> Option<acp::SystemPrompt> {
+        self.system_prompt
+            .as_ref()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| {
+                acp::SystemPrompt::new(vec![acp::ContentBlock::Text(acp::TextContent::new(
+                    text.clone(),
+                ))])
+            })
+    }
+}
+
+/// A cheap, cloneable handle for sending commands to an agent.
+#[derive(Clone, Debug)]
+pub struct AgentHandle {
+    commands: Sender<AgentCommand>,
+    pid: u32,
+}
+
+impl AgentHandle {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Returns `false` once the connection has ended.
+    pub fn send(&self, command: AgentCommand) -> bool {
+        self.commands.try_send(command).is_ok()
+    }
+
+    pub fn prompt(&self, turn: u32, text: impl Into<String>) -> bool {
+        self.send(AgentCommand::Prompt {
+            turn,
+            text: text.into(),
+        })
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.send(AgentCommand::Cancel)
+    }
+
+    pub fn shutdown(&self) -> bool {
+        self.send(AgentCommand::Shutdown)
+    }
+}
+
+const CLIENT_NAME: &str = "helm";
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Spawns the agent and returns its handle, its output stream, and the future
+/// that drives the connection. The caller must poll the future (typically on a
+/// background executor) until it completes; it resolves after the agent exits.
+///
+/// With `resume`, Helm tries to continue that agent session: `session/resume`
+/// when the agent supports it, else `session/load` (hiding the history it
+/// replays), else a new session. Every session gets `setup`'s MCP servers.
+pub fn start(
+    launch: AgentLaunch,
+    resume: Option<String>,
+    setup: SessionSetup,
+) -> std::io::Result<(
+    AgentHandle,
+    Receiver<AgentOutput>,
+    impl Future<Output = ()> + Send + 'static,
+)> {
+    let (process, pipes) = AgentProcess::spawn(&launch)?;
+    let pid = launch_pid(&process);
+    let (command_tx, command_rx) = async_channel::unbounded();
+    let (output_tx, output_rx) = async_channel::unbounded();
+    let cwd = launch.cwd.clone();
+    // Set while `session/load` replays history Helm already has.
+    let replaying = Arc::new(AtomicBool::new(false));
+
+    let driver =
+        async move {
+            let transport = ByteStreams::new(Unblock::new(pipes.stdin), Unblock::new(pipes.stdout));
+            let permission_ids = Arc::new(AtomicU64::new(1));
+
+            let result = Client
+            .v1()
+            .name("helm")
+            .on_receive_notification(
+                {
+                    let output = output_tx.clone();
+                    let replaying = replaying.clone();
+                    async move |notification: acp::SessionNotification, _cx| {
+                        if replaying.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
+                        let events = normalize_update(notification.update);
+                        if !events.is_empty() {
+                            let _ = output.try_send(AgentOutput::Events(events));
+                        }
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .on_receive_request(
+                {
+                    let output = output_tx.clone();
+                    let permission_ids = permission_ids.clone();
+                    async move |request: acp::RequestPermissionRequest, responder, _cx| {
+                        let request_id = permission_ids.fetch_add(1, Ordering::Relaxed);
+                        let patch = tool_patch(request.tool_call.clone());
+                        let permission = PermissionRequest {
+                            request_id,
+                            tool_call_id: Some(patch.id.clone()),
+                            title: patch
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| "Permission requested".into()),
+                            tool_kind: patch.kind.unwrap_or_default(),
+                            options: permission_choices(&request.options),
+                        };
+                        // Surface (or refresh) the tool call the request is about.
+                        let _ = output.try_send(AgentOutput::Events(vec![
+                            ThreadEvent::ToolCallUpdate(patch),
+                        ]));
+                        let reply: Box<dyn FnOnce(Option<String>) + Send> =
+                            Box::new(move |choice: Option<String>| {
+                                let outcome = match choice {
+                                    Some(option_id) => acp::RequestPermissionOutcome::Selected(
+                                        acp::SelectedPermissionOutcome::new(option_id),
+                                    ),
+                                    None => acp::RequestPermissionOutcome::Cancelled,
+                                };
+                                if let Err(error) =
+                                    responder.respond(acp::RequestPermissionResponse::new(outcome))
+                                {
+                                    tracing::warn!(%error, "failed to answer permission request");
+                                }
+                            });
+                        let pending = PendingPermission {
+                            request: permission,
+                            reply: Some(reply),
+                        };
+                        if let Err(error) = output.try_send(AgentOutput::Permission(pending)) {
+                            // Nobody is listening; the PendingPermission's Drop cancels it.
+                            drop(error);
+                        }
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(transport, {
+                let output = output_tx.clone();
+                move |connection: ConnectionTo<Agent>| {
+                    run_session(connection, cwd, resume, setup, replaying, command_rx, output)
+                }
+            })
+            .await;
+
+            process.terminate();
+            let status = process.wait().await;
+            let stderr_tail = process.stderr_tail(40);
+            let message = match result {
+                Ok(()) => AgentOutput::Exited {
+                    code: status.and_then(|status| status.code()),
+                    stderr_tail,
+                },
+                Err(error) => AgentOutput::Failed {
+                    message: error.to_string(),
+                    stderr_tail,
+                },
+            };
+            let _ = output_tx.send(message).await;
+        };
+
+    Ok((
+        AgentHandle {
+            commands: command_tx,
+            pid,
+        },
+        output_rx,
+        driver,
+    ))
+}
+
+fn launch_pid(process: &AgentProcess) -> u32 {
+    process.pid()
+}
+
+async fn run_session(
+    connection: ConnectionTo<Agent>,
+    cwd: PathBuf,
+    resume: Option<String>,
+    setup: SessionSetup,
+    replaying: Arc<AtomicBool>,
+    commands: Receiver<AgentCommand>,
+    output: Sender<AgentOutput>,
+) -> Result<(), agent_client_protocol::Error> {
+    let init = connection
+        .send_request(
+            acp::InitializeRequest::new(ProtocolVersion::V1)
+                .client_info(acp::Implementation::new(CLIENT_NAME, CLIENT_VERSION))
+                .client_capabilities(acp::ClientCapabilities::new()),
+        )
+        .block_task()
+        .await?;
+
+    let agent = AgentInfo {
+        name: init
+            .agent_info
+            .as_ref()
+            .map(|info| info.title.clone().unwrap_or_else(|| info.name.clone())),
+        version: init.agent_info.as_ref().map(|info| info.version.clone()),
+        load_session: init.agent_capabilities.load_session,
+        auth_methods: init
+            .auth_methods
+            .iter()
+            .map(|method| method.name().to_string())
+            .collect(),
+    };
+
+    let can_resume = init
+        .agent_capabilities
+        .session_capabilities
+        .resume
+        .is_some();
+    let system_prompt = init
+        .agent_capabilities
+        .session_capabilities
+        .system_prompt
+        .is_some()
+        .then(|| setup.prompt())
+        .flatten();
+    let system_prompt_applied = system_prompt.is_some();
+    let servers = setup.servers();
+    let methods = auth_choices(&init.auth_methods);
+    let mut deferred: std::collections::VecDeque<AgentCommand> = Default::default();
+    let (session_id, offered_options, modes, origin) = loop {
+        let opened = match resume.clone() {
+            Some(id) => {
+                reopen_session(
+                    &connection,
+                    &cwd,
+                    id,
+                    Reopen {
+                        can_resume,
+                        can_load: agent.load_session,
+                        servers: &servers,
+                        system_prompt: &system_prompt,
+                    },
+                    &replaying,
+                )
+                .await
+            }
+            None => None,
+        };
+        if let Some(opened) = opened {
+            break opened;
+        }
+        match connection
+            .send_request(
+                acp::NewSessionRequest::new(cwd.clone())
+                    .mcp_servers(servers.clone())
+                    .system_prompt(system_prompt.clone()),
+            )
+            .block_task()
+            .await
+        {
+            Ok(session) => {
+                break (
+                    session.session_id,
+                    session.config_options,
+                    session.modes,
+                    SessionOrigin::New,
+                );
+            }
+            Err(error)
+                if error.code == acp::ErrorCode::AuthRequired
+                    && methods.iter().any(|method| !method.in_terminal) =>
+            {
+                let _ = output.try_send(AgentOutput::NeedsAuth {
+                    methods: methods.clone(),
+                    error: None,
+                });
+                if !wait_for_sign_in(&connection, &commands, &output, &methods, &mut deferred)
+                    .await?
+                {
+                    return Ok(());
+                }
+            }
+            Err(error) => {
+                let mut message = format!("Could not start a session: {}", error.message);
+                if error.code == acp::ErrorCode::AuthRequired || !agent.auth_methods.is_empty() {
+                    message.push_str(&format!(
+                        "\nThe agent may need you to sign in ({}).",
+                        agent.auth_methods.join(", ")
+                    ));
+                }
+                let _ = output.try_send(AgentOutput::Failed {
+                    message,
+                    stderr_tail: String::new(),
+                });
+                return Ok(());
+            }
+        }
+    };
+
+    let mut config = offered_options.map(config_options).unwrap_or_default();
+    if let Some(modes) = modes
+        && !config
+            .iter()
+            .any(|option| option.category == Some(ConfigCategory::Mode))
+    {
+        config.push(legacy_modes(modes));
+    }
+    let _ = output.try_send(AgentOutput::Ready(SessionReady {
+        session_id: session_id.0.to_string(),
+        agent,
+        config,
+        origin,
+        system_prompt_applied,
+    }));
+
+    loop {
+        let command = match deferred.pop_front() {
+            Some(command) => command,
+            None => futures::select! {
+                command = commands.recv().fuse() => match command {
+                    Ok(command) => command,
+                    Err(_) => return Ok(()),
+                },
+                // The agent went away (crash or exit): end the session so the
+                // driver can reap the process and report the exit.
+                _ = connection.incoming_closed().fuse() => return Ok(()),
+            },
+        };
+        match command {
+            AgentCommand::Prompt { turn, text } => {
+                let request = acp::PromptRequest::new(
+                    session_id.clone(),
+                    vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
+                );
+                let prompt = connection.send_request(request).block_task().fuse();
+                futures::pin_mut!(prompt);
+                let result = loop {
+                    futures::select! {
+                        result = prompt => break result,
+                        command = commands.recv().fuse() => match command {
+                            Ok(AgentCommand::Cancel) => {
+                                connection.send_notification(
+                                    acp::CancelNotification::new(session_id.clone()),
+                                )?;
+                            }
+                            Ok(AgentCommand::Shutdown) | Err(_) => return Ok(()),
+                            Ok(other) => deferred.push_back(other),
+                        },
+                    }
+                };
+                let usage = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|response| response.usage.as_ref())
+                    .map(turn_usage);
+                let event = match result {
+                    Ok(response) => ThreadEvent::TurnEnded {
+                        turn,
+                        stop_reason: stop_reason(response.stop_reason),
+                        error: None,
+                    },
+                    Err(error) if error.code == acp::ErrorCode::AuthRequired => {
+                        ThreadEvent::TurnEnded {
+                            turn,
+                            stop_reason: StopReason::AuthRequired,
+                            error: None,
+                        }
+                    }
+                    Err(error) => ThreadEvent::TurnEnded {
+                        turn,
+                        stop_reason: StopReason::Error,
+                        error: Some(error.message.clone()),
+                    },
+                };
+                let signed_out = matches!(
+                    event,
+                    ThreadEvent::TurnEnded {
+                        stop_reason: StopReason::AuthRequired,
+                        ..
+                    }
+                );
+                let mut events = vec![event];
+                if let Some(usage) = usage {
+                    events.push(ThreadEvent::TurnStats {
+                        turn,
+                        duration_ms: None,
+                        usage: Some(usage),
+                    });
+                }
+                let _ = output.try_send(AgentOutput::Events(events));
+                if signed_out && methods.iter().any(|method| !method.in_terminal) {
+                    let _ = output.try_send(AgentOutput::NeedsAuth {
+                        methods: methods.clone(),
+                        error: None,
+                    });
+                }
+            }
+            AgentCommand::Cancel => {}
+            AgentCommand::Authenticate { method_id } => {
+                if let Err(error) = connection
+                    .send_request(acp::AuthenticateRequest::new(method_id))
+                    .block_task()
+                    .await
+                {
+                    let _ = output.try_send(AgentOutput::NeedsAuth {
+                        methods: methods.clone(),
+                        error: Some(error.message),
+                    });
+                }
+            }
+            AgentCommand::SetConfig { option_id, value } => {
+                let events = if option_id == LEGACY_MODE_OPTION_ID {
+                    connection
+                        .send_request(acp::SetSessionModeRequest::new(
+                            session_id.clone(),
+                            value.clone(),
+                        ))
+                        .block_task()
+                        .await
+                        .map(|_| {
+                            vec![ThreadEvent::ConfigValueChanged {
+                                option_id: option_id.clone(),
+                                value: value.clone(),
+                            }]
+                        })
+                } else {
+                    connection
+                        .send_request(acp::SetSessionConfigOptionRequest::new(
+                            session_id.clone(),
+                            option_id.clone(),
+                            value.as_str(),
+                        ))
+                        .block_task()
+                        .await
+                        .map(|response| {
+                            vec![ThreadEvent::ConfigOptions {
+                                options: config_options(response.config_options),
+                            }]
+                        })
+                };
+                let events = events.unwrap_or_else(|error| {
+                    vec![ThreadEvent::Notice {
+                        severity: helm_core::NoticeSeverity::Warning,
+                        text: format!("Could not change {option_id}: {}", error.message),
+                    }]
+                });
+                let _ = output.try_send(AgentOutput::Events(events));
+            }
+            AgentCommand::Shutdown => return Ok(()),
+        }
+    }
+}
+
+type OpenedSession = (
+    acp::SessionId,
+    Option<Vec<acp::SessionConfigOption>>,
+    Option<acp::SessionModeState>,
+    SessionOrigin,
+);
+
+struct Reopen<'a> {
+    can_resume: bool,
+    can_load: bool,
+    servers: &'a [acp::McpServer],
+    system_prompt: &'a Option<acp::SystemPrompt>,
+}
+
+/// Continues an earlier session, or returns `None` so a new one is created.
+async fn reopen_session(
+    connection: &ConnectionTo<Agent>,
+    cwd: &std::path::Path,
+    id: String,
+    reopen: Reopen<'_>,
+    replaying: &AtomicBool,
+) -> Option<OpenedSession> {
+    if reopen.can_resume {
+        match connection
+            .send_request(
+                acp::ResumeSessionRequest::new(id.clone(), cwd.to_path_buf())
+                    .mcp_servers(reopen.servers.to_vec())
+                    .system_prompt(reopen.system_prompt.clone()),
+            )
+            .block_task()
+            .await
+        {
+            Ok(resumed) => {
+                return Some((
+                    acp::SessionId::new(id),
+                    resumed.config_options,
+                    resumed.modes,
+                    SessionOrigin::Resumed,
+                ));
+            }
+            Err(error) => tracing::info!(%error, "session/resume failed; trying other options"),
+        }
+    }
+    if reopen.can_load {
+        replaying.store(true, Ordering::SeqCst);
+        let loaded = connection
+            .send_request(
+                acp::LoadSessionRequest::new(id.clone(), cwd.to_path_buf())
+                    .mcp_servers(reopen.servers.to_vec())
+                    .system_prompt(reopen.system_prompt.clone()),
+            )
+            .block_task()
+            .await;
+        replaying.store(false, Ordering::SeqCst);
+        match loaded {
+            Ok(loaded) => {
+                return Some((
+                    acp::SessionId::new(id),
+                    loaded.config_options,
+                    loaded.modes,
+                    SessionOrigin::Loaded,
+                ));
+            }
+            Err(error) => tracing::info!(%error, "session/load failed; starting a new session"),
+        }
+    }
+    None
+}
+
+/// Waits for the user to pick a sign-in method and signs in. Returns `false`
+/// when the session should end instead.
+async fn wait_for_sign_in(
+    connection: &ConnectionTo<Agent>,
+    commands: &Receiver<AgentCommand>,
+    output: &Sender<AgentOutput>,
+    methods: &[AuthChoice],
+    deferred: &mut std::collections::VecDeque<AgentCommand>,
+) -> Result<bool, agent_client_protocol::Error> {
+    loop {
+        let command = futures::select! {
+            command = commands.recv().fuse() => command,
+            _ = connection.incoming_closed().fuse() => return Ok(false),
+        };
+        match command {
+            Ok(AgentCommand::Authenticate { method_id }) => {
+                match connection
+                    .send_request(acp::AuthenticateRequest::new(method_id))
+                    .block_task()
+                    .await
+                {
+                    Ok(_) => return Ok(true),
+                    Err(error) => {
+                        let _ = output.try_send(AgentOutput::NeedsAuth {
+                            methods: methods.to_vec(),
+                            error: Some(error.message),
+                        });
+                    }
+                }
+            }
+            Ok(AgentCommand::Shutdown) | Err(_) => return Ok(false),
+            Ok(AgentCommand::Cancel) => {}
+            Ok(other) => deferred.push_back(other),
+        }
+    }
+}

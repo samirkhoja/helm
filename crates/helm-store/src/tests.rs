@@ -1,0 +1,373 @@
+use helm_core::{StopReason, ThreadEvent, Transcript, TurnOrigin};
+
+use super::*;
+use helm_core::ProjectId;
+
+fn temp_store() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("nested/helm.db")).unwrap();
+    (dir, store)
+}
+
+fn project(root: &str) -> ProjectRecord {
+    ProjectRecord {
+        id: ProjectId::new(),
+        name: "demo".into(),
+        root: root.into(),
+        collapsed: false,
+        created_at: now_ms(),
+        last_opened_at: now_ms(),
+    }
+}
+
+fn thread(project: ProjectId) -> ThreadRecord {
+    ThreadRecord {
+        id: ThreadId::new(),
+        project_id: project,
+        title: Some("Fix the build".into()),
+        harness_id: "claude-acp".into(),
+        root: "/tmp/demo".into(),
+        agent_name: None,
+        acp_session_id: None,
+        unread: false,
+        next_turn: 1,
+        created_at: now_ms(),
+        updated_at: now_ms(),
+        swarm_id: None,
+    }
+}
+
+#[test]
+fn migrates_a_fresh_database_to_latest() {
+    let (dir, store) = temp_store();
+    let conn = open_connection(store.path()).unwrap();
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version as usize, migrations::latest_version());
+    drop(dir);
+}
+
+#[test]
+fn reopening_keeps_data_and_does_not_remigrate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    let store = Store::open(&path).unwrap();
+    let p = project("/tmp/demo");
+    store.save_project(p.clone());
+    store.flush();
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.load_projects().unwrap(), vec![p]);
+}
+
+#[test]
+fn rejects_a_database_from_a_newer_helm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 999).unwrap();
+    }
+    let error = Store::open(&path).err().expect("newer schema is refused");
+    assert!(format!("{error:#}").contains("newer Helm"));
+}
+
+#[cfg(unix)]
+#[test]
+fn files_are_private_to_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, store) = temp_store();
+    let file_mode = std::fs::metadata(store.path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    let dir_mode = std::fs::metadata(store.path().parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600);
+    assert_eq!(dir_mode, 0o700);
+    drop(dir);
+}
+
+#[test]
+fn threads_and_events_round_trip() {
+    let (_dir, store) = temp_store();
+    let p = project("/tmp/demo");
+    let mut t = thread(p.id);
+    store.save_project(p.clone());
+    store.save_thread(t.clone());
+
+    let events = vec![
+        ThreadEvent::UserPrompt {
+            turn: 1,
+            text: "hello".into(),
+            origin: TurnOrigin::User,
+        },
+        ThreadEvent::AgentMessageChunk {
+            message_id: None,
+            text: "Hi ".into(),
+        },
+    ];
+    store.append_events(t.id, events);
+    store.append_events(
+        t.id,
+        vec![
+            ThreadEvent::AgentMessageChunk {
+                message_id: None,
+                text: "there".into(),
+            },
+            ThreadEvent::TurnEnded {
+                turn: 1,
+                stop_reason: StopReason::EndTurn,
+                error: None,
+            },
+        ],
+    );
+    t.acp_session_id = Some("session-1".into());
+    t.next_turn = 2;
+    store.save_thread(t.clone());
+    store.flush();
+
+    assert_eq!(store.load_threads().unwrap(), vec![t.clone()]);
+    let loaded = store.load_events(t.id).unwrap();
+    // The two reply chunks were merged into one row.
+    assert_eq!(loaded.len(), 3);
+    let mut transcript = Transcript::new();
+    for event in &loaded {
+        transcript.apply(event);
+    }
+    assert_eq!(transcript.last_agent_text(), Some("Hi there"));
+}
+
+#[test]
+fn appends_continue_after_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    let p = project("/tmp/demo");
+    let t = thread(p.id);
+    let prompt = |turn| ThreadEvent::UserPrompt {
+        turn,
+        text: format!("turn {turn}"),
+        origin: TurnOrigin::User,
+    };
+    {
+        let store = Store::open(&path).unwrap();
+        store.save_project(p.clone());
+        store.save_thread(t.clone());
+        store.append_events(t.id, vec![prompt(1)]);
+        store.flush();
+    }
+    let store = Store::open(&path).unwrap();
+    store.append_events(t.id, vec![prompt(2)]);
+    store.flush();
+    let loaded = store.load_events(t.id).unwrap();
+    assert_eq!(loaded, vec![prompt(1), prompt(2)]);
+}
+
+#[test]
+fn deleting_a_thread_removes_its_events() {
+    let (_dir, store) = temp_store();
+    let p = project("/tmp/demo");
+    let t = thread(p.id);
+    store.save_project(p.clone());
+    store.save_thread(t.clone());
+    store.append_events(
+        t.id,
+        vec![ThreadEvent::UserPrompt {
+            turn: 1,
+            text: "x".into(),
+            origin: TurnOrigin::User,
+        }],
+    );
+    store.delete_thread(t.id);
+    store.flush();
+    assert!(store.load_threads().unwrap().is_empty());
+    assert!(store.load_events(t.id).unwrap().is_empty());
+}
+
+#[test]
+fn a_second_project_for_the_same_folder_is_ignored() {
+    let (_dir, store) = temp_store();
+    let first = project("/tmp/demo");
+    store.save_project(first.clone());
+    store.save_project(project("/tmp/demo"));
+    store.flush();
+    assert_eq!(store.load_projects().unwrap(), vec![first]);
+}
+
+#[test]
+fn archived_threads_are_not_loaded() {
+    let (_dir, store) = temp_store();
+    let p = project("/tmp/demo");
+    let t = thread(p.id);
+    store.save_project(p);
+    store.save_thread(t.clone());
+    store.archive_thread(t.id);
+    store.flush();
+    assert!(store.load_threads().unwrap().is_empty());
+}
+
+#[test]
+fn imports_project_folders_from_helm_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("state.db");
+    let real = dir.path().join("repo");
+    std::fs::create_dir(&real).unwrap();
+    let conn = rusqlite::Connection::open(&legacy).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE sessions (id INTEGER PRIMARY KEY, worktree_root_path TEXT, last_active_at INTEGER);
+         INSERT INTO sessions (worktree_root_path, last_active_at) VALUES ('{}', 2), ('/does/not/exist', 3), ('{}', 1);",
+        real.display(),
+        real.display()
+    ))
+    .unwrap();
+    assert_eq!(legacy_project_roots(&legacy), vec![real]);
+    assert!(legacy_project_roots(&dir.path().join("missing.db")).is_empty());
+}
+
+#[test]
+fn settings_round_trip() {
+    let (_dir, store) = temp_store();
+    assert_eq!(store.setting("ui.rail_open").unwrap(), None);
+    store.set_setting("ui.rail_open", "true");
+    store.set_setting("ui.rail_open", "false");
+    store.flush();
+    assert_eq!(
+        store.setting("ui.rail_open").unwrap().as_deref(),
+        Some("false")
+    );
+}
+
+fn swarm_with_agents(project: ProjectId) -> helm_core::swarm::Swarm {
+    use helm_core::swarm::{Swarm, SwarmAgent, SwarmKind, SwarmRole};
+    let mut swarm = Swarm::new(
+        project,
+        SwarmKind::Mesh,
+        "Parser",
+        "Write a parser",
+        now_ms(),
+    );
+    for handle in ["ada", "bo"] {
+        swarm
+            .add_agent(SwarmAgent {
+                handle: handle.into(),
+                role: SwarmRole::Peer,
+                thread: ThreadId::new(),
+                harness: "fake".into(),
+                summary: None,
+                worktree: None,
+                branch: None,
+                phase: Default::default(),
+                brief: None,
+            })
+            .unwrap();
+    }
+    swarm
+}
+
+#[test]
+fn swarms_round_trip_with_messages() {
+    use helm_core::swarm::{MessageKind, Recipient};
+    let (_dir, store) = temp_store();
+    let project = project("/tmp/swarm");
+    store.save_project(project.clone());
+    let mut swarm = swarm_with_agents(project.id);
+    swarm.call_tool(
+        "ada",
+        "task_create",
+        &serde_json::json!({ "title": "Lexer" }),
+        1,
+    );
+    store.save_swarm(&swarm);
+    let (seq, _) = swarm
+        .send(
+            "ada",
+            Recipient::Agent("bo".into()),
+            "hello",
+            MessageKind::Message,
+            2,
+        )
+        .unwrap();
+    store.save_message(swarm.id, &swarm.mail.messages[0]);
+    let mut member = thread(project.id);
+    member.id = swarm.agents[0].thread;
+    member.swarm_id = Some(swarm.id);
+    store.save_thread(member.clone());
+    store.flush();
+
+    let loaded = store.load_swarms().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].board, swarm.board);
+    assert_eq!(loaded[0].agents, swarm.agents);
+    assert_eq!(loaded[0].mail.messages[0].seq, seq);
+    assert!(loaded[0].mail.messages[0].is_pending_for("bo"));
+    assert_eq!(store.load_threads().unwrap()[0].swarm_id, Some(swarm.id));
+
+    // Delivery updates the stored message in place.
+    swarm.mail.take_for("bo");
+    store.save_message(swarm.id, &swarm.mail.messages[0]);
+    swarm.title = "Renamed".into();
+    store.save_swarm(&swarm);
+    store.flush();
+    let loaded = store.load_swarms().unwrap();
+    assert_eq!(loaded[0].title, "Renamed");
+    assert_eq!(loaded[0].mail.messages.len(), 1);
+    assert!(!loaded[0].mail.messages[0].is_pending_for("bo"));
+
+    // Archiving hides the swarm and its threads.
+    store.archive_swarm(swarm.id);
+    store.flush();
+    assert!(store.load_swarms().unwrap().is_empty());
+    assert!(store.load_threads().unwrap().is_empty());
+}
+
+#[test]
+fn upgrades_a_version_1_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(crate::migrations::MIGRATIONS[0])
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at, last_opened_at)
+             VALUES ('01J00000000000000000000000', 'old', '/tmp/old', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, project_id, harness_id, root_path, created_at, updated_at)
+             VALUES ('01J00000000000000000000001', '01J00000000000000000000000', 'codex-acp', '/tmp/old', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let threads = store.load_threads().unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].swarm_id, None);
+    assert!(store.load_swarms().unwrap().is_empty());
+}
+
+#[test]
+fn one_bad_change_does_not_lose_the_batch() {
+    let (_dir, store) = temp_store();
+    let project = project("/tmp/batch");
+    store.save_project(project.clone());
+    let mut orphan = thread(project.id);
+    // Refers to a swarm that was never saved.
+    orphan.swarm_id = Some(helm_core::SwarmId::new());
+    store.save_thread(orphan);
+    let good = thread(project.id);
+    store.save_thread(good.clone());
+    store.flush();
+    let threads = store.load_threads().unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].id, good.id);
+}

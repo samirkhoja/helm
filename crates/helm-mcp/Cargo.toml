@@ -1,0 +1,16 @@
+[package]
+name = "helm-mcp"
+description = "Helm's swarm MCP server: a local-socket hub, the stdio bridge agents launch, and MCP over JSON-RPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+helm-core.workspace = true
+getrandom = "0.3"
+interprocess = "2.4"
+serde_json.workspace = true
+tracing.workspace = true
+

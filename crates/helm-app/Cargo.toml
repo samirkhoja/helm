@@ -1,0 +1,36 @@
+[package]
+name = "helm-app"
+description = "Helm desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "helm"
+path = "src/main.rs"
+
+[dependencies]
+helm-core.workspace = true
+helm-acp.workspace = true
+helm-harness.workspace = true
+helm-store.workspace = true
+helm-git.workspace = true
+helm-mcp.workspace = true
+gpui-kit.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+dirs.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+similar = "2.7"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[features]
+# Development aids: auto-prompt and offscreen window snapshots (see src/dev.rs).
+dev-tools = ["gpui-kit/test-support"]

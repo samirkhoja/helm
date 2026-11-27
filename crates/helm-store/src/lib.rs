@@ -1,0 +1,301 @@
+//! Helm's local store.
+//!
+//! One SQLite file holds projects, threads and each thread's normalized event
+//! log. Writes go through a dedicated writer thread that batches them into a
+//! transaction every few tens of milliseconds, merging streamed text chunks so
+//! a long reply is stored as a handful of rows rather than thousands. Reads use
+//! their own connection.
+
+mod coalesce;
+mod migrations;
+mod records;
+mod writer;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+
+use anyhow::{Context as _, Result};
+use helm_core::swarm::{Swarm, SwarmMessage};
+use helm_core::{SwarmId, ThreadEvent, ThreadId};
+use rusqlite::{Connection, OptionalExtension as _, params};
+
+pub use records::{ProjectRecord, ThreadRecord, now_ms};
+use writer::Op;
+
+/// A handle to the store. Cheap to clone; writes are asynchronous and ordered.
+#[derive(Clone)]
+pub struct Store {
+    path: PathBuf,
+    ops: mpsc::Sender<Op>,
+}
+
+impl Store {
+    /// Opens (creating if needed) the database at `path` and starts its writer.
+    pub fn open(path: &Path) -> Result<Self> {
+        prepare_file(path)?;
+        let mut conn = open_connection(path)?;
+        migrations::run(&mut conn).context("migrating the Helm database")?;
+        let ops = writer::spawn(conn)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            ops,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn save_project(&self, project: ProjectRecord) {
+        self.send(Op::SaveProject(project));
+    }
+
+    pub fn save_thread(&self, thread: ThreadRecord) {
+        self.send(Op::SaveThread(thread));
+    }
+
+    /// Appends events to a thread's log, in order.
+    pub fn append_events(&self, thread: ThreadId, events: Vec<ThreadEvent>) {
+        if !events.is_empty() {
+            self.send(Op::AppendEvents { thread, events });
+        }
+    }
+
+    pub fn delete_thread(&self, thread: ThreadId) {
+        self.send(Op::DeleteThread(thread));
+    }
+
+    /// Hides a thread from the sidebar, keeping its history.
+    pub fn archive_thread(&self, thread: ThreadId) {
+        self.send(Op::ArchiveThread(thread));
+    }
+
+    /// Saves a swarm's roster, settings and board (not its messages).
+    pub fn save_swarm(&self, swarm: &Swarm) {
+        match serde_json::to_string(swarm) {
+            Ok(data) => self.send(Op::SaveSwarm {
+                id: swarm.id.to_string(),
+                project_id: swarm.project.to_string(),
+                data,
+                created_at: swarm.created_at,
+                updated_at: swarm.updated_at,
+            }),
+            Err(error) => tracing::error!(%error, "could not encode a swarm"),
+        }
+    }
+
+    /// Saves a new message, or one whose delivery state changed.
+    pub fn save_message(&self, swarm: SwarmId, message: &SwarmMessage) {
+        match serde_json::to_string(message) {
+            Ok(data) => self.send(Op::SaveMessage {
+                swarm_id: swarm.to_string(),
+                seq: message.seq as i64,
+                data,
+            }),
+            Err(error) => tracing::error!(%error, "could not encode a message"),
+        }
+    }
+
+    /// Hides a swarm and its threads, keeping their history.
+    pub fn archive_swarm(&self, swarm: SwarmId) {
+        self.send(Op::ArchiveSwarm(swarm.to_string()));
+    }
+
+    /// Blocks until every write sent before this call is committed.
+    pub fn flush(&self) {
+        let (done, wait) = mpsc::sync_channel(1);
+        if self.ops.send(Op::Flush(done)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
+
+    pub fn load_projects(&self) -> Result<Vec<ProjectRecord>> {
+        let conn = open_connection(&self.path)?;
+        let mut statement = conn.prepare(
+            "SELECT id, name, root_path, collapsed, created_at, last_opened_at
+             FROM projects ORDER BY sort_order, created_at",
+        )?;
+        let rows = statement.query_map([], ProjectRecord::from_row)?;
+        rows.filter_map(skip_bad_row).collect()
+    }
+
+    /// Threads that are not archived, most recently active first.
+    pub fn load_threads(&self) -> Result<Vec<ThreadRecord>> {
+        let conn = open_connection(&self.path)?;
+        let mut statement = conn.prepare(
+            "SELECT id, project_id, title, harness_id, root_path, agent_name, acp_session_id,
+                    unread, next_turn, created_at, updated_at, swarm_id
+             FROM threads WHERE archived_at IS NULL ORDER BY updated_at DESC",
+        )?;
+        let rows = statement.query_map([], ThreadRecord::from_row)?;
+        rows.filter_map(skip_bad_row).collect()
+    }
+
+    /// Swarms that are not archived, oldest first, with their messages.
+    /// Swarms that no longer parse are skipped.
+    pub fn load_swarms(&self) -> Result<Vec<Swarm>> {
+        let conn = open_connection(&self.path)?;
+        let mut statement = conn
+            .prepare("SELECT id, data FROM swarms WHERE archived_at IS NULL ORDER BY created_at")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut messages =
+            conn.prepare("SELECT data FROM swarm_messages WHERE swarm_id = ?1 ORDER BY seq")?;
+        let mut swarms = Vec::new();
+        for row in rows {
+            let (id, data) = row?;
+            let mut swarm: Swarm = match serde_json::from_str(&data) {
+                Ok(swarm) => swarm,
+                Err(error) => {
+                    tracing::warn!(%id, %error, "skipping unreadable swarm");
+                    continue;
+                }
+            };
+            let stored = messages.query_map(params![id], |row| row.get::<_, String>(0))?;
+            for data in stored {
+                match serde_json::from_str(&data?) {
+                    Ok(message) => swarm.mail.messages.push(message),
+                    Err(error) => tracing::warn!(%id, %error, "skipping unreadable message"),
+                }
+            }
+            swarms.push(swarm);
+        }
+        Ok(swarms)
+    }
+
+    /// A thread's events in order. Events that no longer parse are skipped.
+    pub fn load_events(&self, thread: ThreadId) -> Result<Vec<ThreadEvent>> {
+        let conn = open_connection(&self.path)?;
+        let mut statement =
+            conn.prepare("SELECT payload FROM thread_events WHERE thread_id = ?1 ORDER BY seq")?;
+        let rows =
+            statement.query_map(params![thread.to_string()], |row| row.get::<_, String>(0))?;
+        let mut events = Vec::new();
+        for payload in rows {
+            match serde_json::from_str(&payload?) {
+                Ok(event) => events.push(event),
+                Err(error) => tracing::warn!(%thread, %error, "skipping unreadable event"),
+            }
+        }
+        Ok(events)
+    }
+
+    /// A value from the settings table.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = open_connection(&self.path)?;
+        Ok(conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) {
+        self.send(Op::SetSetting(key.to_string(), value.to_string()));
+    }
+
+    fn send(&self, op: Op) {
+        if self.ops.send(op).is_err() {
+            tracing::error!("the store's writer has stopped; a change was not saved");
+        }
+    }
+}
+
+fn skip_bad_row<T>(row: rusqlite::Result<Option<T>>) -> Option<Result<T>> {
+    match row {
+        Ok(Some(value)) => Some(Ok(value)),
+        Ok(None) => None,
+        Err(error) => Some(Err(error.into())),
+    }
+}
+
+/// Project folders recorded by Helm 1 (the Go app) in its `state.db`, for a
+/// one-time import. Missing or unreadable files yield nothing.
+pub fn legacy_project_roots(state_db: &Path) -> Vec<PathBuf> {
+    let Ok(conn) =
+        Connection::open_with_flags(state_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Vec::new();
+    };
+    let Ok(mut statement) = conn.prepare(
+        "SELECT worktree_root_path FROM sessions GROUP BY worktree_root_path
+         ORDER BY MAX(last_active_at) DESC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+/// The default database location: `<config dir>/helm/helm.db`.
+pub fn default_path() -> Option<PathBuf> {
+    let base = std::env::var_os("HELM_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs_config_dir().map(|dir| dir.join("helm")))?;
+    Some(base.join("helm.db"))
+}
+
+fn dirs_config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    }
+}
+
+/// Creates the folder (owner-only) and the file (owner read/write) up front,
+/// so SQLite never creates them with looser permissions.
+fn prepare_file(path: &Path) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    Ok(())
+}
+
+pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod tests;

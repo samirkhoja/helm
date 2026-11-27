@@ -24,9 +24,7 @@
 
 build/bin/
 build/dmg/
-frontend/dist/
-frontend/node_modules/
-node_modules/
+/target/
 coverage/
 .coverage
 tmp/
@@ -36,5 +34,4 @@ tmp/
 *.dmg
 *.pkg
 
-frontend/package.json.md5
 scripts
