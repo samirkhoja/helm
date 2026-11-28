@@ -19,6 +19,7 @@ actions!(
         OpenPalette,
         NewSwarm,
         OpenSettings,
+        About,
     ]
 );
 
@@ -53,9 +54,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(primary!("k"), OpenPalette, None),
         KeyBinding::new(primary!("p"), OpenPalette, None),
         KeyBinding::new("escape", Dismiss, Some("Workspace")),
+        KeyBinding::new("escape", Dismiss, Some("About")),
     ]);
 
     cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &About, cx| crate::about::open(cx));
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
             cx.quit();
@@ -67,6 +70,8 @@ pub fn init(cx: &mut App) {
         Menu {
             name: "Helm".into(),
             items: vec![
+                MenuItem::action("About Helm", About),
+                MenuItem::separator(),
                 MenuItem::action("Agents…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::action("Quit Helm", Quit),

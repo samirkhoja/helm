@@ -3133,6 +3133,7 @@ impl Workspace {
                         self.toggle_settings(&OpenSettings, window, cx)
                     }
                 }
+                PaletteAction::About => crate::about::open(cx),
                 PaletteAction::OpenProject => self.open_project(&OpenProject, window, cx),
                 PaletteAction::ToggleSidebar => {
                     self.sidebar_open = !self.sidebar_open;
