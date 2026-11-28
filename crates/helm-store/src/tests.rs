@@ -395,6 +395,63 @@ fn swarms_round_trip_with_messages() {
 }
 
 #[test]
+fn deleting_a_swarm_deletes_its_threads_and_messages() {
+    use helm_core::swarm::{MessageKind, Recipient};
+    let (_dir, store) = temp_store();
+    let project = project("/tmp/swarm");
+    store.save_project(project.clone());
+    let (mut gone, kept) = (swarm_with_agents(project.id), swarm_with_agents(project.id));
+    store.save_swarm(&gone);
+    store.save_swarm(&kept);
+    gone.send(
+        "ada",
+        Recipient::Agent("bo".into()),
+        "hello",
+        MessageKind::Message,
+        1,
+    )
+    .unwrap();
+    store.save_message(gone.id, &gone.mail.messages[0]);
+    let mut member = thread(project.id);
+    member.id = gone.agents[0].thread;
+    member.swarm_id = Some(gone.id);
+    let mut other = thread(project.id);
+    other.swarm_id = Some(kept.id);
+    let solo = thread(project.id);
+    for t in [&member, &other, &solo] {
+        store.save_thread(t.clone());
+        store.append_events(
+            t.id,
+            vec![ThreadEvent::UserPrompt {
+                turn: 1,
+                text: "x".into(),
+                origin: TurnOrigin::User,
+            }],
+        );
+    }
+    store.delete_swarm(gone.id);
+    store.flush();
+
+    let swarms = store.load_swarms().unwrap();
+    assert_eq!(swarms.len(), 1);
+    assert_eq!(swarms[0].id, kept.id);
+    let threads = store.load_threads().unwrap();
+    assert_eq!(
+        threads.len(),
+        2,
+        "its thread is gone, not left as a solo one"
+    );
+    assert!(threads.iter().all(|t| t.id != member.id));
+    assert!(store.load_events(member.id).unwrap().is_empty());
+    assert_eq!(store.load_events(other.id).unwrap().len(), 1);
+    let conn = rusqlite::Connection::open(&store.path).unwrap();
+    let messages: i64 = conn
+        .query_row("SELECT COUNT(*) FROM swarm_messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(messages, 0);
+}
+
+#[test]
 fn upgrades_a_version_1_database() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("helm.db");

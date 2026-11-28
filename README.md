@@ -87,7 +87,10 @@ each agent's model and reasoning level.
 only merges into the branch the swarm started from, and says so if your
 checkout is elsewhere. **Archive** hides a finished swarm and its threads,
 keeping their history; **Remove worktrees** deletes the agents' worktrees and
-keeps their branches.
+keeps their branches. Right-click a swarm in the sidebar to **Archive** or
+**Delete…** it: deleting asks first, stops its agents and removes the swarm
+and its agents' conversations from Helm for good; its worktrees and branches
+stay on disk.
 
 - **Shared task board.** An agent holds one task at a time, and a task is
   claimed by exactly one agent.

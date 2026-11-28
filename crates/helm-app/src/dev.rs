@@ -27,6 +27,7 @@
 //!   or `confirm` (ask to delete it). Clicks go through `HELM_DEV_CLICK`.
 //! - `HELM_DEV_RESUME=1`: resume swarms that came back paused.
 //! - `HELM_DEV_ARCHIVE=1`: archive finished swarms at startup.
+//! - `HELM_DEV_DELETE_SWARMS=1`: delete every swarm at startup, without asking.
 //! - `HELM_DEV_WRAP_UP=1`: when a swarm's board is all done, finish it,
 //!   combine a peer swarm's branches, and merge it into the project's branch.
 //! - `HELM_DEV_SETTINGS=1`: open the Agents settings page; any other value
@@ -186,6 +187,15 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
             .collect();
         for id in finished {
             swarms.update(cx, |swarms, cx| swarms.archive(id, cx));
+        }
+    }
+
+    if flag("HELM_DEV_DELETE_SWARMS")
+        && let Some(swarms) = crate::swarms::swarms(cx)
+    {
+        let all: Vec<_> = swarms.read(cx).all().map(|swarm| swarm.id).collect();
+        for id in all {
+            swarms.update(cx, |swarms, cx| swarms.delete(id, cx));
         }
     }
 

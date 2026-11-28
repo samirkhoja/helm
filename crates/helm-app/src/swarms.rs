@@ -61,8 +61,9 @@ pub struct WorkerWanted {
     pub handle: String,
 }
 
-/// A swarm was archived: the workspace drops its threads from view.
-pub struct SwarmArchived {
+/// A swarm was archived or deleted: the workspace drops its threads from
+/// view.
+pub struct SwarmRemoved {
     pub swarm: SwarmId,
     pub threads: Vec<ThreadId>,
 }
@@ -241,7 +242,7 @@ type QueuedMerge = (MergeJob, Option<async_channel::Sender<ToolReply>>);
 
 impl EventEmitter<SwarmsChanged> for Swarms {}
 impl EventEmitter<WorkerWanted> for Swarms {}
-impl EventEmitter<SwarmArchived> for Swarms {}
+impl EventEmitter<SwarmRemoved> for Swarms {}
 
 impl Swarms {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -748,6 +749,17 @@ impl Swarms {
     /// Hides a swarm and its agents' threads, keeping their history. Its
     /// worktrees and branches are left alone.
     pub fn archive(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+        self.remove(swarm, false, cx);
+    }
+
+    /// Deletes a swarm for good: its agents stop, and the swarm, its
+    /// threads and their histories leave Helm. Its worktrees and branches
+    /// stay on disk.
+    pub fn delete(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+        self.remove(swarm, true, cx);
+    }
+
+    fn remove(&mut self, swarm: SwarmId, delete: bool, cx: &mut Context<Self>) {
         let Some(index) = self.index(swarm) else {
             return;
         };
@@ -757,15 +769,28 @@ impl Swarms {
             if let Some(hub) = &self.hub {
                 hub.revoke(id);
             }
-            thread.update(cx, |thread, cx| thread.stop(cx));
+            // Deleting also stops later events and saves from writing the
+            // thread back.
+            thread.update(cx, |thread, cx| {
+                if delete {
+                    thread.delete(cx)
+                } else {
+                    thread.stop(cx)
+                }
+            });
             self.attached.remove(&id);
         }
         self.deliveries.retain(|(id, _), _| *id != swarm);
         self.spawning.retain(|(id, _)| *id != swarm);
         self.merging.retain(|(id, _)| *id != swarm);
+        self.queued_merges.remove(&swarm);
         self.notices.remove(&swarm);
         if let Some(store) = store(cx) {
-            store.archive_swarm(swarm);
+            if delete {
+                store.delete_swarm(swarm);
+            } else {
+                store.archive_swarm(swarm);
+            }
         }
         let threads = entry
             .swarm
@@ -773,7 +798,7 @@ impl Swarms {
             .iter()
             .map(|agent| agent.thread)
             .collect();
-        cx.emit(SwarmArchived { swarm, threads });
+        cx.emit(SwarmRemoved { swarm, threads });
         cx.emit(SwarmsChanged);
         cx.notify();
     }

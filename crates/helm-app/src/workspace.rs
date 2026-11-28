@@ -197,8 +197,8 @@ impl Workspace {
         let archived = cx.subscribe_in(
             &swarms,
             window,
-            |this, _, event: &swarms::SwarmArchived, window, cx| {
-                this.swarm_archived(event.swarm, &event.threads, window, cx)
+            |this, _, event: &swarms::SwarmRemoved, window, cx| {
+                this.swarm_removed(event.swarm, &event.threads, window, cx)
             },
         );
         let workers = cx.subscribe_in(
@@ -879,7 +879,8 @@ impl Workspace {
     }
 
     /// Drops an archived swarm's threads from the sidebar and views.
-    fn swarm_archived(
+    /// A swarm was archived or deleted: its threads leave the sidebar.
+    fn swarm_removed(
         &mut self,
         swarm: SwarmId,
         threads: &[ThreadId],
@@ -1684,6 +1685,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = swarm.id;
+        let workspace = cx.entity().downgrade();
         let active = self.active_swarm(cx) == Some(id);
         let total = swarm.counts.total();
         let meta = if total == 0 {
@@ -1775,7 +1777,64 @@ impl Workspace {
                         .text_color(palette::subtle()),
                     ),
             )
+            .context_menu(move |menu, _, _| {
+                let (archive, delete) = (workspace.clone(), workspace.clone());
+                menu.item(
+                    PopupMenuItem::new("Archive")
+                        .icon(Icon::new(IconName::Archive))
+                        .on_click(move |_, _, cx| {
+                            let _ = archive.update(cx, |this, cx| {
+                                this.swarms.update(cx, |swarms, cx| swarms.archive(id, cx))
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Delete…")
+                        .icon(Icon::new(IconName::Trash))
+                        .on_click(move |_, window, cx| {
+                            let _ = delete
+                                .update(cx, |this, cx| this.confirm_delete_swarm(id, window, cx));
+                        }),
+                )
+            })
             .into_any_element()
+    }
+
+    /// Asks before deleting a swarm for good.
+    fn confirm_delete_swarm(
+        &mut self,
+        swarm: SwarmId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self
+            .swarms
+            .read(cx)
+            .get(swarm)
+            .map(|swarm| swarm.title.clone())
+        else {
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete the swarm “{title}”?"),
+            Some(
+                "Its agents stop, and the swarm and its agents' conversations are removed \
+                 from Helm for good. Its worktrees and branches stay on disk. This can't be \
+                 undone.",
+            ),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    this.swarms
+                        .update(cx, |swarms, cx| swarms.delete(swarm, cx))
+                });
+            }
+        })
+        .detach();
     }
 
     fn render_thread_row(
