@@ -1,11 +1,15 @@
 //! Swarm views: the New swarm sheet, and the rail's Agents and Tasks tabs.
 
+use std::path::PathBuf;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -13,11 +17,11 @@ use helm_core::swarm::{
     AgentPhase, DEFAULT_HANDLES, HELM, HUMAN, MergePolicy, MessageKind, Recipient, Swarm,
     SwarmKind, SwarmRole, SwarmState, TaskStatus,
 };
-use helm_core::{ProjectId, SwarmId, ThreadId};
+use helm_core::{ConfigKind, ProjectId, SwarmId, ThreadId};
 use helm_harness::Harness;
 use helm_store::now_ms;
 
-use crate::app_state::AppState;
+use crate::app_state::{self, AppState};
 use crate::items::{self, StatusLook, icon};
 use crate::swarms::Swarms;
 use crate::theme::palette;
@@ -26,30 +30,62 @@ use crate::thread::{ThreadModel, ThreadStatus};
 /// The most agents a swarm can start with.
 pub const MAX_AGENTS: usize = 8;
 
+/// An agent the sheet starts, or what workers run on: its harness, and the
+/// model it starts on (a value of the harness's model setting; `None` keeps
+/// the agent's own default).
+#[derive(Clone, Debug)]
+pub struct AgentPick {
+    pub harness: Harness,
+    pub model: Option<String>,
+}
+
+impl AgentPick {
+    pub fn new(harness: Harness) -> Self {
+        Self {
+            harness,
+            model: None,
+        }
+    }
+}
+
 /// What the New swarm sheet asks Helm to start.
 #[derive(Clone)]
 pub struct SwarmPlan {
     pub project: ProjectId,
     pub kind: SwarmKind,
     pub goal: String,
-    /// The lead's harness (orchestrated), or each peer's (mesh).
-    pub harnesses: Vec<Harness>,
+    /// The lead (orchestrated), or each peer (mesh).
+    pub agents: Vec<AgentPick>,
+    /// What workers run on unless the lead picks otherwise (orchestrated).
+    pub workers: Option<AgentPick>,
     pub worktrees: bool,
     pub max_workers: u32,
     pub merge_policy: MergePolicy,
 }
 
+/// A row of the sheet that picks an agent and its model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// The lead, or a peer.
+    Agent(usize),
+    /// What workers run on.
+    Workers,
+}
+
 pub enum SwarmSheetEvent {
-    Start(SwarmPlan),
+    Start(Box<SwarmPlan>),
     Cancel,
 }
 
 pub struct SwarmSheet {
     project: ProjectId,
     project_name: SharedString,
+    /// Where agents are started to learn their models.
+    root: PathBuf,
     goal: Entity<TextareaState>,
     kind: SwarmKind,
-    agents: Vec<Harness>,
+    agents: Vec<AgentPick>,
+    workers: AgentPick,
     worktrees: bool,
     max_workers: u32,
     ask_before_merge: bool,
@@ -63,6 +99,7 @@ impl SwarmSheet {
     pub fn new(
         project: ProjectId,
         project_name: SharedString,
+        root: PathBuf,
         can_branch: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -75,12 +112,17 @@ impl SwarmSheet {
         });
         goal.update(cx, |goal, cx| goal.focus(window, cx));
         let harness = AppState::global(cx).default_harness();
+        // So its models can be chosen here.
+        app_state::learn_settings(&harness, &root, cx);
+        let pick = AgentPick::new(harness);
         Self {
             project,
             project_name,
+            root,
             goal,
             kind: SwarmKind::Orchestrated,
-            agents: vec![harness.clone(), harness],
+            agents: vec![pick.clone(), pick.clone()],
+            workers: pick,
             worktrees: can_branch,
             max_workers: 3,
             ask_before_merge: true,
@@ -102,8 +144,32 @@ impl SwarmSheet {
         self.goal.update(cx, |state, cx| {
             state.set_value(goal.to_string(), window, cx)
         });
-        let harness = self.agents[0].clone();
-        self.agents = vec![harness; agents.clamp(1, MAX_AGENTS)];
+        let pick = self.agents[0].clone();
+        self.agents = vec![pick; agents.clamp(1, MAX_AGENTS)];
+        cx.notify();
+    }
+
+    fn pick_mut(&mut self, slot: Slot) -> Option<&mut AgentPick> {
+        match slot {
+            Slot::Agent(index) => self.agents.get_mut(index),
+            Slot::Workers => Some(&mut self.workers),
+        }
+    }
+
+    /// A new agent starts on its own default model, once Helm knows its
+    /// models.
+    fn set_harness(&mut self, slot: Slot, harness: Harness, cx: &mut Context<Self>) {
+        app_state::learn_settings(&harness, &self.root, cx);
+        if let Some(pick) = self.pick_mut(slot) {
+            *pick = AgentPick::new(harness);
+        }
+        cx.notify();
+    }
+
+    fn set_model(&mut self, slot: Slot, model: String, cx: &mut Context<Self>) {
+        if let Some(pick) = self.pick_mut(slot) {
+            pick.model = Some(model);
+        }
         cx.notify();
     }
 
@@ -112,15 +178,18 @@ impl SwarmSheet {
         if goal.is_empty() || self.agents.is_empty() {
             return;
         }
-        let harnesses = match self.kind {
-            SwarmKind::Orchestrated => self.agents[..1].to_vec(),
-            SwarmKind::Mesh => self.agents.clone(),
+        let led = self.kind == SwarmKind::Orchestrated;
+        let agents = if led {
+            self.agents[..1].to_vec()
+        } else {
+            self.agents.clone()
         };
-        cx.emit(SwarmSheetEvent::Start(SwarmPlan {
+        cx.emit(SwarmSheetEvent::Start(Box::new(SwarmPlan {
             project: self.project,
             kind: self.kind,
             goal,
-            harnesses,
+            agents,
+            workers: led.then(|| self.workers.clone()),
             worktrees: self.worktrees,
             max_workers: self.max_workers,
             merge_policy: if self.ask_before_merge {
@@ -128,7 +197,7 @@ impl SwarmSheet {
             } else {
                 MergePolicy::LeadMerges
             },
-        }));
+        })));
     }
 
     /// The two ways a swarm can work, as two equal cards.
@@ -343,14 +412,23 @@ impl SwarmSheet {
             .into_any_element()
     }
 
-    fn render_agent(&self, index: usize, harness: &Harness, cx: &mut Context<Self>) -> AnyElement {
+    /// One agent: who it is, its harness, and its model.
+    fn render_row(
+        &self,
+        slot: Slot,
+        name: String,
+        pick: &AgentPick,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let harness = &pick.harness;
         let current = harness.id.clone();
         let this = cx.entity().downgrade();
-        let name = if self.kind == SwarmKind::Orchestrated {
-            "Lead".to_string()
-        } else {
-            format!("@{}", DEFAULT_HANDLES[index])
+        let key = match slot {
+            Slot::Agent(index) => index.to_string(),
+            Slot::Workers => "workers".into(),
         };
+        let removable =
+            matches!(slot, Slot::Agent(_)) && self.agents.len() > 1 && self.kind == SwarmKind::Mesh;
         h_flex()
             .w_full()
             .h(px(44.))
@@ -370,7 +448,7 @@ impl SwarmSheet {
             ))
             .child(
                 div()
-                    .w(px(52.))
+                    .w(px(64.))
                     .flex_shrink_0()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
@@ -378,48 +456,125 @@ impl SwarmSheet {
                     .child(name),
             )
             .child(
-                Button::new(SharedString::from(format!("agent-harness-{index}")))
-                    .label(harness.name.clone())
-                    .ghost()
-                    .small()
-                    .dropdown_caret(true)
-                    .tooltip("Choose the agent")
-                    // Built when it opens, not on every draw.
-                    .dropdown_menu(move |mut menu, _, cx| {
-                        for choice in AppState::global(cx).harnesses() {
-                            let (this, chosen) = (this.clone(), choice.clone());
-                            menu = menu.item(
-                                PopupMenuItem::new(items::harness_label(choice, cx))
-                                    .checked(choice.id == current)
-                                    .on_click(move |_, _, cx| {
-                                        let chosen = chosen.clone();
-                                        let _ = this.update(cx, |sheet, cx| {
-                                            sheet.agents[index] = chosen;
-                                            cx.notify();
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    }),
-            )
-            .child(div().flex_1())
-            .when(
-                self.agents.len() > 1 && self.kind == SwarmKind::Mesh,
-                |row| {
-                    row.child(
-                        Button::new(SharedString::from(format!("agent-remove-{index}")))
-                            .icon(Icon::new(IconName::Close))
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!("agent-harness-{key}")))
+                            .label(harness.name.clone())
                             .ghost()
                             .small()
-                            .tooltip("Remove this agent")
-                            .on_click(cx.listener(move |sheet, _: &ClickEvent, _, cx| {
-                                sheet.agents.remove(index);
-                                cx.notify();
-                            })),
+                            .dropdown_caret(true)
+                            .tooltip("Choose the agent")
+                            // Built when it opens, not on every draw.
+                            .dropdown_menu(move |mut menu, _, cx| {
+                                for choice in AppState::global(cx).harnesses() {
+                                    let (this, chosen) = (this.clone(), choice.clone());
+                                    menu = menu.item(
+                                        PopupMenuItem::new(items::harness_label(choice, cx))
+                                            .checked(choice.id == current)
+                                            .on_click(move |_, _, cx| {
+                                                let chosen = chosen.clone();
+                                                let _ = this.update(cx, |sheet, cx| {
+                                                    sheet.set_harness(slot, chosen, cx)
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
                     )
-                },
+                    .child(self.render_model(slot, &key, pick, cx)),
             )
+            .when(removable, |row| {
+                let Slot::Agent(index) = slot else {
+                    return row;
+                };
+                row.child(
+                    Button::new(SharedString::from(format!("agent-remove-{key}")))
+                        .icon(Icon::new(IconName::Close))
+                        .ghost()
+                        .small()
+                        .tooltip("Remove this agent")
+                        .on_click(cx.listener(move |sheet, _: &ClickEvent, _, cx| {
+                            sheet.agents.remove(index);
+                            cx.notify();
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The model picker for one agent: the models its harness offered when
+    /// it last started, like the new-thread composer's.
+    fn render_model(
+        &self,
+        slot: Slot,
+        key: &str,
+        pick: &AgentPick,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = SharedString::from(format!("agent-model-{key}"));
+        let harness = &pick.harness;
+        let state = AppState::global(cx);
+        let Some(setting) = state.model_setting(&harness.id) else {
+            if state.is_learning(&harness.id) {
+                let label = format!("Loading {}'s models…", harness.name);
+                return div()
+                    .id(id)
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                    .child(Spinner::new().with_size(px(14.)).color(palette::subtle()))
+                    .into_any_element();
+            }
+            // Not seen yet (not installed, or it didn't start): it runs on
+            // its own default.
+            return Button::new(id)
+                .label("Default model")
+                .ghost()
+                .small()
+                .disabled(true)
+                .into_any_element();
+        };
+        let current = match &setting.kind {
+            ConfigKind::Select { current, .. } => current.clone(),
+            ConfigKind::Boolean { .. } => String::new(),
+        };
+        let chosen = pick.model.clone().unwrap_or(current);
+        let choices = setting.choices().to_vec();
+        let this = cx.entity().downgrade();
+        Button::new(id)
+            .label(setting.choice_label(&chosen))
+            .ghost()
+            .small()
+            .dropdown_caret(true)
+            .tooltip("Choose the model")
+            .dropdown_menu(move |mut menu, _, _| {
+                let mut group: Option<String> = None;
+                for choice in &choices {
+                    if choice.group != group {
+                        if let Some(name) = &choice.group {
+                            menu = menu.label(name.clone());
+                        }
+                        group = choice.group.clone();
+                    }
+                    let (this, value) = (this.clone(), choice.value.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(choice.name.clone())
+                            .checked(choice.value == chosen)
+                            .on_click(move |_, _, cx| {
+                                let value = value.clone();
+                                let _ =
+                                    this.update(cx, |sheet, cx| sheet.set_model(slot, value, cx));
+                            }),
+                    );
+                }
+                menu.max_h(px(420.)).scrollable(true)
+            })
             .into_any_element()
     }
 }
@@ -461,14 +616,21 @@ impl Render for SwarmSheet {
         let led = self.kind == SwarmKind::Orchestrated;
         let mode = self.render_mode(cx);
         let options = self.render_options(cx);
-        let shown = if led { 1 } else { self.agents.len() };
-        let agents: Vec<AnyElement> = self
-            .agents
-            .iter()
-            .take(shown)
-            .enumerate()
-            .map(|(index, harness)| self.render_agent(index, harness, cx))
-            .collect();
+        let agents: Vec<AnyElement> = if led {
+            vec![
+                self.render_row(Slot::Agent(0), "Lead".into(), &self.agents[0], cx),
+                self.render_row(Slot::Workers, "Workers".into(), &self.workers, cx),
+            ]
+        } else {
+            self.agents
+                .iter()
+                .enumerate()
+                .map(|(index, pick)| {
+                    let name = format!("@{}", DEFAULT_HANDLES[index]);
+                    self.render_row(Slot::Agent(index), name, pick, cx)
+                })
+                .collect()
+        };
         // The sheet sits 80px from the window's top; it keeps a margin at the
         // bottom and at the sides, and its middle scrolls when it can't fit.
         let viewport = window.viewport_size();
@@ -527,7 +689,7 @@ impl Render for SwarmSheet {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(section(if led { "Lead" } else { "Agents" }))
+                    .child(section("Agents"))
                     .child(
                         div()
                             .w_full()
@@ -535,7 +697,8 @@ impl Render for SwarmSheet {
                             .text_xs()
                             .text_color(palette::subtle())
                             .child(if led {
-                                "Workers run on the lead's agent unless it picks another."
+                                "The lead plans and reviews. Workers use the agent and model \
+                                 below unless the lead picks others for a task."
                             } else {
                                 "The first plans the board; the others claim tasks as they \
                                  become ready. Mix agents freely."
@@ -551,11 +714,13 @@ impl Render for SwarmSheet {
                                     .ghost()
                                     .small()
                                     .on_click(cx.listener(|sheet, _: &ClickEvent, _, cx| {
-                                        let harness =
+                                        let pick =
                                             sheet.agents.last().cloned().unwrap_or_else(|| {
-                                                AppState::global(cx).default_harness()
+                                                AgentPick::new(
+                                                    AppState::global(cx).default_harness(),
+                                                )
                                             });
-                                        sheet.agents.push(harness);
+                                        sheet.agents.push(pick);
                                         cx.notify();
                                     })),
                             ),
@@ -932,7 +1097,25 @@ impl SwarmPanel {
             let look = swarm_agent_look(swarm, &agent.handle, model);
             let elapsed = model.and_then(|model| model.turn_elapsed());
             let activity = swarm.agent_activity(&agent.handle);
-            let harness = AppState::global(cx).harness_name(&agent.harness);
+            let state = AppState::global(cx);
+            // The model its session runs on, else the one it was given.
+            let model_name = model
+                .and_then(|thread| helm_core::model_setting(&thread.transcript.config))
+                .map(|setting| setting.current_label())
+                .or_else(|| {
+                    let chosen = agent.model.as_ref()?;
+                    Some(
+                        state
+                            .model_setting(&agent.harness)
+                            .map_or_else(|| chosen.clone(), |setting| setting.choice_label(chosen)),
+                    )
+                });
+            let harness = match model_name {
+                Some(model_name) => {
+                    format!("{} · {model_name}", state.harness_name(&agent.harness))
+                }
+                None => state.harness_name(&agent.harness),
+            };
             let thread_id = agent.thread;
             let word = match elapsed {
                 Some(elapsed) if look.spinner => {

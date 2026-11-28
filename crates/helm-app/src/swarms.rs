@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use gpui_kit::{App, Context, Entity, EventEmitter, Global, Subscription, Task};
 use helm_acp::{McpServerSpec, SessionSetup};
+use helm_core::ConfigKind;
 use helm_core::swarm::{
     APP_TOOLS, AfterTurn, HELM, HUMAN, MergeDecision, MergeJob, MergeRequest, MergeResult,
     MessageKind, Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState, ToolReply,
-    delivery_prompt,
+    delivery_prompt, find_model,
 };
 use helm_core::{ProjectId, SwarmId, ThreadId, TurnOrigin};
 use helm_mcp::{Backend, Caller, Hub};
@@ -68,6 +69,72 @@ pub struct SwarmArchived {
 
 /// The `merging` key for combining a peer swarm's branches.
 const COMBINE: &str = "*combine";
+
+/// `harness_list`: each harness, whether it's ready, and the models it
+/// offered when it last started; and what workers run on by default.
+fn harness_list(swarm: &Swarm, cx: &App) -> String {
+    let state = AppState::global(cx);
+    let harnesses: Vec<Value> = state
+        .harnesses()
+        .iter()
+        .map(|harness| {
+            let ready = match state.availability(&harness.id) {
+                None | Some(helm_harness::Availability::Ready) => "ready",
+                Some(helm_harness::Availability::Installable { .. }) => "downloads on first use",
+                Some(helm_harness::Availability::Missing { .. }) => "not installed",
+            };
+            let mut entry = serde_json::json!({
+                "id": harness.id,
+                "name": harness.name,
+                "status": ready,
+            });
+            let models = match state.model_setting(&harness.id) {
+                Some(setting) => {
+                    let models: Vec<Value> = setting
+                        .choices()
+                        .iter()
+                        .map(|choice| {
+                            let mut model =
+                                serde_json::json!({ "id": choice.value, "name": choice.name });
+                            if let Some(description) = &choice.description {
+                                model["description"] = Value::String(description.clone());
+                            }
+                            model
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "models": models,
+                        "default_model": match &setting.kind {
+                            ConfigKind::Select { current, .. } => Value::String(current.clone()),
+                            ConfigKind::Boolean { .. } => Value::Null,
+                        },
+                    })
+                }
+                None => serde_json::json!({
+                    "models_note": "Helm learns its models the first time it runs; until then, \
+                                    leave model out and it uses its default.",
+                }),
+            };
+            if let (Value::Object(entry), Value::Object(models)) = (&mut entry, models) {
+                entry.extend(models);
+            }
+            entry
+        })
+        .collect();
+    let lead = swarm
+        .lead()
+        .map(|lead| lead.handle.clone())
+        .unwrap_or_default();
+    let defaults = swarm
+        .worker_agent(&lead, &serde_json::json!({}))
+        .map(|(harness, model)| serde_json::json!({ "harness": harness, "model": model }))
+        .unwrap_or(Value::Null);
+    serde_json::to_string_pretty(&serde_json::json!({
+        "harnesses": harnesses,
+        "worker_default": defaults,
+    }))
+    .unwrap_or_default()
+}
 
 /// The longest diff `worker_diff` returns.
 const MAX_DIFF_BYTES: usize = 64 * 1024;
@@ -788,6 +855,40 @@ impl Swarms {
             .is_some_and(|thread| thread.read(cx).status.is_busy())
     }
 
+    /// Checks the model a lead asked a new worker to run on against the
+    /// models its harness offers, and puts the model's id in `arguments`.
+    /// The swarm itself explains arguments of the wrong type.
+    fn check_model(
+        &self,
+        index: usize,
+        lead: &str,
+        arguments: &mut Value,
+        cx: &App,
+    ) -> Result<(), String> {
+        let Some(asked) = arguments
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|asked| !asked.is_empty())
+            .map(str::to_string)
+        else {
+            return Ok(());
+        };
+        let Ok((harness, _)) = self.entries[index].swarm.worker_agent(lead, arguments) else {
+            return Ok(());
+        };
+        let state = AppState::global(cx);
+        let models = state
+            .model_setting(&harness)
+            .map(|setting| setting.choices())
+            .unwrap_or_default();
+        let model = find_model(&asked, &state.harness_name(&harness), models)?;
+        if let Some(arguments) = arguments.as_object_mut() {
+            arguments.insert("model".into(), Value::String(model));
+        }
+        Ok(())
+    }
+
     /// Lead tools that need git or the harness list.
     fn app_tool(
         &mut self,
@@ -800,24 +901,7 @@ impl Swarms {
         let answer = |text: String, is_error: bool| ToolReply { is_error, text };
         match tool {
             "harness_list" => {
-                let state = AppState::global(cx);
-                let harnesses: Vec<Value> = state
-                    .harnesses()
-                    .iter()
-                    .map(|harness| {
-                        let ready = match state.availability(&harness.id) {
-                            None | Some(helm_harness::Availability::Ready) => "ready",
-                            Some(helm_harness::Availability::Installable { .. }) => {
-                                "downloads on first use"
-                            }
-                            Some(helm_harness::Availability::Missing { .. }) => "not installed",
-                        };
-                        serde_json::json!({ "id": harness.id, "name": harness.name, "status": ready })
-                    })
-                    .collect();
-                let text =
-                    serde_json::to_string_pretty(&serde_json::json!({ "harnesses": harnesses }))
-                        .unwrap_or_default();
+                let text = harness_list(&self.entries[index].swarm, cx);
                 let _ = reply.try_send(answer(text, false));
             }
             "worker_diff" => {
@@ -1020,6 +1104,17 @@ impl Swarms {
                     .is_some_and(|agent| agent.role == SwarmRole::Lead);
                 if is_lead && APP_TOOLS.contains(&tool.as_str()) {
                     self.app_tool(index, &tool, &arguments, reply, cx);
+                    return;
+                }
+                let mut arguments = arguments;
+                if is_lead
+                    && tool == "worker_spawn"
+                    && let Err(text) = self.check_model(index, &caller.handle, &mut arguments, cx)
+                {
+                    let _ = reply.try_send(ToolReply {
+                        is_error: true,
+                        text,
+                    });
                     return;
                 }
                 let (answer, effects) = self.entries[index].swarm.call_tool(

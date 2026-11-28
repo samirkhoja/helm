@@ -116,6 +116,12 @@ pub struct SwarmSettings {
     pub max_workers: u32,
     /// Who merges workers' branches.
     pub merge_policy: MergePolicy,
+    /// The harness workers run on when the lead doesn't pick one; `None`
+    /// means the lead's own.
+    pub worker_harness: Option<String>,
+    /// The model workers on `worker_harness` start on when the lead doesn't
+    /// pick one; `None` means the agent's own default.
+    pub worker_model: Option<String>,
 }
 
 impl Default for SwarmSettings {
@@ -125,6 +131,8 @@ impl Default for SwarmSettings {
             worktrees: true,
             max_workers: 3,
             merge_policy: MergePolicy::AskHuman,
+            worker_harness: None,
+            worker_model: None,
         }
     }
 }
@@ -182,6 +190,10 @@ pub struct SwarmAgent {
     pub thread: ThreadId,
     /// The harness id it runs on.
     pub harness: String,
+    /// The model it starts on: a value of its harness's model setting.
+    /// `None` leaves the agent on its own default.
+    #[serde(default)]
+    pub model: Option<String>,
     /// The one-line status the agent set with `summary_set`.
     #[serde(default)]
     pub summary: Option<String>,

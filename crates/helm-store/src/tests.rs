@@ -323,6 +323,7 @@ fn swarm_with_agents(project: ProjectId) -> helm_core::swarm::Swarm {
                 role: SwarmRole::Peer,
                 thread: ThreadId::new(),
                 harness: "fake".into(),
+                model: None,
                 summary: None,
                 worktree: None,
                 branch: None,
