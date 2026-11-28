@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_flex, v_flex,
@@ -2648,11 +2649,13 @@ impl Workspace {
                             .child(icon(IconName::MessagesSquare).text_color(palette::accent())),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .line_clamp(6)
-                            .child(message.body.clone()),
+                        div().flex_1().min_w_0().child(
+                            TextView::markdown(
+                                SharedString::from(format!("inbox-{swarm}-{seq}")),
+                                message.body.clone(),
+                            )
+                            .max_lines(6),
+                        ),
                     ),
             )
             .child(
@@ -3041,7 +3044,7 @@ impl Workspace {
             // Already open, and no line to go to: just show it.
             (Some(index), None) => self.folder(&root, cx).tabs[index].clone(),
             _ => {
-                let view = cx.new(|_| FilePreview::new(root.clone(), path.clone(), line));
+                let view = cx.new(|cx| FilePreview::new(root.clone(), path.clone(), line, cx));
                 let tab = RailTab::File { path, view };
                 if let Some(index) = open {
                     self.folder(&root, cx).tabs[index] = tab.clone();

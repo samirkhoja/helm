@@ -601,8 +601,8 @@ mod orchestrated {
 
     use super::call;
     use crate::swarm::{
-        AgentPhase, MergeDecision, MergePolicy, MergeResult, MessageKind, Swarm, SwarmAgent,
-        SwarmEffect, SwarmKind, SwarmRole, SwarmState, TaskStatus, tools_for,
+        AfterTurn, AgentPhase, MergeDecision, MergePolicy, MergeResult, MessageKind, Swarm,
+        SwarmAgent, SwarmEffect, SwarmKind, SwarmRole, SwarmState, TaskStatus, tools_for,
     };
     use crate::{ProjectId, ThreadId};
 
@@ -738,7 +738,7 @@ mod orchestrated {
         );
         give_branch(&mut swarm, "bo");
         assert!(
-            swarm.request_merge("bo", false, 1).is_err(),
+            swarm.request_merge("bo", false, false, 1).is_err(),
             "nothing in review yet"
         );
         call(
@@ -749,7 +749,7 @@ mod orchestrated {
         );
 
         assert_eq!(
-            swarm.request_merge("@bo", false, 2),
+            swarm.request_merge("@bo", false, false, 2),
             Ok(MergeDecision::AwaitingHuman)
         );
         assert_eq!(swarm.pending_merges().len(), 1);
@@ -795,7 +795,7 @@ mod orchestrated {
             "task_complete",
             json!({ "number": 1, "summary": "done" }),
         );
-        let MergeDecision::Now(job) = swarm.request_merge("bo", true, 1).unwrap() else {
+        let MergeDecision::Now(job) = swarm.request_merge("bo", true, false, 1).unwrap() else {
             panic!("the lead merges");
         };
         assert!(job.squash);
@@ -850,12 +850,107 @@ mod orchestrated {
             "task_complete",
             json!({ "number": 1, "summary": "done" }),
         );
-        let Ok(MergeDecision::Accepted(text, effects)) = swarm.request_merge("bo", false, 1) else {
+        let Ok(MergeDecision::Accepted(text, effects)) = swarm.request_merge("bo", false, false, 1)
+        else {
             panic!("accepted without a merge");
         };
         assert!(text.contains("shared folder"));
         assert!(effects.contains(&SwarmEffect::StopWorker("bo".into())));
         assert_eq!(swarm.board.get(1).unwrap().status, TaskStatus::Done);
+    }
+
+    /// A finished worker that is still writing its reply: the lead's merge
+    /// waits for the turn to end instead of being refused.
+    fn finished_but_busy(swarm: &mut Swarm) {
+        call(swarm, "ada", "worker_spawn", json!({ "title": "Lexer" }));
+        call(
+            swarm,
+            "bo",
+            "task_complete",
+            json!({ "number": 1, "summary": "done" }),
+        );
+        swarm.mail.take_for("ada");
+    }
+
+    #[test]
+    fn merges_wait_for_a_busy_worker_without_worktrees() {
+        let mut swarm = led(2);
+        finished_but_busy(&mut swarm);
+        let Ok(MergeDecision::AfterTurn(text)) = swarm.request_merge("bo", false, true, 1) else {
+            panic!("the merge waits for the turn");
+        };
+        assert!(text.contains("as soon as the turn ends"));
+        assert_eq!(swarm.board.get(1).unwrap().status, TaskStatus::Review);
+
+        // The turn ends: the work is accepted and the lead hears about it.
+        let Some(AfterTurn::Done(effects)) = swarm.merge_after_turn("bo", 2) else {
+            panic!("accepted after the turn");
+        };
+        assert_eq!(swarm.board.get(1).unwrap().status, TaskStatus::Done);
+        assert!(effects.contains(&SwarmEffect::StopWorker("bo".into())));
+        assert!(effects.contains(&SwarmEffect::Mail(vec!["ada".into()])));
+        assert!(
+            swarm.mail.pending_for("ada")[0]
+                .body
+                .contains("Accepted @bo's T1")
+        );
+        assert_eq!(swarm.merge_after_turn("bo", 3), None, "only once");
+    }
+
+    #[test]
+    fn a_leads_merge_runs_when_the_workers_turn_ends() {
+        let mut swarm = led(2);
+        swarm.settings.merge_policy = MergePolicy::LeadMerges;
+        finished_but_busy(&mut swarm);
+        give_branch(&mut swarm, "bo");
+        assert!(matches!(
+            swarm.request_merge("@bo", true, true, 1),
+            Ok(MergeDecision::AfterTurn(_))
+        ));
+        let Some(AfterTurn::Run(job)) = swarm.merge_after_turn("bo", 2) else {
+            panic!("the merge runs");
+        };
+        assert_eq!(job.branch, "helm/parser/bo");
+        assert!(job.squash, "the lead's choice is kept");
+    }
+
+    #[test]
+    fn a_waiting_merge_is_dropped_when_the_work_goes_back() {
+        let mut swarm = led(2);
+        swarm.settings.merge_policy = MergePolicy::LeadMerges;
+        finished_but_busy(&mut swarm);
+        give_branch(&mut swarm, "bo");
+        swarm.request_merge("bo", false, true, 1).unwrap();
+        call(
+            &mut swarm,
+            "ada",
+            "worker_request_changes",
+            json!({ "worker": "bo", "feedback": "Add tests." }),
+        );
+        assert_eq!(swarm.merge_after_turn("bo", 2), None);
+    }
+
+    #[test]
+    fn the_human_can_approve_while_the_worker_finishes() {
+        let mut swarm = led(2);
+        finished_but_busy(&mut swarm);
+        give_branch(&mut swarm, "bo");
+        // Asking the human doesn't wait: nothing runs until they approve.
+        assert_eq!(
+            swarm.request_merge("bo", false, true, 1),
+            Ok(MergeDecision::AwaitingHuman)
+        );
+        assert!(swarm.approve_after_turn("bo", 2));
+        let Some(AfterTurn::Run(job)) = swarm.merge_after_turn("bo", 3) else {
+            panic!("the approved merge runs");
+        };
+        assert_eq!(job.handle, "bo");
+
+        // Declined before the turn ended: nothing runs.
+        assert!(swarm.approve_after_turn("bo", 4));
+        swarm.decline_merge("bo", 5);
+        assert_eq!(swarm.merge_after_turn("bo", 6), None);
+        assert!(!swarm.approve_after_turn("bo", 7), "nothing to approve");
     }
 
     #[test]

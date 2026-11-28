@@ -5,6 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -800,11 +801,13 @@ impl SwarmPanel {
             )
             .when_some(swarm.finish_summary.clone(), |card, summary| {
                 card.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette::muted())
-                        .line_clamp(6)
-                        .child(summary),
+                    div().text_xs().text_color(palette::muted()).child(
+                        TextView::markdown(
+                            SharedString::from(format!("finish-{}", swarm.id)),
+                            summary,
+                        )
+                        .max_lines(6),
+                    ),
                 )
             })
             .when(!actions.is_empty(), |card| {
@@ -1049,11 +1052,16 @@ impl SwarmPanel {
                             .child(div().text_color(palette::subtle()).child(age)),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette::muted())
-                            .line_clamp(4)
-                            .child(message.body.clone()),
+                        div().text_xs().text_color(palette::muted()).child(
+                            TextView::markdown(
+                                SharedString::from(format!(
+                                    "swarm-message-{}-{}",
+                                    swarm.id, message.seq
+                                )),
+                                message.body.clone(),
+                            )
+                            .max_lines(4),
+                        ),
                     )
                     .into_any_element()
             })
@@ -1235,12 +1243,16 @@ impl SwarmPanel {
                     )
                     .when_some(task.summary.clone(), |row, summary| {
                         row.child(
-                            div()
-                                .pl_6()
-                                .text_xs()
-                                .text_color(palette::muted())
-                                .line_clamp(2)
-                                .child(summary),
+                            div().pl_6().text_xs().text_color(palette::muted()).child(
+                                TextView::markdown(
+                                    SharedString::from(format!(
+                                        "task-summary-{}-{}",
+                                        swarm.id, task.number
+                                    )),
+                                    summary,
+                                )
+                                .max_lines(2),
+                            ),
                         )
                     })
             });

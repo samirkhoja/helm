@@ -9,7 +9,7 @@
 //! recipient is idle, then (after a short pause to batch what else arrives)
 //! starts a turn whose prompt is a `<helm-messages>` block.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +17,9 @@ use std::time::Duration;
 use gpui_kit::{App, Context, Entity, EventEmitter, Global, Subscription, Task};
 use helm_acp::{McpServerSpec, SessionSetup};
 use helm_core::swarm::{
-    APP_TOOLS, HELM, HUMAN, MergeDecision, MergeJob, MergeRequest, MergeResult, MessageKind,
-    Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState, ToolReply, delivery_prompt,
+    APP_TOOLS, AfterTurn, HELM, HUMAN, MergeDecision, MergeJob, MergeRequest, MergeResult,
+    MessageKind, Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState, ToolReply,
+    delivery_prompt,
 };
 use helm_core::{ProjectId, SwarmId, ThreadId, TurnOrigin};
 use helm_mcp::{Backend, Caller, Hub};
@@ -144,6 +145,9 @@ pub struct Swarms {
     pub notices: HashMap<SwarmId, String>,
     /// Merges running now, so a double click doesn't merge twice.
     merging: HashSet<(SwarmId, String)>,
+    /// Merges waiting for the one running in their swarm: they share the
+    /// integration worktree, so they run one after another.
+    queued_merges: HashMap<SwarmId, VecDeque<QueuedMerge>>,
     /// Workers whose worktree and thread are being made.
     spawning: HashSet<(SwarmId, String)>,
     /// Git work in flight.
@@ -151,6 +155,10 @@ pub struct Swarms {
     _requests: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// A merge to run once its swarm's current one ends; with a reply, the lead
+/// is waiting on its result.
+type QueuedMerge = (MergeJob, Option<async_channel::Sender<ToolReply>>);
 
 impl EventEmitter<SwarmsChanged> for Swarms {}
 impl EventEmitter<WorkerWanted> for Swarms {}
@@ -194,6 +202,7 @@ impl Swarms {
             deliveries: HashMap::new(),
             notices: HashMap::new(),
             merging: HashSet::new(),
+            queued_merges: HashMap::new(),
             spawning: HashSet::new(),
             _jobs: Vec::new(),
             _requests: requests,
@@ -438,6 +447,7 @@ impl Swarms {
         for handle in self.entries[index].swarm.mail.waiting_handles() {
             self.schedule_delivery(swarm, handle, cx);
         }
+        self.run_waiting_merges(index, cx);
         self.nudge(index, cx);
         cx.emit(SwarmsChanged);
         cx.notify();
@@ -546,10 +556,16 @@ impl Swarms {
             return;
         };
         if self.worker_busy(index, handle, cx) {
-            self.notices.insert(
-                swarm,
-                format!("@{handle} is still working. Approve the merge when it's idle."),
-            );
+            if self.entries[index]
+                .swarm
+                .approve_after_turn(handle, now_ms())
+            {
+                self.notices.insert(
+                    swarm,
+                    format!("@{handle} is still finishing its turn. Helm merges when it ends."),
+                );
+                self.persist(index, cx);
+            }
             cx.notify();
             return;
         }
@@ -855,19 +871,21 @@ impl Swarms {
                     .get("squash")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if self.worker_busy(index, &handle, cx) {
-                    let _ = reply.try_send(answer(
-                        format!("@{handle} is still working. Merge once its turn ends."),
-                        true,
-                    ));
-                    return;
-                }
-                let decision = self.entries[index]
-                    .swarm
-                    .request_merge(&handle, squash, now_ms());
+                // A worker still finishing its turn is merged when the turn
+                // ends, and the lead is told then.
+                let busy = self.worker_busy(index, &handle, cx);
+                let decision =
+                    self.entries[index]
+                        .swarm
+                        .request_merge(&handle, squash, busy, now_ms());
                 match decision {
                     Err(error) => {
                         let _ = reply.try_send(answer(error, true));
+                    }
+                    Ok(MergeDecision::AfterTurn(text)) => {
+                        let _ = reply.try_send(answer(text, false));
+                        self.persist(index, cx);
+                        cx.notify();
                     }
                     Ok(MergeDecision::AwaitingHuman) => {
                         let _ = reply.try_send(answer(
@@ -907,9 +925,17 @@ impl Swarms {
         cx: &mut Context<Self>,
     ) {
         let swarm_id = self.entries[index].swarm.id;
-        if !self.merging.insert((swarm_id, job.handle.clone())) {
+        if self.is_merging(swarm_id, &job.handle) {
             return;
         }
+        if self.merging.iter().any(|(swarm, _)| *swarm == swarm_id) {
+            self.queued_merges
+                .entry(swarm_id)
+                .or_default()
+                .push_back((job, reply));
+            return;
+        }
+        self.merging.insert((swarm_id, job.handle.clone()));
         cx.notify();
         let swarm = &self.entries[index].swarm;
         let integration = swarm
@@ -952,6 +978,14 @@ impl Swarms {
                 }
                 this.persist(index, cx);
                 this.apply_effects(index, effects, cx);
+                // The next merge in this swarm, if one waited.
+                if let Some((job, reply)) = this
+                    .queued_merges
+                    .get_mut(&swarm_id)
+                    .and_then(VecDeque::pop_front)
+                {
+                    this.run_merge(index, job, reply, cx);
+                }
                 cx.emit(SwarmsChanged);
                 cx.notify();
             });
@@ -1198,10 +1232,43 @@ impl Swarms {
                     self.schedule_delivery(swarm, handle, cx);
                 }
             }
+            self.run_waiting_merges(index, cx);
             self.nudge(index, cx);
         }
         cx.emit(SwarmsChanged);
         cx.notify();
+    }
+
+    /// Merges that waited for their worker's turn to end go ahead once the
+    /// worker is free; the lead hears how each went.
+    fn run_waiting_merges(&mut self, index: usize, cx: &mut Context<Self>) {
+        let entry = &self.entries[index];
+        if !entry.swarm.is_running() {
+            return;
+        }
+        let ready: Vec<String> = entry
+            .swarm
+            .waiting_merges
+            .iter()
+            .map(|waiting| waiting.handle.clone())
+            .filter(|handle| {
+                !self.is_merging(entry.swarm.id, handle)
+                    && entry
+                        .thread_for(handle)
+                        .is_none_or(|thread| is_free(thread.read(cx)))
+            })
+            .collect();
+        for handle in ready {
+            let after = self.entries[index]
+                .swarm
+                .merge_after_turn(&handle, now_ms());
+            self.persist(index, cx);
+            match after {
+                Some(AfterTurn::Run(job)) => self.run_merge(index, job, None, cx),
+                Some(AfterTurn::Done(effects)) => self.apply_effects(index, effects, cx),
+                None => {}
+            }
+        }
     }
 
     /// Saves the swarm and any messages that are new or changed.

@@ -919,6 +919,15 @@ async fn worker_task(
     )
     .await?;
     say(connection, &format!("T{number} is ready for review."))?;
+    // FAKE_ACP_LINGER=<ms>: keep the turn going after completing, like an
+    // agent that writes a long wrap-up, so the lead reviews it mid-turn.
+    if let Some(ms) = std::env::var("FAKE_ACP_LINGER")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+    {
+        sleep(ms).await;
+        say(connection, " Wrapping up.")?;
+    }
     Ok(acp::StopReason::EndTurn)
 }
 

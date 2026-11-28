@@ -93,7 +93,9 @@ keeps their branches.
   messages agents write to you.
 - **Outcomes come to the lead.** A worker that finishes, stops without
   finishing, or fails sends the lead a message; the lead never polls. Before a
-  merge, Helm commits anything the worker left uncommitted.
+  merge, Helm commits anything the worker left uncommitted. A merge asked for
+  while the worker is still finishing its turn runs when the turn ends, and
+  the lead is told how it went; a swarm's merges run one at a time.
 - **Loop guard.** A swarm pauses itself if two agents keep messaging while no
   task moves, or if Helm starts too many turns on its own. Swarms also come
   back paused after a restart; **Resume** reminds agents of the tasks they hold.
@@ -221,7 +223,8 @@ text wraps, the model picker and the agent's settings move underneath it.
 The rail on the right (⌥⌘B) is a row of tabs you open with **+** and close
 with ×: **Changes** (the folder's diffs), **Files** (its tree), a
 **Terminal** (a login shell in the folder; open as many as you like), single
-files (from Files or the palette's `/` search), **Thread details**, on a Mac
+files (from Files or the palette's `/` search; Markdown files show rendered,
+and **Source** shows the text), **Thread details**, on a Mac
 with Xcode the **Simulator**, and for a swarm, **Agents** and **Tasks**. Each
 project folder and worktree keeps its own tabs, so switching threads brings
 back that folder's tabs and its terminals keep running. Drag the rail's left

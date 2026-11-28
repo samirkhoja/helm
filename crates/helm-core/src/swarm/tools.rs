@@ -103,7 +103,8 @@ fn lead_tools() -> Vec<ToolDef> {
         ToolDef {
             name: "worker_merge",
             description: "Merge a worker's finished task (in review) into your branch. Depending \
-                          on the swarm's rules, the human approves it first.",
+                          on the swarm's rules, the human approves it first. If the worker is \
+                          still finishing its turn, Helm merges when the turn ends and tells you.",
             input_schema: schema(
                 json!({
                     "worker": worker("The worker's handle."),

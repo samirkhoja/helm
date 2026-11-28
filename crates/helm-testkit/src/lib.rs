@@ -24,8 +24,9 @@
 //! `OPENAI_API_KEY`, or `file:<path>` for "signed in once the file exists"),
 //! `FAKE_ACP_NO_LOAD=1`, `FAKE_ACP_RESUME=1`, `FAKE_ACP_SYSTEM_PROMPT=1`
 //! (accepts a system prompt), `FAKE_ACP_LOGOUT=1` (offers signing out, which
-//! removes a `file:` sign-in) and `FAKE_ACP_WRITE=1` (swarm tasks write a file
-//! in the session's folder).
+//! removes a `file:` sign-in), `FAKE_ACP_WRITE=1` (swarm tasks write a file
+//! in the session's folder) and `FAKE_ACP_LINGER=<ms>` (a worker's turn goes
+//! on that long after it completes its task).
 //!
 //! The `test-mcp-bridge` binary is `helm mcp-bridge` without the app, for tests.
 

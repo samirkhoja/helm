@@ -254,6 +254,9 @@ pub struct Swarm {
     /// Merges waiting for the human.
     #[serde(default)]
     pub merges: Vec<MergeRequest>,
+    /// Merges waiting for their worker's turn to end.
+    #[serde(default)]
+    pub waiting_merges: Vec<WaitingMerge>,
     /// What the lead said when it finished the swarm.
     #[serde(default)]
     pub finish_summary: Option<String>,
@@ -317,6 +320,7 @@ impl Swarm {
             nudged: HashMap::new(),
             integration: None,
             merges: Vec::new(),
+            waiting_merges: Vec::new(),
             finish_summary: None,
             idle_reported: HashSet::new(),
         }
