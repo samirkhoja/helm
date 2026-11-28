@@ -3,7 +3,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
 
-use crate::catalog::{Catalog, HarnessPrefs, parse_overrides, prepare_overrides_file};
+use crate::catalog::{Catalog, HarnessPrefs, parse_overrides};
 use crate::env::Environment;
 use crate::harness::{Availability, HarnessSource, LaunchKind};
 use crate::install::current_platform;
@@ -373,6 +373,8 @@ fn parses_a_real_registry_when_given() {
 #[test]
 fn harnesses_json_is_private_to_its_owner() {
     use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::catalog::prepare_overrides_file;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/harnesses.json");
     prepare_overrides_file(&path).unwrap();
