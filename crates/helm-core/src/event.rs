@@ -296,7 +296,33 @@ pub struct ConfigOption {
 /// select-type [`ConfigOption`] so the UI has a single picker path.
 pub const LEGACY_MODE_OPTION_ID: &str = "helm.legacy_mode";
 
+/// The model setting among an agent's settings: the first select-type
+/// option in the model category.
+pub fn model_setting(options: &[ConfigOption]) -> Option<&ConfigOption> {
+    options.iter().find(|option| {
+        option.category == Some(ConfigCategory::Model)
+            && matches!(option.kind, ConfigKind::Select { .. })
+    })
+}
+
 impl ConfigOption {
+    /// A select option's choices (none for a boolean).
+    pub fn choices(&self) -> &[ConfigChoice] {
+        match &self.kind {
+            ConfigKind::Select { choices, .. } => choices,
+            ConfigKind::Boolean { .. } => &[],
+        }
+    }
+
+    /// A choice's name, or the value itself when the option has no such
+    /// choice.
+    pub fn choice_label(&self, value: &str) -> String {
+        self.choices()
+            .iter()
+            .find(|choice| choice.value == value)
+            .map_or_else(|| value.to_string(), |choice| choice.name.clone())
+    }
+
     pub fn current_label(&self) -> String {
         match &self.kind {
             ConfigKind::Select { current, choices } => choices

@@ -18,6 +18,7 @@ fn mesh(handles: &[&str]) -> Swarm {
                 role: SwarmRole::Peer,
                 thread: ThreadId::new(),
                 harness: "fake".into(),
+                model: None,
                 summary: None,
                 worktree: None,
                 branch: None,
@@ -131,6 +132,7 @@ fn racing_claims_have_one_winner() {
                 role: SwarmRole::Peer,
                 thread: ThreadId::new(),
                 harness: "fake".into(),
+                model: None,
                 summary: None,
                 worktree: None,
                 branch: None,
@@ -621,6 +623,7 @@ mod orchestrated {
                 role: SwarmRole::Lead,
                 thread: ThreadId::new(),
                 harness: "claude-acp".into(),
+                model: None,
                 summary: None,
                 worktree: None,
                 branch: None,
@@ -903,6 +906,169 @@ mod orchestrated {
         assert_eq!(swarm.state, SwarmState::Finished);
         let status: Value = swarm.worker_status();
         assert_eq!(status["workers"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn workers_run_on_the_leads_pick_or_the_swarms_default() {
+        let mut swarm = led(8);
+        swarm.settings.worker_harness = Some("claude-acp".into());
+        swarm.settings.worker_model = Some("sonnet".into());
+        let briefing = swarm.briefing("ada");
+        assert!(briefing.contains("Workers run on claude-acp with model sonnet"));
+        assert!(briefing.contains("harness_list"));
+        let spawn = |swarm: &mut Swarm, args: Value| {
+            let (ok, reply, _) = call(swarm, "ada", "worker_spawn", args);
+            assert!(ok, "{reply}");
+            let handle = reply["worker"].as_str().unwrap().to_string();
+            let agent = swarm.agent(&handle).unwrap();
+            assert_eq!(reply["model"], json!(agent.model));
+            (agent.harness.clone(), agent.model.clone())
+        };
+
+        // Nothing named: the swarm's default harness and model.
+        let picked = spawn(&mut swarm, json!({ "title": "Lexer" }));
+        assert_eq!(picked, ("claude-acp".into(), Some("sonnet".into())));
+        // Naming the default harness keeps its default model.
+        let picked = spawn(
+            &mut swarm,
+            json!({ "title": "Parser", "harness": "claude-acp" }),
+        );
+        assert_eq!(picked, ("claude-acp".into(), Some("sonnet".into())));
+        // The lead's model wins.
+        let picked = spawn(&mut swarm, json!({ "title": "Docs", "model": " opus " }));
+        assert_eq!(picked, ("claude-acp".into(), Some("opus".into())));
+        // Another harness starts on its own default model, unless the lead
+        // names one.
+        let picked = spawn(
+            &mut swarm,
+            json!({ "title": "Tests", "harness": "codex-acp" }),
+        );
+        assert_eq!(picked, ("codex-acp".into(), None));
+        let picked = spawn(
+            &mut swarm,
+            json!({ "title": "Bench", "harness": "codex-acp", "model": "gpt-5" }),
+        );
+        assert_eq!(picked, ("codex-acp".into(), Some("gpt-5".into())));
+        // Empty strings mean "not given".
+        let picked = spawn(
+            &mut swarm,
+            json!({ "title": "Fuzz", "harness": "", "model": "" }),
+        );
+        assert_eq!(picked, ("claude-acp".into(), Some("sonnet".into())));
+
+        let (ok, error, _) = call(
+            &mut swarm,
+            "ada",
+            "worker_spawn",
+            json!({ "title": "Bad", "model": 4 }),
+        );
+        assert!(!ok);
+        assert_eq!(error, "model must be a string.");
+        assert_eq!(swarm.board.tasks.len(), 6, "a bad call makes no task");
+
+        let status = swarm.worker_status();
+        assert_eq!(status["workers"][2]["model"], "opus");
+        assert_eq!(status["workers"][3]["model"], Value::Null);
+        let info = swarm.call_tool("bo", "swarm_info", &json!({}), 1).0.text;
+        assert!(info.contains("\"model\": \"sonnet\""));
+    }
+
+    #[test]
+    fn without_a_default_workers_run_on_the_leads_harness() {
+        let mut swarm = led(2);
+        assert!(
+            swarm
+                .briefing("ada")
+                .contains("Workers run on claude-acp with its default model")
+        );
+        let (ok, reply, _) = call(
+            &mut swarm,
+            "ada",
+            "worker_spawn",
+            json!({ "title": "Lexer" }),
+        );
+        assert!(ok);
+        assert_eq!(reply["harness"], "claude-acp");
+        assert_eq!(reply["model"], Value::Null);
+
+        // A default harness without a model leaves the agent's own.
+        swarm.settings.worker_harness = Some("codex-acp".into());
+        let (_, reply, _) = call(
+            &mut swarm,
+            "ada",
+            "worker_spawn",
+            json!({ "title": "Docs" }),
+        );
+        assert_eq!(reply["harness"], "codex-acp");
+        assert_eq!(reply["model"], Value::Null);
+        assert!(
+            swarm
+                .briefing("ada")
+                .contains("Workers run on codex-acp with its default model")
+        );
+    }
+
+    #[test]
+    fn worker_spawn_takes_a_model() {
+        let tools = tools_for(SwarmRole::Lead);
+        let spawn = tools
+            .iter()
+            .find(|tool| tool.name == "worker_spawn")
+            .unwrap();
+        assert_eq!(
+            spawn.input_schema["properties"]["model"]["type"],
+            json!("string")
+        );
+    }
+
+    #[test]
+    fn models_match_by_id_or_name() {
+        use crate::ConfigChoice;
+        use crate::swarm::find_model;
+
+        let choice = |value: &str, name: &str| ConfigChoice {
+            value: value.into(),
+            name: name.into(),
+            description: None,
+            group: None,
+        };
+        let models = [choice("fast", "Fast"), choice("smart-1", "Smart")];
+        assert_eq!(find_model("smart-1", "Fake", &models).unwrap(), "smart-1");
+        assert_eq!(find_model(" FAST ", "Fake", &models).unwrap(), "fast");
+        assert_eq!(find_model("smart", "Fake", &models).unwrap(), "smart-1");
+        let error = find_model("turbo", "Fake", &models).unwrap_err();
+        assert!(error.contains("Fake has no model \"turbo\""), "{error}");
+        assert!(error.contains("fast (Fast), smart-1 (Smart)"), "{error}");
+        let error = find_model("fast", "Fake", &[]).unwrap_err();
+        assert!(error.contains("doesn't know which models Fake offers"));
+    }
+
+    #[test]
+    fn model_choices_are_saved_with_the_swarm() {
+        let mut swarm = led(2);
+        swarm.settings.worker_harness = Some("codex-acp".into());
+        swarm.settings.worker_model = Some("gpt-5".into());
+        call(
+            &mut swarm,
+            "ada",
+            "worker_spawn",
+            json!({ "title": "Lexer", "model": "mini" }),
+        );
+        let back: Swarm = serde_json::from_str(&serde_json::to_string(&swarm).unwrap()).unwrap();
+        assert_eq!(back.settings, swarm.settings);
+        assert_eq!(back.agent("bo").unwrap().model.as_deref(), Some("mini"));
+
+        // Swarms saved before models were chosen still load.
+        let mut old = serde_json::to_value(&swarm).unwrap();
+        for key in ["worker_harness", "worker_model"] {
+            old["settings"].as_object_mut().unwrap().remove(key);
+        }
+        for agent in old["agents"].as_array_mut().unwrap() {
+            agent.as_object_mut().unwrap().remove("model");
+        }
+        let old: Swarm = serde_json::from_value(old).unwrap();
+        assert_eq!(old.settings.worker_harness, None);
+        assert_eq!(old.agent("bo").unwrap().model, None);
     }
 }
 

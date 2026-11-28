@@ -51,15 +51,17 @@ and branches stay on disk. Open the folder again to add it back.
 
 A swarm is several agents working toward one goal, each in its own thread.
 Start one with **New swarm** (⇧⌘N, or the people icon on a project): write the
-goal and pick a mode. Helm gives each agent its own git worktree and branch
-when the project has a commit.
+goal, pick a mode, and choose each agent and its model. Helm gives each agent
+its own git worktree and branch when the project has a commit.
 
 - **Lead + workers.** A lead agent plans the goal as tasks, then starts a
-  worker for each with `worker_spawn` (on any harness; up to a limit you set,
-  with the rest queued). Each worker branches from the lead's integration
-  branch. When a worker finishes, its task goes to review and the lead is told;
-  it reviews with `worker_diff`, then merges with `worker_merge` or sends the
-  work back with `worker_request_changes`. By default you approve each merge
+  worker for each with `worker_spawn` (up to a limit you set, with the rest
+  queued). Workers run on the agent and model in the sheet's **Workers** row,
+  unless the lead passes `worker_spawn` another `harness` or `model`;
+  `harness_list` tells it each harness's models. Each worker branches from the
+  lead's integration branch. When a worker finishes, its task goes to review
+  and the lead is told; it reviews with `worker_diff`, then merges with
+  `worker_merge` or sends the work back with `worker_request_changes`. By default you approve each merge
   from **Waiting on you**. When everything is merged the lead calls
   `swarm_finish`, and you can **Merge into** your branch and **Remove
   worktrees** from the swarm's Agents tab.
@@ -70,6 +72,11 @@ when the project has a commit.
   uncommitted. A peer whose branch conflicts is undone and named, with the
   files; resolve it in the integration worktree and combine again. Then
   **Merge into** your branch.
+
+The model pickers list the models each agent offered when it last started,
+as a new thread's composer does; Helm starts an agent once to learn them if
+it hasn't run before. An agent left on its default model starts on whatever
+that agent picks. The Agents tab shows each agent's model.
 
 **Finish** (any swarm) stops its agents and starts nothing new. **Merge into**
 only merges into the branch the swarm started from, and says so if your
@@ -309,8 +316,10 @@ HELM_HARNESS=fake HELM_DEV_PROMPT="edit the greeting" HELM_DEV_ALLOW=1 \
 ```
 
 To watch a swarm of scripted agents work in a scratch repository (a lead with
-two workers; add `HELM_DEV_SWARM_KIND=peers` for peers, and
-`HELM_DEV_APPROVE_MERGES=1` to approve merges as they're asked for):
+two workers; add `HELM_DEV_SWARM_KIND=peers` for peers,
+`HELM_DEV_APPROVE_MERGES=1` to approve merges as they're asked for, and
+`FAKE_ACP_WORKER_MODEL=smart` for the lead to start its second worker on the
+fake agent's other model):
 
 ```bash
 HELM_HARNESS=fake FAKE_ACP_WRITE=1 HELM_DEV_SWARM="Add a parser, with docs." \

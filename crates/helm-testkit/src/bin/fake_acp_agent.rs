@@ -868,13 +868,28 @@ async fn lead_kickoff(
         json!({ "summary": "Coordinating two workers" }),
     )
     .await?;
-    for number in &tasks {
-        helm_tool(
-            connection,
-            "worker_spawn",
-            json!({ "task": number, "brief": "Keep it small, and commit when you're done." }),
-        )
-        .await?;
+    // FAKE_ACP_WORKER_MODEL=<model>: list the harnesses, then start the last
+    // worker on that model, or without one if Helm refuses it.
+    let worker_model = std::env::var("FAKE_ACP_WORKER_MODEL").ok();
+    if worker_model.is_some() {
+        helm_tool(connection, "harness_list", json!({})).await?;
+    }
+    for (index, number) in tasks.iter().enumerate() {
+        let mut arguments =
+            json!({ "task": number, "brief": "Keep it small, and commit when you're done." });
+        if index + 1 == tasks.len()
+            && let Some(model) = &worker_model
+        {
+            arguments["model"] = json!(model);
+            let spawned = helm_tool(connection, "worker_spawn", arguments.clone()).await?;
+            if matches!(spawned, Some((true, _))) {
+                continue;
+            }
+            if let Some(arguments) = arguments.as_object_mut() {
+                arguments.remove("model");
+            }
+        }
+        helm_tool(connection, "worker_spawn", arguments).await?;
     }
     say(
         connection,

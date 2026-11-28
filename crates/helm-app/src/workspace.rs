@@ -550,14 +550,14 @@ impl Workspace {
         };
         let (name, root) = (found.name.clone(), found.root.clone());
         let can_branch = helm_git::Repo::discover(&root).is_some_and(|repo| repo.has_commits());
-        let sheet = cx.new(|cx| SwarmSheet::new(project, name, can_branch, window, cx));
+        let sheet = cx.new(|cx| SwarmSheet::new(project, name, root, can_branch, window, cx));
         self._subscriptions.push(cx.subscribe_in(
             &sheet,
             window,
             |this, _, event: &SwarmSheetEvent, window, cx| match event {
                 SwarmSheetEvent::Cancel => this.close_swarm_sheet(window, cx),
                 SwarmSheetEvent::Start(plan) => {
-                    let plan = plan.clone();
+                    let plan = SwarmPlan::clone(plan);
                     this.close_swarm_sheet(window, cx);
                     this.start_swarm(plan, window, cx);
                 }
@@ -593,13 +593,17 @@ impl Workspace {
         swarm.settings.worktrees = plan.worktrees;
         swarm.settings.max_workers = plan.max_workers;
         swarm.settings.merge_policy = plan.merge_policy;
+        if let Some(workers) = &plan.workers {
+            swarm.settings.worker_harness = Some(workers.harness.id.clone());
+            swarm.settings.worker_model = workers.model.clone();
+        }
         let slug = swarms::slug(&swarm.title, swarm.id);
         let folder = plan
             .worktrees
             .then(|| swarms::worktree_folder(&project_name, &slug))
             .flatten();
         let led = plan.kind == SwarmKind::Orchestrated;
-        let count = if led { 1 } else { plan.harnesses.len() };
+        let count = if led { 1 } else { plan.agents.len() };
         let handles: Vec<String> = DEFAULT_HANDLES
             .iter()
             .take(count)
@@ -691,7 +695,8 @@ impl Workspace {
             });
         }
         let mut threads = Vec::new();
-        for (index, (handle, harness)) in handles.iter().zip(&plan.harnesses).enumerate() {
+        for (index, (handle, pick)) in handles.iter().zip(&plan.agents).enumerate() {
+            let harness = &pick.harness;
             let worktree = made.get(index).cloned();
             let folder = worktree
                 .as_ref()
@@ -705,19 +710,24 @@ impl Workspace {
                 role,
                 thread: id,
                 harness: harness.id.clone(),
+                model: pick.model.clone(),
                 summary: None,
                 worktree: worktree.as_ref().map(|(path, _)| path.clone()),
                 branch: worktree.map(|(_, branch)| branch),
                 phase: Default::default(),
                 brief: None,
             });
-            thread.update(cx, |thread, _| {
+            thread.update(cx, |thread, cx| {
                 thread.title = Some(format!("@{handle}").into());
                 thread.membership = Some(Membership {
                     swarm: swarm.id,
                     handle: handle.clone(),
                     role,
                 });
+                // Sent ahead of its first prompt (the kickoff, or mail).
+                if let Some(model) = &pick.model {
+                    thread.choose_model(model, cx);
+                }
             });
             threads.push(thread);
         }
@@ -833,6 +843,11 @@ impl Workspace {
                     });
                     thread
                 });
+                // The lead's pick, else the swarm's default for workers
+                // (see `Swarm::worker_agent`), sent ahead of its brief.
+                if let Some(model) = &agent.model {
+                    thread.update(cx, |thread, cx| thread.choose_model(model, cx));
+                }
                 if let Some(error) = error {
                     thread.update(cx, |thread, cx| {
                         thread.notice(
@@ -3195,12 +3210,18 @@ impl Workspace {
         let can_branch = root
             .and_then(|root| helm_git::Repo::discover(&root))
             .is_some_and(|repo| repo.has_commits());
+        // HELM_DEV_SWARM_MODEL picks every agent's model, workers' included.
+        let pick = crate::swarm_view::AgentPick {
+            harness,
+            model: std::env::var("HELM_DEV_SWARM_MODEL").ok(),
+        };
         self.start_swarm(
             SwarmPlan {
                 project,
                 kind,
                 goal,
-                harnesses: vec![harness; agents.clamp(1, crate::swarm_view::MAX_AGENTS)],
+                agents: vec![pick.clone(); agents.clamp(1, crate::swarm_view::MAX_AGENTS)],
+                workers: (kind == SwarmKind::Orchestrated).then_some(pick),
                 worktrees: can_branch,
                 max_workers: agents.clamp(1, crate::swarm_view::MAX_AGENTS) as u32,
                 merge_policy: if std::env::var("HELM_DEV_LEAD_MERGES")

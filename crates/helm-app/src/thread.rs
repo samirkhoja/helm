@@ -611,6 +611,23 @@ impl ThreadModel {
         );
     }
 
+    /// Starts the agent on `model`, a value of its model setting. Before
+    /// the agent runs this is sent ahead of its first prompt, as when a model
+    /// is picked in a new thread's composer.
+    pub fn choose_model(&mut self, model: &str, cx: &mut Context<Self>) {
+        match helm_core::model_setting(self.config(cx)) {
+            Some(setting) => {
+                let id = setting.id.clone();
+                self.set_config(id, model.to_string(), cx);
+            }
+            None => tracing::warn!(
+                harness = %self.harness.id,
+                model,
+                "no model setting known; the agent starts on its default"
+            ),
+        }
+    }
+
     pub fn respond_permission(
         &mut self,
         request_id: u64,
