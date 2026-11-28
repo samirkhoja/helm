@@ -122,6 +122,9 @@ pub struct SwarmSettings {
     /// The model workers on `worker_harness` start on when the lead doesn't
     /// pick one; `None` means the agent's own default.
     pub worker_model: Option<String>,
+    /// The reasoning level workers on `worker_harness` start on when the
+    /// lead doesn't pick one; `None` means the agent's own default.
+    pub worker_reasoning: Option<String>,
 }
 
 impl Default for SwarmSettings {
@@ -133,6 +136,7 @@ impl Default for SwarmSettings {
             merge_policy: MergePolicy::AskHuman,
             worker_harness: None,
             worker_model: None,
+            worker_reasoning: None,
         }
     }
 }
@@ -194,6 +198,10 @@ pub struct SwarmAgent {
     /// `None` leaves the agent on its own default.
     #[serde(default)]
     pub model: Option<String>,
+    /// The reasoning level it starts on: a value of its harness's
+    /// thought-level setting. `None` leaves the agent on its own default.
+    #[serde(default)]
+    pub reasoning: Option<String>,
     /// The one-line status the agent set with `summary_set`.
     #[serde(default)]
     pub summary: Option<String>,

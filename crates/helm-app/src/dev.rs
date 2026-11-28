@@ -12,9 +12,10 @@
 //!   `n` agents (default 3) on the default harness; an empty goal only opens
 //!   the New swarm sheet. `HELM_DEV_SWARM_KIND=peers` makes a mesh swarm;
 //!   otherwise a lead runs up to `n` workers. `HELM_DEV_LEAD_MERGES=1` lets
-//!   the lead merge without asking. `HELM_DEV_SWARM_MODEL=<model>` starts
-//!   every agent on that model, workers included (Helm must already know the
-//!   harness's models).
+//!   the lead merge without asking. `HELM_DEV_SWARM_MODEL=<model>` and
+//!   `HELM_DEV_SWARM_REASONING=<level>` start every agent on that model and
+//!   reasoning level, workers included (Helm must already know the harness's
+//!   settings).
 //! - `HELM_DEV_APPROVE_MERGES=1`: approve swarm merges as they're asked for,
 //!   and merge a finished swarm into the project's branch.
 //! - `HELM_DEV_SIGN_IN=login` or `=key:<value>`: when a thread needs sign-in,

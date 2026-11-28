@@ -17,8 +17,9 @@ use helm_acp::{
     SessionOrigin, SessionSetup,
 };
 use helm_core::{
-    Change, ConfigOption, Item, NoticeSeverity, PermissionOutcome, PermissionRequest, ProjectId,
-    StopReason, ThreadEvent, ThreadId, ToolKind, ToolStatus, Transcript, TurnOrigin,
+    Change, ConfigCategory, ConfigOption, Item, NoticeSeverity, PermissionOutcome,
+    PermissionRequest, ProjectId, StopReason, ThreadEvent, ThreadId, ToolKind, ToolStatus,
+    Transcript, TurnOrigin,
 };
 use helm_harness::{Availability, Harness};
 use helm_sim::xcode;
@@ -611,20 +612,42 @@ impl ThreadModel {
         );
     }
 
-    /// Starts the agent on `model`, a value of its model setting. Before
-    /// the agent runs this is sent ahead of its first prompt, as when a model
-    /// is picked in a new thread's composer.
-    pub fn choose_model(&mut self, model: &str, cx: &mut Context<Self>) {
-        match helm_core::model_setting(self.config(cx)) {
+    /// Sets the agent's setting in `category` (its model, or its reasoning
+    /// level) to `value`. Before the agent runs this is sent ahead of its
+    /// first prompt, as when a model is picked in a new thread's composer.
+    pub fn choose_setting(
+        &mut self,
+        category: ConfigCategory,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match helm_core::select_setting(self.config(cx), &category) {
             Some(setting) => {
                 let id = setting.id.clone();
-                self.set_config(id, model.to_string(), cx);
+                self.set_config(id, value.to_string(), cx);
             }
             None => tracing::warn!(
                 harness = %self.harness.id,
-                model,
-                "no model setting known; the agent starts on its default"
+                ?category,
+                value,
+                "no such setting known; the agent starts on its default"
             ),
+        }
+    }
+
+    /// Starts a swarm agent on the model and reasoning level chosen for it.
+    /// The model goes first: the reasoning levels on offer can depend on it.
+    pub fn choose_model_and_reasoning(
+        &mut self,
+        model: Option<&str>,
+        reasoning: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(model) = model {
+            self.choose_setting(ConfigCategory::Model, model, cx);
+        }
+        if let Some(reasoning) = reasoning {
+            self.choose_setting(ConfigCategory::ThoughtLevel, reasoning, cx);
         }
     }
 

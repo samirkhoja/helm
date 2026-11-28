@@ -868,25 +868,34 @@ async fn lead_kickoff(
         json!({ "summary": "Coordinating two workers" }),
     )
     .await?;
-    // FAKE_ACP_WORKER_MODEL=<model>: list the harnesses, then start the last
-    // worker on that model, or without one if Helm refuses it.
-    let worker_model = std::env::var("FAKE_ACP_WORKER_MODEL").ok();
-    if worker_model.is_some() {
+    // FAKE_ACP_WORKER_MODEL=<model> and FAKE_ACP_WORKER_REASONING=<level>:
+    // list the harnesses, then start the last worker on them, or without
+    // them if Helm refuses.
+    let picks: Vec<(&str, String)> = [
+        ("model", "FAKE_ACP_WORKER_MODEL"),
+        ("reasoning", "FAKE_ACP_WORKER_REASONING"),
+    ]
+    .into_iter()
+    .filter_map(|(key, variable)| Some((key, std::env::var(variable).ok()?)))
+    .collect();
+    if !picks.is_empty() {
         helm_tool(connection, "harness_list", json!({})).await?;
     }
     for (index, number) in tasks.iter().enumerate() {
         let mut arguments =
             json!({ "task": number, "brief": "Keep it small, and commit when you're done." });
-        if index + 1 == tasks.len()
-            && let Some(model) = &worker_model
-        {
-            arguments["model"] = json!(model);
+        if index + 1 == tasks.len() && !picks.is_empty() {
+            for (key, value) in &picks {
+                arguments[*key] = json!(value);
+            }
             let spawned = helm_tool(connection, "worker_spawn", arguments.clone()).await?;
             if matches!(spawned, Some((true, _))) {
                 continue;
             }
             if let Some(arguments) = arguments.as_object_mut() {
-                arguments.remove("model");
+                for (key, _) in &picks {
+                    arguments.remove(*key);
+                }
             }
         }
         helm_tool(connection, "worker_spawn", arguments).await?;

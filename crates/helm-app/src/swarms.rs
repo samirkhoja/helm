@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use gpui_kit::{App, Context, Entity, EventEmitter, Global, Subscription, Task};
 use helm_acp::{McpServerSpec, SessionSetup};
-use helm_core::ConfigKind;
+use helm_core::ConfigOption;
 use helm_core::swarm::{
     APP_TOOLS, AfterTurn, HELM, HUMAN, MergeDecision, MergeJob, MergeRequest, MergeResult,
-    MessageKind, Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState, ToolReply,
-    delivery_prompt, find_model,
+    MessageKind, Offered, Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState,
+    ToolReply, WorkerSetting, delivery_prompt, find_choice,
 };
 use helm_core::{ProjectId, SwarmId, ThreadId, TurnOrigin};
 use helm_mcp::{Backend, Caller, Hub};
@@ -83,42 +83,33 @@ fn harness_list(swarm: &Swarm, cx: &App) -> String {
                 Some(helm_harness::Availability::Installable { .. }) => "downloads on first use",
                 Some(helm_harness::Availability::Missing { .. }) => "not installed",
             };
-            let mut entry = serde_json::json!({
-                "id": harness.id,
-                "name": harness.name,
-                "status": ready,
-            });
-            let models = match state.model_setting(&harness.id) {
-                Some(setting) => {
-                    let models: Vec<Value> = setting
-                        .choices()
-                        .iter()
-                        .map(|choice| {
-                            let mut model =
-                                serde_json::json!({ "id": choice.value, "name": choice.name });
-                            if let Some(description) = &choice.description {
-                                model["description"] = Value::String(description.clone());
-                            }
-                            model
-                        })
-                        .collect();
-                    serde_json::json!({
-                        "models": models,
-                        "default_model": match &setting.kind {
-                            ConfigKind::Select { current, .. } => Value::String(current.clone()),
-                            ConfigKind::Boolean { .. } => Value::Null,
-                        },
-                    })
-                }
-                None => serde_json::json!({
-                    "models_note": "Helm learns its models the first time it runs; until then, \
-                                    leave model out and it uses its default.",
-                }),
-            };
-            if let (Value::Object(entry), Value::Object(models)) = (&mut entry, models) {
-                entry.extend(models);
+            let mut entry = serde_json::Map::new();
+            entry.insert("id".into(), harness.id.clone().into());
+            entry.insert("name".into(), harness.name.clone().into());
+            entry.insert("status".into(), ready.into());
+            if state.agent_settings(&harness.id).is_empty() {
+                entry.insert(
+                    "note".into(),
+                    "Helm learns its models and reasoning levels the first time it runs; until \
+                     then, leave model and reasoning out and it uses its defaults."
+                        .into(),
+                );
             }
-            entry
+            for (setting, list, default) in [
+                (state.model_setting(&harness.id), "models", "default_model"),
+                (
+                    state.reasoning_setting(&harness.id),
+                    "reasoning_levels",
+                    "default_reasoning",
+                ),
+            ] {
+                let Some(setting) = setting else {
+                    continue;
+                };
+                entry.insert(list.into(), choices_json(setting));
+                entry.insert(default.into(), setting.current_value().into());
+            }
+            Value::Object(entry)
         })
         .collect();
     let lead = swarm
@@ -127,13 +118,34 @@ fn harness_list(swarm: &Swarm, cx: &App) -> String {
         .unwrap_or_default();
     let defaults = swarm
         .worker_agent(&lead, &serde_json::json!({}))
-        .map(|(harness, model)| serde_json::json!({ "harness": harness, "model": model }))
+        .map(|setup| {
+            serde_json::json!({
+                "harness": setup.harness,
+                "model": setup.model,
+                "reasoning": setup.reasoning,
+            })
+        })
         .unwrap_or(Value::Null);
     serde_json::to_string_pretty(&serde_json::json!({
         "harnesses": harnesses,
         "worker_default": defaults,
     }))
     .unwrap_or_default()
+}
+
+/// A setting's choices for `harness_list`: id, name, and description.
+fn choices_json(setting: &ConfigOption) -> Value {
+    setting
+        .choices()
+        .iter()
+        .map(|choice| {
+            let mut entry = serde_json::json!({ "id": choice.value, "name": choice.name });
+            if let Some(description) = &choice.description {
+                entry["description"] = Value::String(description.clone());
+            }
+            entry
+        })
+        .collect()
 }
 
 /// The longest diff `worker_diff` returns.
@@ -855,36 +867,46 @@ impl Swarms {
             .is_some_and(|thread| thread.read(cx).status.is_busy())
     }
 
-    /// Checks the model a lead asked a new worker to run on against the
-    /// models its harness offers, and puts the model's id in `arguments`.
-    /// The swarm itself explains arguments of the wrong type.
-    fn check_model(
+    /// Checks the model and reasoning level a lead asked a new worker to run
+    /// on against the ones its harness offers, and puts their ids in
+    /// `arguments`. The swarm itself explains arguments of the wrong type.
+    fn check_choices(
         &self,
         index: usize,
         lead: &str,
         arguments: &mut Value,
         cx: &App,
     ) -> Result<(), String> {
-        let Some(asked) = arguments
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|asked| !asked.is_empty())
-            .map(str::to_string)
-        else {
-            return Ok(());
-        };
-        let Ok((harness, _)) = self.entries[index].swarm.worker_agent(lead, arguments) else {
+        let Ok(setup) = self.entries[index].swarm.worker_agent(lead, arguments) else {
             return Ok(());
         };
         let state = AppState::global(cx);
-        let models = state
-            .model_setting(&harness)
-            .map(|setting| setting.choices())
-            .unwrap_or_default();
-        let model = find_model(&asked, &state.harness_name(&harness), models)?;
-        if let Some(arguments) = arguments.as_object_mut() {
-            arguments.insert("model".into(), Value::String(model));
+        let name = state.harness_name(&setup.harness);
+        for setting in [WorkerSetting::Model, WorkerSetting::Reasoning] {
+            // Only what the lead asked for: the swarm's defaults came from
+            // the sheet's own lists.
+            let Some(asked) = arguments
+                .get(setting.key())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|asked| !asked.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let found = match setting {
+                WorkerSetting::Model => state.model_setting(&setup.harness),
+                WorkerSetting::Reasoning => state.reasoning_setting(&setup.harness),
+            };
+            let offered = match found {
+                Some(found) => Offered::Choices(found.choices()),
+                None if state.agent_settings(&setup.harness).is_empty() => Offered::Unknown,
+                None => Offered::Nothing,
+            };
+            let value = find_choice(setting, &asked, &name, offered)?;
+            if let Some(arguments) = arguments.as_object_mut() {
+                arguments.insert(setting.key().into(), Value::String(value));
+            }
         }
         Ok(())
     }
@@ -1109,7 +1131,7 @@ impl Swarms {
                 let mut arguments = arguments;
                 if is_lead
                     && tool == "worker_spawn"
-                    && let Err(text) = self.check_model(index, &caller.handle, &mut arguments, cx)
+                    && let Err(text) = self.check_choices(index, &caller.handle, &mut arguments, cx)
                 {
                     let _ = reply.try_send(ToolReply {
                         is_error: true,
