@@ -511,6 +511,18 @@ pub fn framed_field(input: &Entity<InputState>) -> Div {
         .child(Input::new(input).appearance(false))
 }
 
+/// A rail panel's scrolling area. Panels scroll themselves, so the rail can
+/// keep them (see `Entity::cached`) while the rest of the window redraws,
+/// and a scroll redraws only the panel.
+pub fn rail_scroll(id: &'static str, content: impl IntoElement) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size_full()
+        .overflow_y_scroll()
+        .p_3()
+        .child(content)
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the GPUI glob import brings its own `test` macro.

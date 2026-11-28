@@ -343,11 +343,6 @@ impl SwarmSheet {
     }
 
     fn render_agent(&self, index: usize, harness: &Harness, cx: &mut Context<Self>) -> AnyElement {
-        let choices: Vec<(Harness, String)> = AppState::global(cx)
-            .harnesses()
-            .iter()
-            .map(|harness| (harness.clone(), items::harness_label(harness, cx)))
-            .collect();
         let current = harness.id.clone();
         let this = cx.entity().downgrade();
         let name = if self.kind == SwarmKind::Orchestrated {
@@ -388,11 +383,12 @@ impl SwarmSheet {
                     .small()
                     .dropdown_caret(true)
                     .tooltip("Choose the agent")
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (choice, label) in &choices {
+                    // Built when it opens, not on every draw.
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        for choice in AppState::global(cx).harnesses() {
                             let (this, chosen) = (this.clone(), choice.clone());
                             menu = menu.item(
-                                PopupMenuItem::new(label.clone())
+                                PopupMenuItem::new(items::harness_label(choice, cx))
                                     .checked(choice.id == current)
                                     .on_click(move |_, _, cx| {
                                         let chosen = chosen.clone();
@@ -933,7 +929,7 @@ impl SwarmPanel {
             let look = swarm_agent_look(swarm, &agent.handle, model);
             let elapsed = model.and_then(|model| model.turn_elapsed());
             let activity = swarm.agent_activity(&agent.handle);
-            let harness = AppState::global(cx).harness_or_unknown(&agent.harness).name;
+            let harness = AppState::global(cx).harness_name(&agent.harness);
             let thread_id = agent.thread;
             let word = match elapsed {
                 Some(elapsed) if look.spinner => {
@@ -1277,8 +1273,8 @@ impl SwarmPanel {
     }
 }
 
-impl Render for SwarmPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl SwarmPanel {
+    fn render_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(swarm) = self.swarms.read(cx).get(self.swarm).cloned() else {
             return div()
                 .text_xs()
@@ -1308,6 +1304,14 @@ impl Render for SwarmPanel {
             .child(self.render_header(&swarm, cx))
             .child(body)
             .into_any_element()
+    }
+}
+
+impl Render for SwarmPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The panel scrolls itself, so the rail can reuse it while the rest of
+        // the window redraws.
+        items::rail_scroll("swarm-panel-scroll", self.render_panel(window, cx))
     }
 }
 

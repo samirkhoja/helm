@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -26,7 +27,7 @@ enum DiffState {
 enum Load {
     Loading,
     NotARepo,
-    Loaded(Box<Status>),
+    Loaded(Arc<Status>),
     Failed(String),
 }
 
@@ -86,7 +87,7 @@ impl ChangesPanel {
                         return (None, Load::NotARepo);
                     };
                     let load = match repo.status() {
-                        Ok(status) => Load::Loaded(Box::new(status)),
+                        Ok(status) => Load::Loaded(Arc::new(status)),
                         Err(error) => Load::Failed(error.to_string()),
                     };
                     (Some(repo), load)
@@ -401,10 +402,10 @@ fn change_look(change: Option<Change>) -> (char, Hsla) {
     }
 }
 
-impl Render for ChangesPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ChangesPanel {
+    fn render_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = match &self.load {
-            Load::Loaded(status) => Some((**status).clone()),
+            Load::Loaded(status) => Some(status.clone()),
             _ => None,
         };
         let header = h_flex()
@@ -566,6 +567,14 @@ impl Render for ChangesPanel {
                         ),
                 )
             })
+    }
+}
+
+impl Render for ChangesPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The panel scrolls itself, so the rail can reuse it while the rest of
+        // the window redraws.
+        items::rail_scroll("changes-scroll", self.render_panel(window, cx))
     }
 }
 

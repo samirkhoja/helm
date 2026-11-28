@@ -8,6 +8,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use helm_acp::SignOut;
 use helm_harness::{
     Availability, Harness, HarnessSource, RegistryEntry, overrides_path, prepare_overrides_file,
 };
@@ -23,6 +24,8 @@ pub enum SettingsEvent {
     Login(LoginRequest),
     /// A key was saved for this harness; threads waiting on it can retry.
     KeySaved(String),
+    /// The user signed out of this harness; its idle agents should stop.
+    SignedOut(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +43,10 @@ pub struct HarnessSettings {
     key_input: Entity<InputState>,
     /// A problem to show on one harness's card.
     problem: Option<(String, String)>,
+    /// What happened, to show on one harness's card.
+    notice: Option<(String, String)>,
+    /// The harness being signed out of.
+    signing_out: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -64,6 +71,8 @@ impl HarnessSettings {
             key_for: None,
             key_input: items::api_key_input(window, cx),
             problem: None,
+            notice: None,
+            signing_out: None,
             _subscriptions: subscriptions,
         }
     }
@@ -125,16 +134,13 @@ impl HarnessSettings {
         let is_default = state.is_default(&id);
         let installing = state.is_installing(&id);
         let install_error = state.install_errors.get(&id).cloned();
-        let availability = state.availability(&id).cloned();
-        let runs = state.env().and_then(|env| {
-            harness
-                .launch(env, std::path::Path::new("."))
-                .ok()
-                .map(|launch| launch_label(&launch.program, &launch.args))
-        });
-        let older: Vec<String> = state
-            .env()
-            .map(|env| harness.installed_versions(env))
+        // Worked out when the environment or the agents change, not here:
+        // drawing (every scroll) mustn't touch the disk.
+        let status = state.status(&id);
+        let availability = status.map(|status| status.availability.clone());
+        let runs = status.and_then(|status| status.runs.clone());
+        let older = status
+            .map(|status| status.older_versions.clone())
             .unwrap_or_default();
 
         let (status, color) = match (&availability, installing) {
@@ -254,25 +260,34 @@ impl HarnessSettings {
     }
 
     /// Signing in to a harness from here: its login command in Helm's
-    /// terminal, and its API key in the Keychain.
+    /// terminal, and its API key in the Keychain; and signing out, for an
+    /// agent that can.
     fn render_sign_in_row(&self, harness: &Harness, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = harness.id.clone();
         let variable = harness.api_key_env.clone();
         let login = AppState::global(cx).login_command(harness);
-        if login.is_none() && variable.is_none() {
+        let can_sign_out = AppState::global(cx).can_sign_out(&id);
+        let on_this = |message: &Option<(String, String)>| {
+            message
+                .as_ref()
+                .filter(|(harness, _)| *harness == id)
+                .map(|(_, text)| text.clone())
+        };
+        let (problem, notice) = (on_this(&self.problem), on_this(&self.notice));
+        if login.is_none()
+            && variable.is_none()
+            && !can_sign_out
+            && problem.is_none()
+            && notice.is_none()
+        {
             return None;
         }
-        let id = harness.id.clone();
         let saved = variable.as_ref().is_some_and(|variable| {
             AppState::global(cx)
                 .api_key_variables(&id)
                 .contains(variable)
         });
         let editing = self.key_for.as_deref() == Some(id.as_str());
-        let problem = self
-            .problem
-            .as_ref()
-            .filter(|(harness, _)| *harness == id)
-            .map(|(_, text)| text.clone());
         let mut row = h_flex().pl(px(24.)).pt_1().gap_1p5().flex_wrap();
         if login.is_some() {
             let harness = harness.clone();
@@ -332,6 +347,22 @@ impl HarnessSettings {
                 );
             }
         }
+        if can_sign_out {
+            let harness = harness.clone();
+            let busy = self.signing_out.as_deref() == Some(id.as_str());
+            row = row.child(
+                Button::new(SharedString::from(format!("sign-out-{id}")))
+                    .label(if busy { "Signing out…" } else { "Sign out" })
+                    .ghost()
+                    .xsmall()
+                    .loading(busy)
+                    .disabled(self.signing_out.is_some())
+                    .tooltip("Forget your sign-in; the agent asks you to sign in next time")
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.sign_out(&harness, cx)),
+                    ),
+            );
+        }
         let editor = (editing && !saved).then(|| {
             let variable = variable.clone().unwrap_or_default();
             let id = id.clone();
@@ -372,6 +403,15 @@ impl HarnessSettings {
             v_flex()
                 .child(row)
                 .children(editor)
+                .when_some(notice, |column, notice| {
+                    column.child(
+                        div()
+                            .pl(px(24.))
+                            .text_xs()
+                            .text_color(palette::success())
+                            .child(notice),
+                    )
+                })
                 .when_some(problem, |column, problem| {
                     column.child(
                         div()
@@ -383,6 +423,45 @@ impl HarnessSettings {
                 })
                 .into_any_element(),
         )
+    }
+
+    /// Signs out of `harness` in the background, then says how it went on
+    /// its card.
+    fn sign_out(&mut self, harness: &Harness, cx: &mut Context<Self>) {
+        if self.signing_out.is_some() {
+            return;
+        }
+        self.signing_out = Some(harness.id.clone());
+        self.problem = None;
+        self.notice = None;
+        let signing_out = app_state::sign_out(harness, cx);
+        let (id, name) = (harness.id.clone(), harness.name.clone());
+        cx.spawn(async move |this, cx| {
+            let outcome = signing_out.await;
+            let _ = this.update(cx, |this, cx| {
+                this.signing_out = None;
+                match outcome {
+                    Ok(SignOut::Done) => {
+                        this.notice = Some((
+                            id.clone(),
+                            format!(
+                                "Signed out. {name} asks you to sign in the next time it starts."
+                            ),
+                        ));
+                        cx.emit(SettingsEvent::SignedOut(id));
+                    }
+                    Ok(SignOut::Unsupported) => {
+                        cx.global_mut::<AppState>().note_sign_out(&id, false);
+                        this.problem = Some((id, format!("{name} can't sign out from Helm.")));
+                    }
+                    Err(error) => {
+                        this.problem = Some((id, format!("Couldn't sign out: {error}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_key(&mut self, harness: String, variable: String, key: String, cx: &mut Context<Self>) {
@@ -488,150 +567,26 @@ impl HarnessSettings {
             .child(div().flex_shrink_0().child(action))
             .into_any_element()
     }
-}
 
-fn chip(label: &'static str, color: Hsla) -> Div {
-    div()
-        .px_1p5()
-        .rounded_md()
-        .bg(color.opacity(0.12))
-        .text_xs()
-        .text_color(color)
-        .child(label)
-}
-
-fn source_chip(source: &HarnessSource) -> AnyElement {
-    let label: SharedString = match source {
-        HarnessSource::BuiltIn => "Built in".into(),
-        HarnessSource::Registry { version } => format!("Registry {version}").into(),
-        HarnessSource::Custom => "Custom".into(),
-    };
-    div()
-        .px_1p5()
-        .rounded_md()
-        .bg(palette::base())
-        .text_xs()
-        .text_color(palette::subtle())
-        .child(label)
-        .into_any_element()
-}
-
-/// `npx @scope/pkg@1.2`, or the program's file name and first argument.
-fn launch_label(program: &std::path::Path, args: &[String]) -> String {
-    let name = program
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let first = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .cloned()
-        .unwrap_or_default();
-    if matches!(name.as_str(), "npx" | "uvx") {
-        format!("{name} {first}")
-    } else {
-        name
-    }
-}
-
-/// Opens `harnesses.json` in the user's editor, creating it from the
-/// template first.
-fn open_overrides(cx: &mut App) {
-    let Some(dir) = data_dir() else {
-        return;
-    };
-    let path = overrides_path(&dir);
-    if let Err(error) = prepare_overrides_file(&path) {
-        tracing::warn!(%error, "couldn't prepare harnesses.json");
-    }
-    cx.open_with_system(&path);
-}
-
-impl Render for HarnessSettings {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The agents in the pickers, the ones taken out, Xcode's tools and
+    /// custom agents.
+    fn render_yours(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = AppState::global(cx);
-        let listed: Vec<Harness> = state.harnesses().to_vec();
-        let hidden: Vec<Harness> = state
+        let listed = state.listed();
+        let hidden: Vec<(String, String)> = state
             .prefs()
             .hidden
             .iter()
-            .filter_map(|id| state.catalog().get(id).cloned())
+            .filter_map(|id| state.catalog().get(id))
+            .map(|harness| (harness.id.clone(), harness.name.clone()))
             .collect();
-        let query = self.query.trim().to_lowercase();
-        let registry: Vec<RegistryEntry> = state
-            .catalog()
-            .registry()
-            .iter()
-            .filter(|entry| {
-                query.is_empty()
-                    || entry.name.to_lowercase().contains(&query)
-                    || entry.id.contains(&query)
-                    || entry.description.to_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect();
-        let registry_total = state.catalog().registry().len();
-        let checked = state.registry_checked.and_then(|at| at.elapsed().ok());
-        let refreshing = state.registry_refreshing;
-        let registry_error = state.registry_error.clone();
         let overrides_error = state.overrides_error.clone();
         let (xcode_tools, xcode_bridge) = (state.xcode_tools(), helm_sim::xcode::tools_known());
-
         let listed_cards: Vec<AnyElement> = listed
             .iter()
             .map(|harness| self.render_listed(harness, cx))
             .collect();
-        let registry_rows: Vec<AnyElement> = registry
-            .iter()
-            .map(|entry| {
-                let added = listed.iter().any(|harness| harness.id == entry.id);
-                self.render_registry_entry(entry, added)
-            })
-            .collect();
-        let section = |title: &'static str| {
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette::subtle())
-                .child(title)
-        };
-
-        let header = h_flex()
-            .w_full()
-            .h(px(48.))
-            .flex_shrink_0()
-            .px_4()
-            .gap_2()
-            .border_b_1()
-            .border_color(palette::hairline())
-            .child(icon(IconName::Blocks).text_color(palette::accent()))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette::text())
-                    .child("Agents"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette::subtle())
-                    .child("The harnesses threads and swarms can run"),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("settings-close")
-                    .icon(Icon::new(IconName::Close))
-                    .ghost()
-                    .tooltip("Close (Esc)")
-                    .on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Close)),
-                    ),
-            );
-
-        let tabs = self.render_tabs(registry_total, cx);
-        let content = match self.tab {
-            SettingsTab::Yours => v_flex()
+        v_flex()
                 .gap_5()
                     .child(
                         v_flex()
@@ -651,10 +606,9 @@ impl Render for HarnessSettings {
                                         .text_xs()
                                         .text_color(palette::subtle())
                                         .child("Removed:")
-                                        .children(hidden.into_iter().map(|harness| {
-                                            let id = harness.id.clone();
+                                        .children(hidden.into_iter().map(|(id, name)| {
                                             Button::new(SharedString::from(format!("show-{id}")))
-                                                .label(harness.name.clone())
+                                                .label(name)
                                                 .icon(Icon::new(IconName::Plus))
                                                 .ghost()
                                                 .xsmall()
@@ -729,56 +683,179 @@ impl Render for HarnessSettings {
                                     ),
                             ),
                     )
-                .into_any_element(),
-            SettingsTab::Registry => v_flex()
-                .gap_5()
+                .into_any_element()
+    }
+
+    /// The ACP registry's agents, filtered by the search.
+    fn render_registry(&self, registry_total: usize, cx: &mut Context<Self>) -> AnyElement {
+        let state = AppState::global(cx);
+        let checked = state.registry_checked.and_then(|at| at.elapsed().ok());
+        let refreshing = state.registry_refreshing;
+        let registry_error = state.registry_error.clone();
+        let query = self.query.trim().to_lowercase();
+        let registry_rows: Vec<AnyElement> = state
+            .catalog()
+            .registry()
+            .iter()
+            .filter(|entry| {
+                query.is_empty()
+                    || entry.name.to_lowercase().contains(&query)
+                    || entry.id.contains(&query)
+                    || entry.description.to_lowercase().contains(&query)
+            })
+            .map(|entry| {
+                let added = state
+                    .harnesses()
+                    .iter()
+                    .any(|harness| harness.id == entry.id);
+                self.render_registry_entry(entry, added)
+            })
+            .collect();
+        v_flex()
+            .gap_5()
+            .child(
+                v_flex()
+                    .gap_2()
                     .child(
-                        v_flex()
+                        h_flex()
                             .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(section("ACP registry"))
-                                    .child(div().text_xs().text_color(palette::subtle()).child(
-                                        match (registry_total, checked) {
-                                            (0, _) => "Not downloaded yet".to_string(),
-                                            (total, Some(age)) => format!(
-                                                "{total} agents · checked {} ago",
-                                                items::relative_time(age)
-                                            ),
-                                            (total, None) => format!("{total} agents"),
-                                        },
-                                    ))
-                                    .child(div().flex_1())
-                                    .child(
-                                        Button::new("registry-refresh")
-                                            .label(if refreshing { "Checking…" } else { "Check for updates" })
-                                            .icon(Icon::new(IconName::RefreshCw))
-                                            .ghost()
-                                            .small()
-                                            .on_click(|_, _, cx| app_state::refresh_registry(cx)),
+                            .child(section("ACP registry"))
+                            .child(div().text_xs().text_color(palette::subtle()).child(
+                                match (registry_total, checked) {
+                                    (0, _) => "Not downloaded yet".to_string(),
+                                    (total, Some(age)) => format!(
+                                        "{total} agents · checked {} ago",
+                                        items::relative_time(age)
                                     ),
-                            )
-                            .when_some(registry_error, |list, error| {
-                                list.child(div().text_xs().text_color(palette::danger()).child(error))
-                            })
+                                    (total, None) => format!("{total} agents"),
+                                },
+                            ))
+                            .child(div().flex_1())
                             .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_lg()
-                                    .border_1()
-                                    .border_color(palette::hairline())
-                                    .bg(palette::base())
-                                    .child(
-                                        Input::new(&self.search)
-                                            .appearance(false)
-                                            .prefix(icon(IconName::Search).text_color(palette::subtle())),
-                                    ),
-                            )
-                            .child(v_flex().gap_0p5().children(registry_rows)),
+                                Button::new("registry-refresh")
+                                    .label(if refreshing {
+                                        "Checking…"
+                                    } else {
+                                        "Check for updates"
+                                    })
+                                    .icon(Icon::new(IconName::RefreshCw))
+                                    .ghost()
+                                    .small()
+                                    .on_click(|_, _, cx| app_state::refresh_registry(cx)),
+                            ),
                     )
-                .into_any_element(),
+                    .when_some(registry_error, |list, error| {
+                        list.child(div().text_xs().text_color(palette::danger()).child(error))
+                    })
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(palette::hairline())
+                            .bg(palette::base())
+                            .child(
+                                Input::new(&self.search)
+                                    .appearance(false)
+                                    .prefix(icon(IconName::Search).text_color(palette::subtle())),
+                            ),
+                    )
+                    .child(v_flex().gap_0p5().children(registry_rows)),
+            )
+            .into_any_element()
+    }
+}
+
+fn chip(label: &'static str, color: Hsla) -> Div {
+    div()
+        .px_1p5()
+        .rounded_md()
+        .bg(color.opacity(0.12))
+        .text_xs()
+        .text_color(color)
+        .child(label)
+}
+
+fn source_chip(source: &HarnessSource) -> AnyElement {
+    let label: SharedString = match source {
+        HarnessSource::BuiltIn => "Built in".into(),
+        HarnessSource::Registry { version } => format!("Registry {version}").into(),
+        HarnessSource::Custom => "Custom".into(),
+    };
+    div()
+        .px_1p5()
+        .rounded_md()
+        .bg(palette::base())
+        .text_xs()
+        .text_color(palette::subtle())
+        .child(label)
+        .into_any_element()
+}
+
+/// `npx @scope/pkg@1.2`, or the program's file name and first argument.
+fn section(title: &'static str) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette::subtle())
+        .child(title)
+}
+
+/// Opens `harnesses.json` in the user's editor, creating it from the
+/// template first.
+fn open_overrides(cx: &mut App) {
+    let Some(dir) = data_dir() else {
+        return;
+    };
+    let path = overrides_path(&dir);
+    if let Err(error) = prepare_overrides_file(&path) {
+        tracing::warn!(%error, "couldn't prepare harnesses.json");
+    }
+    cx.open_with_system(&path);
+}
+
+impl Render for HarnessSettings {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let registry_total = AppState::global(cx).catalog().registry().len();
+        let header = h_flex()
+            .w_full()
+            .h(px(48.))
+            .flex_shrink_0()
+            .px_4()
+            .gap_2()
+            .border_b_1()
+            .border_color(palette::hairline())
+            .child(icon(IconName::Blocks).text_color(palette::accent()))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette::text())
+                    .child("Agents"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette::subtle())
+                    .child("The harnesses threads and swarms can run"),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("settings-close")
+                    .icon(Icon::new(IconName::Close))
+                    .ghost()
+                    .tooltip("Close (Esc)")
+                    .on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Close)),
+                    ),
+            );
+
+        let tabs = self.render_tabs(registry_total, cx);
+        // Only the tab that shows is built.
+        let content = match self.tab {
+            SettingsTab::Yours => self.render_yours(cx),
+            SettingsTab::Registry => self.render_registry(registry_total, cx),
         };
         let body = v_flex()
             .id("agents-settings")

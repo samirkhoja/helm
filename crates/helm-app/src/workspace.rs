@@ -460,6 +460,7 @@ impl Workspace {
                 SettingsEvent::Close => this.close_settings(window, cx),
                 SettingsEvent::Login(request) => this.open_login(request.clone(), window, cx),
                 SettingsEvent::KeySaved(harness) => this.retry_sign_ins(harness, cx),
+                SettingsEvent::SignedOut(harness) => this.stop_signed_out(harness, cx),
             },
         ));
         self.settings = Some(settings);
@@ -501,6 +502,21 @@ impl Workspace {
             .collect();
         for thread in waiting {
             thread.update(cx, |thread, cx| thread.retry_after_sign_in(cx));
+        }
+    }
+
+    /// After signing out of `harness`, its idle agents stop, so each
+    /// thread's next message asks the user to sign in again.
+    fn stop_signed_out(&mut self, harness: &str, cx: &mut Context<Self>) {
+        let threads: Vec<Entity<ThreadModel>> = self
+            .projects
+            .iter()
+            .flat_map(|project| project.threads.iter())
+            .filter(|thread| thread.read(cx).harness.id == harness)
+            .cloned()
+            .collect();
+        for thread in threads {
+            thread.update(cx, |thread, cx| thread.stop_after_sign_out(cx));
         }
     }
 
@@ -2965,7 +2981,13 @@ impl Workspace {
                 } else {
                     SwarmTab::Agents
                 };
-                panel.update(cx, |panel, _| panel.tab = shown);
+                // A kept panel redraws only when told to.
+                panel.update(cx, |panel, cx| {
+                    if panel.tab != shown {
+                        panel.tab = shown;
+                        cx.notify();
+                    }
+                });
                 Some(panel.into())
             }
             RailTab::Changes => {
@@ -3399,11 +3421,13 @@ impl Workspace {
         let body = match selection {
             Some(RailSelection::Waiting) => scrolling(self.render_waiting(cx)),
             Some(RailSelection::Tab(RailTab::Thread)) => scrolling(self.render_thread_details(cx)),
-            // Files, terminals and simulators fill the tab themselves.
-            Some(RailSelection::Tab(
-                RailTab::File { .. } | RailTab::Terminal { .. } | RailTab::Simulator,
-            )) => div().flex_1().min_h_0().children(panel).into_any_element(),
-            Some(RailSelection::Tab(_)) => scrolling(div().children(panel).into_any_element()),
+            // Panels fill the tab and scroll themselves, so they're kept
+            // while the rest of the window redraws.
+            Some(RailSelection::Tab(_)) => div()
+                .flex_1()
+                .min_h_0()
+                .children(panel.map(|panel| panel.cached(filled())))
+                .into_any_element(),
             None => self.render_rail_empty(cx),
         };
         let content = v_flex()
@@ -3812,18 +3836,21 @@ impl Render for Workspace {
         } else {
             None
         };
+        // Big views are kept from frame to frame (cached): the workspace
+        // redraws often (a spinner, a thread's status), and they redraw only
+        // when they themselves change.
         let center = match (self.settings.clone(), active_view) {
             (Some(settings), _) => div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .child(settings)
+                .child(settings.cached(filled()))
                 .into_any_element(),
             (None, Some(view)) => div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .child(view)
+                .child(view.cached(filled()))
                 .into_any_element(),
             (None, None) => self.render_welcome(cx),
         };
@@ -3974,6 +4001,11 @@ fn saved_rail_width(cx: &App) -> f32 {
         .and_then(|value| value.parse::<f32>().ok())
         .filter(|width| width.is_finite())
         .unwrap_or(RAIL_WIDTH)
+}
+
+/// How a kept (cached) view is laid out: filling its slot.
+fn filled() -> StyleRefinement {
+    StyleRefinement::default().size_full()
 }
 
 /// What a rail tab shows.

@@ -122,12 +122,18 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                         "Sign in with Fake",
                     ))],
                 };
+                // FAKE_ACP_LOGOUT=1 offers signing out.
+                let mut auth = acp::AgentAuthCapabilities::new();
+                if std::env::var("FAKE_ACP_LOGOUT").is_ok_and(|value| value == "1") {
+                    auth = auth.logout(acp::LogoutCapabilities::new());
+                }
                 responder.respond(
                     acp::InitializeResponse::new(request.protocol_version)
                         .agent_capabilities(
                             acp::AgentCapabilities::new()
                                 .load_session(can_load)
-                                .session_capabilities(sessions),
+                                .session_capabilities(sessions)
+                                .auth(auth),
                         )
                         .auth_methods(auth_methods)
                         .agent_info(acp::Implementation::new("fake-acp-agent", "0.0.0")),
@@ -173,6 +179,21 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                 } else {
                     responder.respond_with_error(agent_client_protocol::Error::invalid_params())
                 }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: acp::LogoutRequest, responder, _cx| {
+                // Forgets the sign-in: with `file:<path>`, the stored
+                // credentials are that file.
+                SIGNED_IN.store(false, Ordering::SeqCst);
+                if let Some(file) = auth_mode()
+                    .as_deref()
+                    .and_then(|mode| mode.strip_prefix("file:"))
+                {
+                    let _ = std::fs::remove_file(file);
+                }
+                responder.respond(acp::LogoutResponse::new())
             },
             agent_client_protocol::on_receive_request!(),
         )

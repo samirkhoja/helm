@@ -174,7 +174,10 @@ of these the agent supports:
   without asking.
 
 **Settings → Agents** has the same **Sign in** and **Add API key** buttons for
-each agent, and **Remove** forgets a saved key. In `harnesses.json`, `login`
+each agent, and **Remove** forgets a saved key. An agent that can sign out
+over ACP, such as Antigravity, also gets a **Sign out** button there once Helm
+has started it at least once: use it to sign in again, say with another
+account. Its idle threads stop, and the next message asks you to sign in. In `harnesses.json`, `login`
 sets an agent's login command and `api_key_env` sets the variable for its key:
 
 ```json

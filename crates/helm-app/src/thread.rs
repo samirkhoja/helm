@@ -287,6 +287,19 @@ impl ThreadModel {
         self.start(cx);
     }
 
+    /// The user signed out of this thread's agent. An agent waiting for the
+    /// next message stops, so that message starts it again and it asks the
+    /// user to sign in; a turn under way is left to finish.
+    pub fn stop_after_sign_out(&mut self, cx: &mut Context<Self>) {
+        if self.status != ThreadStatus::Idle {
+            return;
+        }
+        self.stop_agent();
+        self.status = ThreadStatus::Dormant;
+        cx.emit(ThreadModelEvent::Status);
+        cx.notify();
+    }
+
     /// Saves an API key for this thread's agent in the credential store and
     /// starts the agent again with it; the agent signs in with the key.
     pub fn use_api_key(&mut self, variable: String, key: String, cx: &mut Context<Self>) {
@@ -871,11 +884,12 @@ impl ThreadModel {
                 AgentOutput::Ready(ready) => {
                     self.auth_methods.clear();
                     self.agent_name = ready.agent.name.clone();
+                    let state = cx.global_mut::<AppState>();
+                    state.note_sign_out(&self.harness.id, ready.agent.can_sign_out);
                     // What a new session offers, before anything is chosen,
                     // is what the next new thread with this agent shows.
                     if ready.origin == SessionOrigin::New {
-                        cx.global_mut::<AppState>()
-                            .remember_settings(&self.harness.id, &ready.config);
+                        state.remember_settings(&self.harness.id, &ready.config);
                     }
                     self.acp_session_id = Some(ready.session_id.clone());
                     // A new session that couldn't take the briefing as a

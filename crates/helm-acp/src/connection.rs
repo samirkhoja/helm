@@ -46,6 +46,8 @@ pub struct AgentInfo {
     pub load_session: bool,
     /// The ways to sign in it offers.
     pub auth_methods: Vec<AuthChoice>,
+    /// It can sign the user out ([`sign_out`]).
+    pub can_sign_out: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +309,54 @@ impl AgentHandle {
 const CLIENT_NAME: &str = "helm";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn initialize_request() -> acp::InitializeRequest {
+    acp::InitializeRequest::new(ProtocolVersion::V1)
+        .client_info(acp::Implementation::new(CLIENT_NAME, CLIENT_VERSION))
+        .client_capabilities(acp::ClientCapabilities::new())
+}
+
+/// How a [`sign_out`] went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignOut {
+    /// The agent signed out: its next session asks the user to sign in.
+    Done,
+    /// The agent doesn't offer signing out over ACP.
+    Unsupported,
+}
+
+/// Signs the user out of the agent `launch` starts: starts it, asks it to
+/// log out (ACP `logout`) when it offers that, and stops it. The caller
+/// drives the future; dropping it stops the agent.
+pub fn sign_out(
+    launch: AgentLaunch,
+) -> std::io::Result<impl Future<Output = Result<SignOut, String>> + Send + 'static> {
+    let (process, pipes) = AgentProcess::spawn(&launch)?;
+    Ok(async move {
+        let transport = ByteStreams::new(Unblock::new(pipes.stdin), Unblock::new(pipes.stdout));
+        let result = Client
+            .v1()
+            .name(CLIENT_NAME)
+            .connect_with(transport, async |connection: ConnectionTo<Agent>| {
+                let init = connection
+                    .send_request(initialize_request())
+                    .block_task()
+                    .await?;
+                if init.agent_capabilities.auth.logout.is_none() {
+                    return Ok(SignOut::Unsupported);
+                }
+                connection
+                    .send_request(acp::LogoutRequest::new())
+                    .block_task()
+                    .await?;
+                Ok(SignOut::Done)
+            })
+            .await;
+        process.terminate();
+        let _ = process.wait().await;
+        result.map_err(|error| error.to_string())
+    })
+}
+
 /// Spawns the agent and returns its handle, its output stream, and the future
 /// that drives the connection. The caller must poll the future (typically on a
 /// background executor) until it completes; it resolves after the agent exits.
@@ -338,7 +388,7 @@ pub fn start(
 
             let result = Client
             .v1()
-            .name("helm")
+            .name(CLIENT_NAME)
             .on_receive_notification(
                 {
                     let output = output_tx.clone();
@@ -452,11 +502,7 @@ async fn run_session(
     output: Sender<AgentOutput>,
 ) -> Result<(), agent_client_protocol::Error> {
     let init = connection
-        .send_request(
-            acp::InitializeRequest::new(ProtocolVersion::V1)
-                .client_info(acp::Implementation::new(CLIENT_NAME, CLIENT_VERSION))
-                .client_capabilities(acp::ClientCapabilities::new()),
-        )
+        .send_request(initialize_request())
         .block_task()
         .await?;
 
@@ -468,6 +514,7 @@ async fn run_session(
         version: init.agent_info.as_ref().map(|info| info.version.clone()),
         load_session: init.agent_capabilities.load_session,
         auth_methods: auth_choices(&init.auth_methods),
+        can_sign_out: init.agent_capabilities.auth.logout.is_some(),
     };
 
     let can_resume = init

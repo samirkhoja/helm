@@ -348,8 +348,11 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
                         cx,
                     );
                     // As on screen, a frame is drawn before the press, so what's
-                    // under the pointer knows it's hovered.
-                    window.draw(cx).clear(cx);
+                    // under the pointer knows it's hovered. A wheel turns with
+                    // the pointer still, one frame per step, like a trackpad.
+                    if !matches!(press, Press::Scroll(_)) {
+                        window.draw(cx).clear(cx);
+                    }
                     match press {
                         Press::Click(button) => {
                             down(button, window, cx);

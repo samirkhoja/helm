@@ -3,12 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui_kit::{App, AsyncApp, Global, Task};
-use helm_acp::{AgentLaunch, AgentOutput, SessionSetup};
+use helm_acp::{AgentLaunch, AgentOutput, SessionReady, SessionSetup, SignOut};
 use helm_core::ConfigOption;
 use helm_harness::{
     Availability, Catalog, Environment, FetchOutcome, Harness, HarnessPrefs, RegistryCache,
@@ -22,7 +23,10 @@ const XCODE_TOOLS_KEY: &str = "tools.xcode";
 const PREFS_KEY: &str = "harnesses";
 /// The setting that holds each agent's last offered settings.
 const AGENT_SETTINGS_KEY: &str = "agent-settings";
-/// How long Helm waits for an agent it starts only to learn its settings.
+/// The setting that lists the agents that can sign out.
+const SIGN_OUT_KEY: &str = "agent-sign-out";
+/// How long Helm waits for an agent it starts only to learn its settings,
+/// or to sign out.
 const LEARN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How stale the registry copy may get before Helm checks it at startup.
 const REGISTRY_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -33,12 +37,10 @@ pub struct AppState {
     catalog: Catalog,
     prefs: HarnessPrefs,
     /// What the pickers show: `catalog.listed(prefs)`.
-    listed: Vec<Harness>,
-    /// Availability per harness id (every harness Helm knows), once the
-    /// environment is known.
-    availability: HashMap<String, Availability>,
-    /// Harnesses whose login command's program is installed.
-    login_ready: HashSet<String>,
+    listed: Rc<[Harness]>,
+    /// Each harness's state on this machine (every harness Helm knows), once
+    /// the environment is known.
+    status: HashMap<String, HarnessStatus>,
     /// Where threads are saved; `None` if the database could not be opened.
     store: Option<Store>,
     registry: Vec<RegistryEntry>,
@@ -58,11 +60,26 @@ pub struct AppState {
     agent_settings: HashMap<String, Vec<ConfigOption>>,
     /// Agents being started once, only to learn their settings.
     learning: HashSet<String>,
+    /// Agents that said they can sign the user out. Saved between runs.
+    can_sign_out: HashSet<String>,
     /// Whether agents in Xcode projects get Xcode's tools.
     xcode_tools: bool,
 }
 
 impl Global for AppState {}
+
+/// A harness on this machine, worked out when the environment or the
+/// harnesses change, so views never look at the disk while drawing.
+#[derive(Clone, Debug)]
+pub struct HarnessStatus {
+    pub availability: Availability,
+    /// What it runs (`claude-agent-acp`, `npx @google/gemini-cli`), when ready.
+    pub runs: Option<String>,
+    /// Versions Helm downloaded earlier, other than the current one.
+    pub older_versions: Vec<String>,
+    /// Its login command's program is installed.
+    pub login_ready: bool,
+}
 
 /// A download in progress; it resolves to the install's outcome.
 pub type Install = Shared<Task<Result<(), String>>>;
@@ -107,6 +124,26 @@ impl AppState {
         }
     }
 
+    /// Whether `harness` can sign the user out, as its last session said.
+    pub fn can_sign_out(&self, harness: &str) -> bool {
+        self.can_sign_out.contains(harness)
+    }
+
+    /// Keeps what an agent's session said about signing out.
+    pub fn note_sign_out(&mut self, harness: &str, can: bool) {
+        let changed = if can {
+            self.can_sign_out.insert(harness.to_string())
+        } else {
+            self.can_sign_out.remove(harness)
+        };
+        if changed
+            && let (Some(store), Ok(json)) =
+                (&self.store, serde_json::to_string(&self.can_sign_out))
+        {
+            store.set_setting(SIGN_OUT_KEY, &json);
+        }
+    }
+
     pub fn is_installing(&self, id: &str) -> bool {
         self.installs.contains_key(id)
     }
@@ -129,6 +166,15 @@ impl AppState {
         &self.listed
     }
 
+    /// The same, to keep without borrowing the app state.
+    pub fn listed(&self) -> Rc<[Harness]> {
+        self.listed.clone()
+    }
+
+    pub fn status(&self, id: &str) -> Option<&HarnessStatus> {
+        self.status.get(id)
+    }
+
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
     }
@@ -146,25 +192,38 @@ impl AppState {
             .unwrap_or_else(|| Harness::unknown(id))
     }
 
+    /// A harness's name, or its id when Helm no longer knows it.
+    pub fn harness_name(&self, id: &str) -> String {
+        self.catalog
+            .get(id)
+            .map_or_else(|| id.to_string(), |harness| harness.name.clone())
+    }
+
     pub fn store(&self) -> Option<&Store> {
         self.store.as_ref()
     }
 
     pub fn availability(&self, id: &str) -> Option<&Availability> {
-        self.availability.get(id)
+        self.status.get(id).map(|status| &status.availability)
     }
 
     /// The harness new threads start with: the user's default, else
     /// `HELM_HARNESS`, else the first one ready to run.
     pub fn default_harness(&self) -> Harness {
+        self.default_ref()
+            .cloned()
+            .unwrap_or_else(|| Harness::unknown("none"))
+    }
+
+    fn default_ref(&self) -> Option<&Harness> {
         let listed = |id: &str| self.listed.iter().find(|harness| harness.id == id);
         if let Some(harness) = self.prefs.default.as_deref().and_then(listed) {
-            return harness.clone();
+            return Some(harness);
         }
         if let Ok(id) = std::env::var("HELM_HARNESS")
             && let Some(harness) = listed(&id).or_else(|| self.catalog.get(&id))
         {
-            return harness.clone();
+            return Some(harness);
         }
         self.listed
             .iter()
@@ -173,20 +232,18 @@ impl AppState {
                     .is_some_and(Availability::is_ready)
             })
             .or_else(|| self.listed.first())
-            .cloned()
-            .unwrap_or_else(|| Harness::unknown("none"))
     }
 
     /// `harness`'s login command, if its program is installed.
     pub fn login_command(&self, harness: &Harness) -> Option<Vec<String>> {
-        harness
-            .login_command
-            .clone()
-            .filter(|_| self.login_ready.contains(&harness.id))
+        harness.login_command.clone().filter(|_| {
+            self.status(&harness.id)
+                .is_some_and(|status| status.login_ready)
+        })
     }
 
     pub fn is_default(&self, id: &str) -> bool {
-        self.default_harness().id == id
+        self.default_ref().is_some_and(|harness| harness.id == id)
     }
 
     fn set_env(&mut self, mut env: Environment) {
@@ -199,18 +256,26 @@ impl AppState {
         let Some(env) = &self.env else {
             return;
         };
-        self.availability = self
+        self.status = self
             .catalog
             .all()
             .iter()
-            .map(|harness| (harness.id.clone(), harness.availability(env)))
-            .collect();
-        self.login_ready = self
-            .catalog
-            .all()
-            .iter()
-            .filter(|harness| harness.login_program(env).is_ok())
-            .map(|harness| harness.id.clone())
+            .map(|harness| {
+                let (availability, runs) = match harness.launch(env, Path::new(".")) {
+                    Ok(launch) => (
+                        Availability::Ready,
+                        Some(launch_label(&launch.program, &launch.args)),
+                    ),
+                    Err(availability) => (availability, None),
+                };
+                let status = HarnessStatus {
+                    availability,
+                    runs,
+                    older_versions: harness.installed_versions(env),
+                    login_ready: harness.login_program(env).is_ok(),
+                };
+                (harness.id.clone(), status)
+            })
             .collect();
     }
 
@@ -228,12 +293,12 @@ impl AppState {
             None => Vec::new(),
         };
         self.catalog = Catalog::new(self.registry.clone(), &overrides);
-        self.listed = self.catalog.listed(&self.prefs);
+        self.listed = self.catalog.listed(&self.prefs).into();
         self.recompute_availability();
     }
 
     fn save_prefs(&mut self) {
-        self.listed = self.catalog.listed(&self.prefs);
+        self.listed = self.catalog.listed(&self.prefs).into();
         if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.prefs)) {
             store.set_setting(PREFS_KEY, &json);
         }
@@ -315,9 +380,8 @@ pub fn init(cx: &mut App) {
         env: None,
         catalog: Catalog::default(),
         prefs,
-        listed: Vec::new(),
-        availability: HashMap::new(),
-        login_ready: HashSet::new(),
+        listed: Rc::from([]),
+        status: HashMap::new(),
         store,
         registry: cached.entries,
         registry_checked: cached.checked_at,
@@ -328,6 +392,7 @@ pub fn init(cx: &mut App) {
         install_errors: HashMap::new(),
         agent_settings: HashMap::new(),
         learning: HashSet::new(),
+        can_sign_out: HashSet::new(),
         xcode_tools: true,
     };
     if let Some(store) = &state.store {
@@ -338,6 +403,12 @@ pub fn init(cx: &mut App) {
             .is_none_or(|value| value != "off");
         state.agent_settings = store
             .setting(AGENT_SETTINGS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        state.can_sign_out = store
+            .setting(SIGN_OUT_KEY)
             .ok()
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
@@ -605,11 +676,14 @@ pub fn learn_settings(harness: &Harness, root: &Path, cx: &mut App) {
     }
     let (harness, root) = (harness.clone(), root.to_path_buf());
     cx.spawn(async move |cx| {
-        let options = offered_settings(&harness, &root, cx).await;
+        let ready = first_session(&harness, &root, cx).await;
         cx.update(|cx| {
             let state = cx.global_mut::<AppState>();
             state.learning.remove(&harness.id);
-            state.remember_settings(&harness.id, &options);
+            if let Some(ready) = &ready {
+                state.remember_settings(&harness.id, &ready.config);
+                state.note_sign_out(&harness.id, ready.agent.can_sign_out);
+            }
             cx.refresh_windows();
         });
     })
@@ -617,20 +691,17 @@ pub fn learn_settings(harness: &Harness, root: &Path, cx: &mut App) {
     cx.refresh_windows();
 }
 
-async fn offered_settings(harness: &Harness, root: &Path, cx: &mut AsyncApp) -> Vec<ConfigOption> {
+/// Starts `harness` until its first session opens, and reports that.
+async fn first_session(harness: &Harness, root: &Path, cx: &mut AsyncApp) -> Option<SessionReady> {
     let env = environment(cx).await;
-    let Ok(launch) = agent_launch(harness, &env, root) else {
-        return Vec::new();
-    };
+    let launch = agent_launch(harness, &env, root).ok()?;
     let keys = cx.update(|cx| api_keys(&harness.id, cx)).await;
     let setup = SessionSetup {
         api_keys: keys.iter().map(|(variable, _)| variable.clone()).collect(),
         ..SessionSetup::default()
     };
-    let Ok((handle, outputs, driver)) = helm_acp::start(with_api_keys(launch, &keys), None, setup)
-    else {
-        return Vec::new();
-    };
+    let (handle, outputs, driver) =
+        helm_acp::start(with_api_keys(launch, &keys), None, setup).ok()?;
     cx.background_executor().spawn(driver).detach();
     // An agent that never answers is stopped, which ends its outputs.
     let timer = cx.background_executor().timer(LEARN_TIMEOUT);
@@ -643,11 +714,11 @@ async fn offered_settings(harness: &Harness, root: &Path, cx: &mut AsyncApp) -> 
             }
         })
         .detach();
-    let mut options = Vec::new();
+    let mut session = None;
     while let Ok(output) = outputs.recv().await {
         match output {
             AgentOutput::Ready(ready) => {
-                options = ready.config;
+                session = Some(ready);
                 break;
             }
             AgentOutput::Events(_) | AgentOutput::SignedIn => {}
@@ -655,5 +726,43 @@ async fn offered_settings(harness: &Harness, root: &Path, cx: &mut AsyncApp) -> 
         }
     }
     handle.shutdown();
-    options
+    session
+}
+
+/// Signs the user out of `harness`: Helm starts it on its own and asks it
+/// to log out, so its next session asks the user to sign in again.
+pub fn sign_out(harness: &Harness, cx: &mut App) -> Task<Result<SignOut, String>> {
+    let harness = harness.clone();
+    cx.spawn(async move |cx| {
+        let env = environment(cx).await;
+        let launch = agent_launch(&harness, &env, &std::env::temp_dir())
+            .map_err(|_| format!("{} isn't installed.", harness.name))?;
+        let signing_out = helm_acp::sign_out(launch).map_err(|error| error.to_string())?;
+        let signing_out = cx.background_executor().spawn(signing_out);
+        let timer = cx.background_executor().timer(LEARN_TIMEOUT);
+        // Dropping the sign-out when it takes too long stops the agent.
+        match futures::future::select(signing_out, timer).await {
+            futures::future::Either::Left((outcome, _)) => outcome,
+            futures::future::Either::Right(_) => Err(format!("{} didn't answer.", harness.name)),
+        }
+    })
+}
+
+/// What a launch runs, as people would type it: `claude-agent-acp`,
+/// `npx @google/gemini-cli`.
+fn launch_label(program: &std::path::Path, args: &[String]) -> String {
+    let name = program
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let first = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .cloned()
+        .unwrap_or_default();
+    if matches!(name.as_str(), "npx" | "uvx") {
+        format!("{name} {first}")
+    } else {
+        name
+    }
 }

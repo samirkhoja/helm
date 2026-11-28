@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use helm_acp::{
-    AgentCommand, AgentLaunch, AgentOutput, McpServerSpec, SessionOrigin, SessionSetup, start,
+    AgentCommand, AgentLaunch, AgentOutput, McpServerSpec, SessionOrigin, SessionSetup, SignOut,
+    sign_out, start,
 };
 use helm_core::{ConfigKind, StopReason, ThreadEvent, Transcript};
 
@@ -519,6 +520,67 @@ fn a_turn_can_end_needing_sign_in_without_any_method() {
     handle.shutdown();
     driver.join().unwrap();
     let _ = std::fs::remove_dir_all(place);
+}
+
+#[test]
+fn sign_out_asks_the_agent_to_log_out() {
+    let place = tempfile_dir();
+    let marker = place.join("signed-in");
+    std::fs::write(&marker, "").unwrap();
+    let mode = format!("file:{}", marker.display());
+    let env = [("FAKE_ACP_AUTH", mode.as_str()), ("FAKE_ACP_LOGOUT", "1")];
+
+    // A session says the agent can sign out.
+    let (handle, outputs, driver) =
+        start(launch_with(&env), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    assert!(ready(&outputs).agent.can_sign_out);
+    handle.shutdown();
+    driver.join().unwrap();
+
+    let signed_out =
+        futures::executor::block_on(sign_out(launch_with(&env)).expect("spawn fake agent"));
+    assert_eq!(signed_out, Ok(SignOut::Done));
+    assert!(!marker.exists(), "the agent forgot the sign-in");
+
+    // The next session needs sign-in again.
+    let (handle, outputs, driver) =
+        start(launch_with(&env), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+    handle.prompt(1, "plain hello");
+    let mut transcript = Transcript::new();
+    let mut stop = None;
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |_| {},
+        |event| {
+            if let ThreadEvent::TurnEnded { stop_reason, .. } = event {
+                stop = Some(stop_reason.clone());
+                true
+            } else {
+                false
+            }
+        },
+    ));
+    assert_eq!(stop, Some(StopReason::AuthRequired));
+    handle.shutdown();
+    driver.join().unwrap();
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[test]
+fn sign_out_needs_an_agent_that_offers_it() {
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    assert!(!ready(&outputs).agent.can_sign_out);
+    handle.shutdown();
+    driver.join().unwrap();
+
+    let signed_out = futures::executor::block_on(sign_out(launch()).expect("spawn fake agent"));
+    assert_eq!(signed_out, Ok(SignOut::Unsupported));
 }
 
 fn tempfile_dir() -> std::path::PathBuf {

@@ -11,7 +11,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use helm_git::DirEntry;
 
-use crate::items::icon;
+use crate::items::{self, icon};
 use crate::theme::palette;
 
 /// Largest file the preview opens.
@@ -161,18 +161,27 @@ impl FilesPanel {
     }
 }
 
-impl Render for FilesPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl FilesPanel {
+    fn render_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut rows = Vec::new();
         self.rows("", 0, &mut rows, cx);
         v_flex().w_full().gap_0p5().children(rows)
     }
 }
 
+impl Render for FilesPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The panel scrolls itself, so the rail can reuse it while the rest of
+        // the window redraws.
+        items::rail_scroll("files-scroll", self.render_panel(window, cx))
+    }
+}
+
 /// A read-only view of one file, in a rail tab.
 pub struct FilePreview {
-    root: PathBuf,
     path: String,
+    /// Where the file is on disk, worked out once (for Reveal and Open).
+    absolute: PathBuf,
     lines: Result<Vec<SharedString>, String>,
     /// The 1-based line to show and highlight, from a search hit.
     line: Option<u32>,
@@ -192,17 +201,14 @@ impl FilePreview {
         if let Some(line) = line.filter(|line| *line > 0) {
             scroll.scroll_to_item(line as usize - 1, ScrollStrategy::Center);
         }
+        let absolute = helm_git::resolve_within(&root, &path).unwrap_or_else(|_| root.clone());
         Self {
-            root,
             path,
+            absolute,
             lines,
             line,
             scroll,
         }
-    }
-
-    fn absolute(&self) -> PathBuf {
-        helm_git::resolve_within(&self.root, &self.path).unwrap_or_else(|_| self.root.clone())
     }
 }
 
@@ -213,7 +219,7 @@ impl Render for FilePreview {
             Some((dir, name)) => (format!("{dir}/"), name.to_string()),
             None => (String::new(), self.path.clone()),
         };
-        let absolute = self.absolute();
+        let absolute = self.absolute.clone();
         let relative = self.path.clone();
 
         let header = h_flex()
