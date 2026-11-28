@@ -1,0 +1,48 @@
+[package]
+name = "helm-app"
+description = "Helm desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "helm"
+path = "src/main.rs"
+
+[dependencies]
+helm-core.workspace = true
+helm-acp.workspace = true
+helm-harness.workspace = true
+helm-store.workspace = true
+helm-git.workspace = true
+helm-mcp.workspace = true
+helm-sim.workspace = true
+# Simulator screenshots are JPEGs (the same image crate GPUI uses).
+image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+gpui-kit.workspace = true
+anyhow.workspace = true
+async-channel.workspace = true
+dirs.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+similar = "2.7"
+# The sign-in terminal (Apache-2.0): a terminal emulator and its PTY.
+alacritty_terminal = "0.25"
+# API keys in the OS credential store (Keychain on macOS).
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[features]
+# Development aids: auto-prompt and offscreen window snapshots (see src/dev.rs).
+dev-tools = ["gpui-kit/test-support"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# For naming the app "Helm" (see `name_app` in main.rs).
+libc = "=0.2.191"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSBundle", "NSString"] }

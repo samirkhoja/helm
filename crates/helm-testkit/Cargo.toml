@@ -1,0 +1,28 @@
+[package]
+name = "helm-testkit"
+description = "Test support for Helm: a scripted fake ACP agent and end-to-end client tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "fake-acp-agent"
+path = "src/bin/fake_acp_agent.rs"
+
+[[bin]]
+name = "test-mcp-bridge"
+path = "src/bin/test_mcp_bridge.rs"
+
+[dependencies]
+agent-client-protocol.workspace = true
+blocking = "1.6"
+futures.workspace = true
+helm-mcp.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+helm-acp.workspace = true
+helm-core.workspace = true
+async-channel.workspace = true

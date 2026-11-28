@@ -1,0 +1,22 @@
+[package]
+name = "helm-harness"
+description = "Harness discovery and launch: built-in ACP agents, binary installs, login-shell environment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+helm-acp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+flate2 = "1.1"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+zip = { version = "9.7", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+tempfile = "3.27"

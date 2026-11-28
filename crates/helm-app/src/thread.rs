@@ -1,0 +1,1503 @@
+//! `ThreadModel`: one chat thread bound to one agent session.
+//!
+//! A thread is saved from its first prompt: its record and every event go to
+//! the store. Threads restored at launch are *not running*; their transcript
+//! loads the first time they are opened, and the next prompt reconnects to the
+//! agent's own session (`session/resume` or `session/load`). When the agent
+//! cannot do that, Helm starts a new session and sends it a summary of the
+//! thread with the next prompt.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gpui_kit::{App, AsyncApp, Context, EventEmitter, SharedString, Task};
+use helm_acp::{
+    AgentCommand, AgentHandle, AgentOutput, AuthChoice, McpServerSpec, PendingPermission,
+    SessionOrigin, SessionSetup,
+};
+use helm_core::{
+    Change, ConfigOption, Item, NoticeSeverity, PermissionOutcome, PermissionRequest, ProjectId,
+    StopReason, ThreadEvent, ThreadId, ToolKind, ToolStatus, Transcript, TurnOrigin,
+};
+use helm_harness::{Availability, Harness};
+use helm_sim::xcode;
+use helm_store::{Store, ThreadRecord, now_ms};
+
+use crate::app_state::{self, AppState};
+use crate::login_terminal::LoginRequest;
+use crate::swarms::{self, Membership};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadStatus {
+    /// No message sent yet; the agent starts with the first one.
+    Draft,
+    /// Restored from disk; the next prompt reconnects to the agent.
+    Dormant,
+    /// The agent process is starting.
+    Starting,
+    Idle,
+    Running,
+    /// Waiting for the human to answer a permission request.
+    NeedsApproval,
+    /// The agent needs the human to sign in before it can start.
+    NeedsSignIn,
+    /// The agent could not start or crashed.
+    Failed,
+    /// The agent process ended.
+    Exited,
+}
+
+impl ThreadStatus {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            ThreadStatus::Starting | ThreadStatus::Running | ThreadStatus::NeedsApproval
+        )
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ThreadStatus::Draft => "New",
+            ThreadStatus::Dormant => "Not running",
+            ThreadStatus::Starting => "Starting",
+            ThreadStatus::Idle => "Ready",
+            ThreadStatus::Running => "Working",
+            ThreadStatus::NeedsApproval => "Needs approval",
+            ThreadStatus::NeedsSignIn => "Sign-in required",
+            ThreadStatus::Failed => "Failed",
+            ThreadStatus::Exited => "Ended",
+        }
+    }
+}
+
+/// What a thread view must refresh.
+#[derive(Clone, Debug)]
+pub enum ThreadModelEvent {
+    Transcript,
+    Status,
+    /// Open the sign-in terminal for this thread's agent.
+    LoginRequested(LoginRequest),
+}
+
+/// Why an agent can't see the thread's history.
+enum Handoff {
+    /// Its session couldn't be reopened.
+    LostSession,
+    /// It took over from another agent.
+    From(String),
+}
+
+pub struct ThreadModel {
+    pub id: ThreadId,
+    pub project_id: ProjectId,
+    pub project_name: SharedString,
+    pub root: PathBuf,
+    pub harness: Harness,
+    pub title: Option<SharedString>,
+    pub status: ThreadStatus,
+    pub transcript: Transcript,
+    pub agent_name: Option<String>,
+    /// The thread finished work the human has not looked at yet.
+    pub unread: bool,
+    pub last_activity: Instant,
+    /// Set for an agent in a swarm.
+    pub membership: Option<Membership>,
+    /// The swarm briefing, for agents that can't take a system prompt.
+    preamble: Option<String>,
+    /// Send `preamble` ahead of the next prompt.
+    preamble_due: bool,
+    /// The agent's own session id, used to reconnect after a restart.
+    acp_session_id: Option<String>,
+    /// The thread has a row in the store (true from its first prompt).
+    persisted: bool,
+    /// The thread was deleted: nothing more is written for it.
+    deleted: bool,
+    /// The transcript has been read from the store (always true for new threads).
+    loaded: bool,
+    /// The agent can't see the conversation; it gets a summary with the next
+    /// prompt.
+    handoff: Option<Handoff>,
+    /// Sign-in methods the agent offered while it waits for one.
+    auth_methods: Vec<AuthChoice>,
+    /// A prompt that failed because the agent needed sign-in; resent after.
+    retry_prompt: Option<(String, TurnOrigin)>,
+    /// Settings chosen while no agent was running, sent once one starts.
+    pending_config: Vec<(String, String)>,
+    /// The agent and version being downloaded before this thread can start.
+    installing: Option<String>,
+    created_at: i64,
+    handle: Option<AgentHandle>,
+    /// Requests waiting for the human, with when they arrived.
+    permissions: HashMap<u64, (PendingPermission, Instant)>,
+    queued: VecDeque<(String, TurnOrigin)>,
+    next_turn: u32,
+    turn_started: Option<Instant>,
+    _load_task: Option<Task<()>>,
+    _output_task: Option<Task<()>>,
+}
+
+impl EventEmitter<ThreadModelEvent> for ThreadModel {}
+
+impl ThreadModel {
+    pub fn new(
+        project_id: ProjectId,
+        project_name: SharedString,
+        root: PathBuf,
+        harness: Harness,
+    ) -> Self {
+        Self {
+            id: ThreadId::new(),
+            project_id,
+            project_name,
+            root,
+            harness,
+            title: None,
+            status: ThreadStatus::Draft,
+            transcript: Transcript::new(),
+            agent_name: None,
+            unread: false,
+            last_activity: Instant::now(),
+            membership: None,
+            preamble: None,
+            preamble_due: false,
+            acp_session_id: None,
+            persisted: false,
+            deleted: false,
+            loaded: true,
+            handoff: None,
+            auth_methods: Vec::new(),
+            retry_prompt: None,
+            pending_config: Vec::new(),
+            installing: None,
+            created_at: now_ms(),
+            handle: None,
+            permissions: HashMap::new(),
+            queued: VecDeque::new(),
+            next_turn: 1,
+            turn_started: None,
+            _load_task: None,
+            _output_task: None,
+        }
+    }
+
+    /// A thread saved in an earlier run. Its transcript loads on first open.
+    pub fn restored(record: ThreadRecord, project_name: SharedString, harness: Harness) -> Self {
+        let age = Duration::from_millis(now_ms().saturating_sub(record.updated_at).max(0) as u64);
+        Self {
+            id: record.id,
+            project_id: record.project_id,
+            project_name,
+            root: record.root,
+            harness,
+            title: record.title.map(SharedString::from),
+            status: ThreadStatus::Dormant,
+            transcript: Transcript::new(),
+            agent_name: record.agent_name,
+            unread: record.unread,
+            last_activity: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+            membership: None,
+            preamble: None,
+            preamble_due: false,
+            acp_session_id: record.acp_session_id,
+            persisted: true,
+            deleted: false,
+            loaded: false,
+            handoff: None,
+            auth_methods: Vec::new(),
+            retry_prompt: None,
+            pending_config: Vec::new(),
+            installing: None,
+            created_at: record.created_at,
+            handle: None,
+            permissions: HashMap::new(),
+            queued: VecDeque::new(),
+            next_turn: record.next_turn,
+            turn_started: None,
+            _load_task: None,
+            _output_task: None,
+        }
+    }
+
+    pub fn display_title(&self) -> SharedString {
+        self.title
+            .clone()
+            .or_else(|| self.transcript.title.clone().map(SharedString::from))
+            .unwrap_or_else(|| "New thread".into())
+    }
+
+    /// The ways to sign in to offer while the agent waits for one.
+    pub fn sign_in_options(&self, cx: &App) -> SignInOptions {
+        let (terminal, agent): (Vec<AuthChoice>, Vec<AuthChoice>) = self
+            .auth_methods
+            .iter()
+            .cloned()
+            .partition(|method| method.in_terminal);
+        let key_method = agent
+            .iter()
+            .find(|method| method.api_key_provider.is_some())
+            .cloned();
+        let api_key = key_method
+            .as_ref()
+            .and_then(AuthChoice::api_key_variable)
+            .or_else(|| self.harness.api_key_env.clone());
+        // The agent's own login command, unless it has a terminal method.
+        let login = terminal
+            .is_empty()
+            .then(|| AppState::global(cx).login_command(&self.harness))
+            .flatten();
+        SignInOptions {
+            agent: agent
+                .into_iter()
+                .filter(|method| method.api_key_provider.is_none())
+                .collect(),
+            terminal,
+            login,
+            api_key,
+        }
+    }
+
+    /// Signs in with one of the agent's methods (it may open a browser).
+    pub fn authenticate(&mut self, method_id: String, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.handle {
+            handle.send(AgentCommand::Authenticate { method_id });
+            self.auth_methods.clear();
+            self.set_status(ThreadStatus::Starting, cx);
+        }
+    }
+
+    /// Whether the thread waits for the user to sign in to its agent.
+    pub fn needs_sign_in(&self) -> bool {
+        self.status == ThreadStatus::NeedsSignIn
+    }
+
+    /// The user signed in outside the session (a login command, an API
+    /// key): start the agent again, so it picks the credentials up, and
+    /// resend what failed.
+    pub fn retry_after_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.status != ThreadStatus::NeedsSignIn {
+            return;
+        }
+        self.auth_methods.clear();
+        if let Some(prompt) = self.retry_prompt.take() {
+            self.queued.push_front(prompt);
+        }
+        self.stop_agent();
+        self.status = ThreadStatus::Dormant;
+        self.start(cx);
+    }
+
+    /// The user signed out of this thread's agent. An agent waiting for the
+    /// next message stops, so that message starts it again and it asks the
+    /// user to sign in; a turn under way is left to finish.
+    pub fn stop_after_sign_out(&mut self, cx: &mut Context<Self>) {
+        if self.status != ThreadStatus::Idle {
+            return;
+        }
+        self.stop_agent();
+        self.status = ThreadStatus::Dormant;
+        cx.emit(ThreadModelEvent::Status);
+        cx.notify();
+    }
+
+    /// Saves an API key for this thread's agent in the credential store and
+    /// starts the agent again with it; the agent signs in with the key.
+    pub fn use_api_key(&mut self, variable: String, key: String, cx: &mut Context<Self>) {
+        let save = app_state::save_api_key(&self.harness.id, &variable, key, cx);
+        self._load_task = Some(cx.spawn(async move |this, cx| {
+            let saved = save.await;
+            let _ = this.update(cx, |this, cx| match saved {
+                Ok(()) => this.retry_after_sign_in(cx),
+                Err(error) => this.notice(error, cx),
+            });
+        }));
+    }
+
+    /// Asks the workspace to open the sign-in terminal: for one of the
+    /// agent's terminal sign-in methods, or else its own login command.
+    pub fn open_login(&mut self, method: Option<AuthChoice>, cx: &mut Context<Self>) {
+        let env = AppState::global(cx).env_or_inherited();
+        let request = match &method {
+            Some(method) => LoginRequest::method(&self.harness, method, &env, &self.root),
+            None => LoginRequest::command(&self.harness, &env).map_err(|error| {
+                let hint = self.harness.login_hint.clone().unwrap_or_default();
+                format!("{error} {hint}")
+            }),
+        };
+        match request {
+            Ok(request) => cx.emit(ThreadModelEvent::LoginRequested(request)),
+            Err(error) => self.notice(error, cx),
+        }
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.queued.len()
+    }
+
+    pub fn turn_elapsed(&self) -> Option<Duration> {
+        self.turn_started.map(|started| started.elapsed())
+    }
+
+    /// Permission requests waiting for the human, oldest first. Agents often
+    /// leave the tool kind out of the request, so it comes from the tool call.
+    pub fn pending_requests(&self) -> Vec<(PermissionRequest, Instant)> {
+        let mut pending: Vec<_> = self
+            .permissions
+            .values()
+            .map(|(pending, at)| {
+                let mut request = pending.request.clone();
+                if request.tool_kind == ToolKind::Other
+                    && let Some(call) = request
+                        .tool_call_id
+                        .as_deref()
+                        .and_then(|id| self.transcript.tool_call(id))
+                {
+                    request.tool_kind = call.kind;
+                }
+                (request, *at)
+            })
+            .collect();
+        pending.sort_by_key(|(_, at)| *at);
+        pending
+    }
+
+    /// The agent being downloaded for this thread, as "<name> <version>".
+    pub fn installing(&self) -> Option<&str> {
+        self.installing.as_deref()
+    }
+
+    /// True until the first prompt: changing the agent starts over, and
+    /// nothing has been saved.
+    pub fn is_new(&self) -> bool {
+        !self.persisted && self.membership.is_none()
+    }
+
+    /// The agent's settings (model, mode, …): its session's, or, before it
+    /// has one, what it offered last time.
+    pub fn config<'a>(&'a self, cx: &'a App) -> &'a [ConfigOption] {
+        if self.transcript.config.is_empty() {
+            AppState::global(cx).agent_settings(&self.harness.id)
+        } else {
+            &self.transcript.config
+        }
+    }
+
+    /// Whether the agent's settings are still on their way.
+    pub fn config_loading(&self, cx: &App) -> bool {
+        self.config(cx).is_empty()
+            && (self.status == ThreadStatus::Starting
+                || AppState::global(cx).is_learning(&self.harness.id))
+    }
+
+    /// Before the agent runs, learns what settings it offers if Helm
+    /// doesn't know yet, so they can be chosen before the first prompt.
+    pub fn learn_settings(&self, cx: &mut Context<Self>) {
+        if self.handle.is_none() && self.config(cx).is_empty() {
+            app_state::learn_settings(&self.harness, &self.root, cx);
+        }
+    }
+
+    /// Whether the agent can be changed now: not while a turn is under way.
+    pub fn can_switch_agent(&self) -> bool {
+        !matches!(
+            self.status,
+            ThreadStatus::Running | ThreadStatus::NeedsApproval
+        )
+    }
+
+    /// Changes the thread's agent. A new thread just starts over with it; a
+    /// thread with history hands the conversation to the new agent, which
+    /// gets a summary of it with the next prompt and carries on. Either way
+    /// the agent starts with the next message.
+    pub fn set_harness(&mut self, harness: Harness, cx: &mut Context<Self>) {
+        // Choosing the same agent again retries one that failed to start.
+        if harness.id == self.harness.id && self.status != ThreadStatus::Failed {
+            return;
+        }
+        if !self.is_new() {
+            self.switch_agent(harness, cx);
+            return;
+        }
+        self.reset_agent(harness);
+        self.transcript = Transcript::new();
+        self.queued.clear();
+        self.retry_prompt = None;
+        self.status = ThreadStatus::Draft;
+        self.learn_settings(cx);
+        cx.emit(ThreadModelEvent::Transcript);
+        cx.emit(ThreadModelEvent::Status);
+        cx.notify();
+    }
+
+    fn switch_agent(&mut self, harness: Harness, cx: &mut Context<Self>) {
+        if !self.can_switch_agent() {
+            return;
+        }
+        let previous = self.harness.name.clone();
+        let switched = harness.id != self.harness.id;
+        // A fresh session with the new agent; it hears the story so far.
+        self.reset_agent(harness);
+        // A message held until the old agent was signed in goes to the new
+        // one instead.
+        if let Some(prompt) = self.retry_prompt.take() {
+            self.queued.push_front(prompt);
+        }
+        self.turn_started = None;
+        // A reopened thread whose history is still loading has some: a thread
+        // is saved from its first message. The summary itself is written when
+        // the next message goes out, by which time the history is in.
+        let has_history = !self.loaded || self.transcript.first_prompt().is_some();
+        self.handoff = has_history.then(|| {
+            if switched {
+                Handoff::From(previous.clone())
+            } else {
+                Handoff::LostSession
+            }
+        });
+        // The old agent's models and settings don't apply to the new one.
+        let mut events = vec![ThreadEvent::ConfigOptions {
+            options: Vec::new(),
+        }];
+        if switched {
+            events.push(ThreadEvent::Notice {
+                severity: NoticeSeverity::Info,
+                text: if has_history {
+                    format!(
+                        "Switched from {previous} to {}. Helm sends {} a summary of this thread \
+                         with your next message, so it can carry on.",
+                        self.harness.name, self.harness.name
+                    )
+                } else {
+                    format!("Switched from {previous} to {}.", self.harness.name)
+                },
+            });
+        }
+        self.apply(events, cx);
+        self.status = ThreadStatus::Dormant;
+        self.save(cx);
+        self.learn_settings(cx);
+        cx.emit(ThreadModelEvent::Status);
+        cx.notify();
+    }
+
+    /// Stops the agent process and its output, keeping the thread.
+    fn stop_agent(&mut self) {
+        self.shutdown();
+        self._output_task = None;
+    }
+
+    /// Stops the agent and forgets everything tied to it, ready for `harness`.
+    fn reset_agent(&mut self, harness: Harness) {
+        self.stop_agent();
+        self.harness = harness;
+        self.acp_session_id = None;
+        self.agent_name = None;
+        self.pending_config.clear();
+        self.installing = None;
+        self.auth_methods.clear();
+    }
+
+    pub fn mark_read(&mut self, cx: &mut Context<Self>) {
+        if self.unread {
+            self.unread = false;
+            self.save(cx);
+            cx.notify();
+        }
+    }
+
+    /// Reads a restored thread's transcript from the store, once.
+    pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.loaded || self._load_task.is_some() {
+            return;
+        }
+        let Some(store) = store(cx) else {
+            self.loaded = true;
+            return;
+        };
+        let id = self.id;
+        self._load_task = Some(cx.spawn(async move |this, cx| {
+            let events = cx
+                .background_executor()
+                .spawn(async move { store.load_events(id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match events {
+                    Ok(events) => this.replay(events, cx),
+                    Err(error) => {
+                        tracing::error!(thread = %id, %error, "could not load thread");
+                        this.apply(
+                            vec![ThreadEvent::Notice {
+                                severity: NoticeSeverity::Error,
+                                text: format!("Helm could not load this thread's history: {error}"),
+                            }],
+                            cx,
+                        );
+                    }
+                }
+                this.loaded = true;
+            });
+        }));
+    }
+
+    /// Sends what the human typed now, or queues it until the agent is ready.
+    pub fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        self.send_with_origin(text, TurnOrigin::User, cx);
+    }
+
+    /// Sends a prompt from the human, the Mailroom or Helm itself.
+    pub fn send_with_origin(&mut self, text: String, origin: TurnOrigin, cx: &mut Context<Self>) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.title.is_none() && origin == TurnOrigin::User {
+            self.title = Some(summarize_title(&text).into());
+        }
+        self.persist(cx);
+        self.queued.push_back((text, origin));
+        if !self.loaded {
+            // Starts once the saved transcript is in place (see `replay`).
+            self.ensure_loaded(cx);
+            cx.emit(ThreadModelEvent::Status);
+            cx.notify();
+            return;
+        }
+        match self.status {
+            ThreadStatus::Draft
+            | ThreadStatus::Dormant
+            | ThreadStatus::Exited
+            | ThreadStatus::Failed => self.start(cx),
+            ThreadStatus::Idle => self.dispatch_next(cx),
+            _ => {
+                cx.emit(ThreadModelEvent::Status);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.queued.clear();
+        if let Some(handle) = &self.handle
+            && self.status.is_busy()
+        {
+            handle.cancel();
+        }
+        cx.notify();
+    }
+
+    pub fn set_config(&mut self, option_id: String, value: String, cx: &mut Context<Self>) {
+        let command = AgentCommand::SetConfig {
+            option_id: option_id.clone(),
+            value: value.clone(),
+        };
+        if self
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.send(command))
+        {
+            return;
+        }
+        // No agent running (a new or reopened thread, or one still
+        // starting): show the choice now and send it once the agent is there.
+        if self.transcript.config.is_empty() {
+            let options = self.config(cx).to_vec();
+            self.apply(vec![ThreadEvent::ConfigOptions { options }], cx);
+        }
+        self.pending_config.retain(|(id, _)| id != &option_id);
+        self.pending_config.push((option_id.clone(), value.clone()));
+        self.apply(
+            vec![ThreadEvent::ConfigValueChanged { option_id, value }],
+            cx,
+        );
+    }
+
+    pub fn respond_permission(
+        &mut self,
+        request_id: u64,
+        option_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pending, _)) = self.permissions.remove(&request_id) else {
+            return;
+        };
+        let outcome = match &option_id {
+            Some(id) => {
+                let kind = pending
+                    .request
+                    .options
+                    .iter()
+                    .find(|option| &option.id == id)
+                    .map(|option| option.kind)
+                    .unwrap_or(helm_core::PermissionKind::RejectOnce);
+                PermissionOutcome::Selected {
+                    option_id: id.clone(),
+                    kind,
+                    automatic: false,
+                }
+            }
+            None => PermissionOutcome::Cancelled,
+        };
+        pending.respond(option_id);
+        self.apply(
+            vec![ThreadEvent::PermissionResolved {
+                request_id,
+                outcome,
+            }],
+            cx,
+        );
+        if self.permissions.is_empty() && self.status == ThreadStatus::NeedsApproval {
+            self.set_status(ThreadStatus::Running, cx);
+        }
+    }
+
+    /// Saves the thread now, before its first prompt (swarm agents exist
+    /// from the start).
+    pub fn persist(&mut self, cx: &mut Context<Self>) {
+        if self.persisted {
+            return;
+        }
+        self.persisted = true;
+        self.save(cx);
+    }
+
+    /// Shows a note in the transcript.
+    pub fn notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.apply(
+            vec![ThreadEvent::Notice {
+                severity: NoticeSeverity::Warning,
+                text,
+            }],
+            cx,
+        );
+    }
+
+    /// Stops the agent and hides the thread, keeping its history on disk.
+    pub fn archive(&mut self, cx: &mut Context<Self>) {
+        self.shutdown();
+        if self.persisted
+            && let Some(store) = store(cx)
+        {
+            store.archive_thread(self.id);
+        }
+    }
+
+    /// The thread as saved, if it has been (threads are saved from their
+    /// first prompt).
+    pub fn saved_record(&self) -> Option<ThreadRecord> {
+        (self.persisted && !self.deleted).then(|| self.record())
+    }
+
+    /// Stops the agent and removes the thread and its history for good.
+    pub fn delete(&mut self, cx: &mut Context<Self>) {
+        self.queued.clear();
+        self.stop_agent();
+        // Late events or saves would bring the row back.
+        self.deleted = true;
+        if self.persisted
+            && let Some(store) = store(cx)
+        {
+            store.delete_thread(self.id);
+        }
+    }
+
+    /// Stops the agent for good (a finished or stopped swarm worker).
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.queued.clear();
+        self.stop_agent();
+        self.turn_started = None;
+        self.set_status(ThreadStatus::Exited, cx);
+    }
+
+    pub fn shutdown(&mut self) {
+        self.permissions.clear();
+        if let Some(handle) = self.handle.take() {
+            handle.shutdown();
+        }
+    }
+
+    fn record(&self) -> ThreadRecord {
+        ThreadRecord {
+            id: self.id,
+            project_id: self.project_id,
+            title: self.title.as_ref().map(|title| title.to_string()),
+            harness_id: self.harness.id.clone(),
+            root: self.root.clone(),
+            agent_name: self.agent_name.clone(),
+            acp_session_id: self.acp_session_id.clone(),
+            unread: self.unread,
+            next_turn: self.next_turn,
+            created_at: self.created_at,
+            updated_at: now_ms(),
+            swarm_id: self.membership.as_ref().map(|membership| membership.swarm),
+        }
+    }
+
+    fn save(&self, cx: &mut Context<Self>) {
+        if self.persisted
+            && !self.deleted
+            && let Some(store) = store(cx)
+        {
+            store.save_thread(self.record());
+        }
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        self.set_status(ThreadStatus::Starting, cx);
+        let harness = self.harness.clone();
+        let root = self.root.clone();
+        // Reconnect to the agent's session whenever this thread has had one.
+        let resume = self.acp_session_id.clone();
+        let (id, in_swarm) = (self.id, self.membership.is_some());
+        self._output_task = Some(cx.spawn(async move |this, cx| {
+            let env = app_state::environment(cx).await;
+            let (setup, keys) = session_setup(id, in_swarm, &harness, &root, cx).await;
+            let preamble = setup.system_prompt.clone();
+            let _ = this.update(cx, |this, _| this.preamble = preamble);
+            let launch = match app_state::agent_launch(&harness, &env, &root) {
+                Ok(launch) => launch,
+                Err(Availability::Installable { version }) => {
+                    // First use of a downloaded agent: install it, then go
+                    // on. The thread says so only while it's downloading.
+                    let _ = this.update(cx, |this, cx| {
+                        this.installing = Some(format!("{} {version}", harness.name));
+                        cx.emit(ThreadModelEvent::Status);
+                        cx.notify();
+                    });
+                    let install =
+                        cx.update(|cx| app_state::install_task(&harness.id, Some(env.clone()), cx));
+                    let installed = match install {
+                        Some(install) => install.await,
+                        None => Err("Helm's environment isn't ready yet".to_string()),
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.installing = None;
+                        cx.emit(ThreadModelEvent::Status);
+                        cx.notify();
+                    });
+                    let launch = installed.and_then(|_| {
+                        harness
+                            .launch(&env, &root)
+                            .map_err(|error| format!("{error:?}"))
+                    });
+                    match launch {
+                        Ok(launch) => launch,
+                        Err(error) => {
+                            let _ = this.update(cx, |this, cx| {
+                                this.fail(
+                                    format!("Could not install {}: {error}", harness.name),
+                                    cx,
+                                )
+                            });
+                            return;
+                        }
+                    }
+                }
+                Err(Availability::Missing { what, hint }) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.fail(
+                            format!(
+                                "{} is not available: {what} was not found.\n\n{hint}",
+                                harness.name
+                            ),
+                            cx,
+                        )
+                    });
+                    return;
+                }
+                Err(Availability::Ready) => unreachable!("launch errors are never Ready"),
+            };
+            tracing::info!(
+                harness = %harness.id,
+                command = %launch.display_command(),
+                resume = resume.is_some(),
+                tools = ?setup.mcp_servers.iter().map(|server| &server.name).collect::<Vec<_>>(),
+                "starting agent"
+            );
+            let resuming = resume.is_some();
+            // Saved API keys go straight into the agent's environment.
+            let launch = app_state::with_api_keys(launch, &keys);
+            let (handle, outputs, driver) = match helm_acp::start(launch, resume, setup) {
+                Ok(started) => started,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.fail(format!("Could not start {}: {error}", harness.name), cx)
+                    });
+                    return;
+                }
+            };
+            cx.background_executor().spawn(driver).detach();
+            if this
+                .update(cx, |this, _| {
+                    // The agent takes these in order once its session is up,
+                    // ahead of any prompt.
+                    for (option_id, value) in this.pending_config.drain(..) {
+                        handle.send(AgentCommand::SetConfig { option_id, value });
+                    }
+                    this.handle = Some(handle)
+                })
+                .is_err()
+            {
+                return;
+            }
+            while let Ok(first) = outputs.recv().await {
+                let mut batch = vec![first];
+                while let Ok(more) = outputs.try_recv() {
+                    batch.push(more);
+                }
+                if this
+                    .update(cx, |this, cx| this.handle_outputs(batch, resuming, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn handle_outputs(
+        &mut self,
+        outputs: Vec<AgentOutput>,
+        resuming: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = Vec::new();
+        let mut save = false;
+        for output in outputs {
+            match output {
+                AgentOutput::NeedsAuth { methods, error } => {
+                    if let Some(error) = error {
+                        events.push(ThreadEvent::Notice {
+                            severity: NoticeSeverity::Warning,
+                            text: format!("Sign-in didn't work: {error}"),
+                        });
+                    }
+                    self.auth_methods = methods;
+                    self.status = ThreadStatus::NeedsSignIn;
+                }
+                AgentOutput::SignedIn => {
+                    self.auth_methods.clear();
+                    if let Some(prompt) = self.retry_prompt.take() {
+                        self.queued.push_front(prompt);
+                    }
+                    self.status = ThreadStatus::Idle;
+                }
+                AgentOutput::Ready(ready) => {
+                    self.auth_methods.clear();
+                    self.agent_name = ready.agent.name.clone();
+                    let state = cx.global_mut::<AppState>();
+                    state.note_sign_out(&self.harness.id, ready.agent.can_sign_out);
+                    // What a new session offers, before anything is chosen,
+                    // is what the next new thread with this agent shows.
+                    if ready.origin == SessionOrigin::New {
+                        state.remember_settings(&self.harness.id, &ready.config);
+                    }
+                    self.acp_session_id = Some(ready.session_id.clone());
+                    // A new session that couldn't take the briefing as a
+                    // system prompt gets it ahead of its first prompt.
+                    self.preamble_due = self.membership.is_some()
+                        && !ready.system_prompt_applied
+                        && ready.origin == SessionOrigin::New
+                        && self.preamble.is_some();
+                    if resuming && ready.origin == SessionOrigin::New {
+                        self.handoff = Some(Handoff::LostSession);
+                        events.push(ThreadEvent::Notice {
+                            severity: NoticeSeverity::Info,
+                            text: format!(
+                                "{} couldn't reopen its earlier session, so this is a new one. \
+                                 Helm will send it a summary of this thread with your message.",
+                                self.harness.name
+                            ),
+                        });
+                    }
+                    events.push(ThreadEvent::ConfigOptions {
+                        options: ready.config,
+                    });
+                    self.status = ThreadStatus::Idle;
+                    save = true;
+                }
+                AgentOutput::Events(batch) => events.extend(batch),
+                AgentOutput::Permission(pending) => {
+                    // The tool call it is about arrived just before; apply it
+                    // so the policy can see its kind and paths.
+                    self.apply(std::mem::take(&mut events), cx);
+                    let request = pending.request.clone();
+                    match self.policy_choice(&request) {
+                        Some(option) => {
+                            let kind = request
+                                .options
+                                .iter()
+                                .find(|choice| choice.id == option)
+                                .map(|choice| choice.kind)
+                                .unwrap_or(helm_core::PermissionKind::AllowOnce);
+                            pending.respond(Some(option.clone()));
+                            events.push(ThreadEvent::PermissionRequested(request.clone()));
+                            events.push(ThreadEvent::PermissionResolved {
+                                request_id: request.request_id,
+                                outcome: PermissionOutcome::Selected {
+                                    option_id: option,
+                                    kind,
+                                    automatic: true,
+                                },
+                            });
+                        }
+                        None => {
+                            events.push(ThreadEvent::PermissionRequested(request));
+                            self.permissions
+                                .insert(pending.request.request_id, (pending, Instant::now()));
+                            self.status = ThreadStatus::NeedsApproval;
+                        }
+                    }
+                }
+                AgentOutput::Failed {
+                    message,
+                    stderr_tail,
+                } => {
+                    self.handle = None;
+                    events.push(ThreadEvent::Notice {
+                        severity: NoticeSeverity::Error,
+                        text: with_stderr(message, &stderr_tail),
+                    });
+                    self.status = ThreadStatus::Failed;
+                }
+                AgentOutput::Exited { code, stderr_tail } => {
+                    self.handle = None;
+                    if self.status != ThreadStatus::Failed {
+                        let clean = code == Some(0) || code.is_none();
+                        if !clean || self.status.is_busy() {
+                            events.push(ThreadEvent::Notice {
+                                severity: NoticeSeverity::Error,
+                                text: with_stderr(
+                                    format!(
+                                        "The agent exited unexpectedly (code {}).",
+                                        code.map(|c| c.to_string()).unwrap_or("unknown".into())
+                                    ),
+                                    &stderr_tail,
+                                ),
+                            });
+                            self.status = ThreadStatus::Failed;
+                        } else {
+                            self.status = ThreadStatus::Exited;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ended_turn = events.iter().find_map(|event| match event {
+            ThreadEvent::TurnEnded { turn, .. } => Some(*turn),
+            _ => None,
+        });
+        let turn_ended = ended_turn.is_some();
+        if let (Some(turn), Some(started)) = (ended_turn, self.turn_started) {
+            events.push(ThreadEvent::TurnStats {
+                turn,
+                duration_ms: Some(started.elapsed().as_millis() as u64),
+                usage: None,
+            });
+        }
+        // A turn that ended because the agent needs sign-in is sent again
+        // once the user has signed in.
+        let signed_out_turn = events.iter().find_map(|event| match event {
+            ThreadEvent::TurnEnded {
+                turn,
+                stop_reason: StopReason::AuthRequired,
+                ..
+            } => Some(*turn),
+            _ => None,
+        });
+        if signed_out_turn.is_some() {
+            events.push(ThreadEvent::Notice {
+                severity: NoticeSeverity::Warning,
+                text: format!(
+                    "**{} needs you to sign in.** Helm sends your message again once you have.",
+                    self.harness.name
+                ),
+            });
+        }
+        self.apply(events, cx);
+
+        if turn_ended {
+            self.turn_started = None;
+            self.permissions.clear();
+            self.status = ThreadStatus::Idle;
+            self.unread = true;
+            save = true;
+        }
+        if let Some(turn) = signed_out_turn {
+            // Wait for the user to sign in; the agent says how it can.
+            self.status = ThreadStatus::NeedsSignIn;
+            self.retry_prompt = self
+                .transcript
+                .prompt(turn)
+                .map(|(text, origin)| (text.to_string(), origin));
+        }
+        if self.status == ThreadStatus::Idle {
+            self.dispatch_next(cx);
+        }
+        if save {
+            self.save(cx);
+        }
+        self.last_activity = Instant::now();
+        cx.emit(ThreadModelEvent::Status);
+        cx.notify();
+    }
+
+    /// The option Helm picks for a swarm agent's request when the swarm
+    /// policy allows it without asking; `None` means ask the human.
+    fn policy_choice(&self, request: &PermissionRequest) -> Option<String> {
+        self.membership.as_ref()?;
+        let call = request
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| self.transcript.tool_call(id));
+        let kind = match (request.tool_kind, call) {
+            (ToolKind::Other, Some(call)) => call.kind,
+            (kind, _) => kind,
+        };
+        // Resolve symlinks first: a link inside the worktree that points
+        // elsewhere must not pass as "inside".
+        let worktree = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        let locations: Vec<PathBuf> = call
+            .map(|call| {
+                call.locations
+                    .iter()
+                    .map(|location| resolve_existing(&self.root, &location.path))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let title = call
+            .map(|call| call.title.as_str())
+            .unwrap_or(&request.title);
+        let decision = helm_core::swarm::decide(&helm_core::swarm::PolicyInput {
+            kind,
+            title,
+            locations: &locations,
+            worktree: &worktree,
+        });
+        if decision != helm_core::swarm::PolicyDecision::Allow {
+            return None;
+        }
+        // Allow once where offered; never pick "always" on the human's behalf.
+        request
+            .options
+            .iter()
+            .find(|option| option.kind == helm_core::PermissionKind::AllowOnce)
+            .map(|option| option.id.clone())
+    }
+
+    fn dispatch_next(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let Some((text, origin)) = self.queued.pop_front() else {
+            return;
+        };
+        // The transcript shows the prompt; the agent may also get context.
+        let handoff = self
+            .handoff
+            .take()
+            .filter(|_| self.transcript.first_prompt().is_some());
+        let mut for_agent = match handoff {
+            Some(handoff) => {
+                let from = match &handoff {
+                    Handoff::From(agent) => Some(agent.as_str()),
+                    Handoff::LostSession => None,
+                };
+                format!("{}{text}", handoff_context(&self.transcript, from))
+            }
+            None => text.clone(),
+        };
+        if std::mem::take(&mut self.preamble_due)
+            && let Some(preamble) = &self.preamble
+        {
+            for_agent =
+                format!("<helm-swarm-briefing>\n{preamble}\n</helm-swarm-briefing>\n\n{for_agent}");
+        }
+        let turn = self.next_turn;
+        self.next_turn += 1;
+        self.apply(vec![ThreadEvent::UserPrompt { turn, text, origin }], cx);
+        if handle.prompt(turn, for_agent) {
+            self.turn_started = Some(Instant::now());
+            self.set_status(ThreadStatus::Running, cx);
+        } else {
+            self.apply(
+                vec![ThreadEvent::TurnEnded {
+                    turn,
+                    stop_reason: StopReason::Error,
+                    error: Some("The agent is no longer running.".into()),
+                }],
+                cx,
+            );
+        }
+        self.save(cx);
+    }
+
+    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.queued.clear();
+        self.apply(
+            vec![ThreadEvent::Notice {
+                severity: NoticeSeverity::Error,
+                text: message,
+            }],
+            cx,
+        );
+        self.set_status(ThreadStatus::Failed, cx);
+    }
+
+    /// Rebuilds the transcript from saved events without saving them again.
+    fn replay(&mut self, events: Vec<ThreadEvent>, cx: &mut Context<Self>) {
+        // Events that arrived before the load finished go after the saved ones.
+        let live = std::mem::take(&mut self.transcript);
+        for event in &events {
+            self.transcript.apply(event);
+        }
+        for item_events in replay_tail(&live) {
+            self.transcript.apply(&item_events);
+        }
+        if let Some(turn) = self.transcript.open_turn() {
+            self.apply(
+                vec![ThreadEvent::TurnEnded {
+                    turn,
+                    stop_reason: StopReason::Interrupted,
+                    error: None,
+                }],
+                cx,
+            );
+        }
+        self.loaded = true;
+        if !self.queued.is_empty() && self.status == ThreadStatus::Dormant {
+            self.start(cx);
+        }
+        cx.emit(ThreadModelEvent::Transcript);
+        cx.notify();
+    }
+
+    fn apply(&mut self, events: Vec<ThreadEvent>, cx: &mut Context<Self>) {
+        if events.is_empty() {
+            return;
+        }
+        let changes: Vec<Change> = events
+            .iter()
+            .map(|event| self.transcript.apply(event))
+            .filter(|change| *change != Change::None)
+            .collect();
+        if self.persisted
+            && !self.deleted
+            && let Some(store) = store(cx)
+        {
+            store.append_events(self.id, events);
+        }
+        if !changes.is_empty() {
+            cx.emit(ThreadModelEvent::Transcript);
+            cx.notify();
+        }
+    }
+
+    fn set_status(&mut self, status: ThreadStatus, cx: &mut Context<Self>) {
+        if self.status != status {
+            self.status = status;
+            cx.emit(ThreadModelEvent::Status);
+            cx.notify();
+        }
+    }
+}
+
+impl Drop for ThreadModel {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The ways to sign in to an agent that waits for it.
+pub struct SignInOptions {
+    /// Methods the agent signs in with itself (it may open a browser).
+    pub agent: Vec<AuthChoice>,
+    /// Methods that run the agent's own program in Helm's sign-in terminal.
+    pub terminal: Vec<AuthChoice>,
+    /// The agent's own login command, when it has no terminal method.
+    pub login: Option<Vec<String>>,
+    /// The environment variable an API key for the agent goes in.
+    pub api_key: Option<String>,
+}
+
+/// What Helm adds to a session: a swarm agent's MCP server and briefing,
+/// Xcode's tools in an Xcode project, and the saved API keys the agent may
+/// sign in with (returned too, for its environment). The Xcode check and
+/// the credential store are read side by side, in the background.
+async fn session_setup(
+    id: ThreadId,
+    in_swarm: bool,
+    harness: &Harness,
+    root: &Path,
+    cx: &mut AsyncApp,
+) -> (SessionSetup, Vec<(String, String)>) {
+    // Asked for here, outside the thread's update, so the coordinator is free.
+    let mut setup = if in_swarm {
+        cx.update(|cx| swarms::swarms(cx).and_then(|swarms| swarms.read(cx).session_setup(id)))
+            .unwrap_or_default()
+    } else {
+        SessionSetup::default()
+    };
+    let keys = cx.update(|cx| app_state::api_keys(&harness.id, cx));
+    let xcode = cx.update(|cx| AppState::global(cx).xcode_tools()).then(|| {
+        let root = root.to_path_buf();
+        cx.background_executor()
+            .spawn(async move { xcode::tools_for(&root) })
+    });
+    let keys = keys.await;
+    if let Some(xcode) = xcode
+        && xcode.await
+    {
+        setup.mcp_servers.push(McpServerSpec {
+            name: "xcode".into(),
+            command: xcode::TOOLS_COMMAND.into(),
+            args: xcode::TOOLS_ARGS
+                .iter()
+                .map(|arg| arg.to_string())
+                .collect(),
+            env: Vec::new(),
+        });
+    }
+    setup.api_keys = keys.iter().map(|(variable, _)| variable.clone()).collect();
+    (setup, keys)
+}
+
+fn store(cx: &Context<ThreadModel>) -> Option<Store> {
+    AppState::global(cx).store().cloned()
+}
+
+/// Restored threads only gain events after the load completes, so nothing is
+/// normally pending; this keeps any that were.
+fn replay_tail(live: &Transcript) -> Vec<ThreadEvent> {
+    live.items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Notice { severity, text } => Some(ThreadEvent::Notice {
+                severity: *severity,
+                text: text.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+const HANDOFF_BUDGET: usize = 8000;
+const HANDOFF_ITEM_LIMIT: usize = 1200;
+
+/// A summary of the thread for an agent that can't see its history: one
+/// whose session was lost, or one taking over from `from` after a switch.
+fn handoff_context(transcript: &Transcript, from: Option<&str>) -> String {
+    let lines: Vec<String> = transcript
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::User { text, .. } => Some(format!("User: {}", clip(text, HANDOFF_ITEM_LIMIT))),
+            Item::Agent { text, .. } => {
+                Some(format!("Assistant: {}", clip(text, HANDOFF_ITEM_LIMIT)))
+            }
+            Item::Tool(call) if call.status == ToolStatus::Completed => {
+                Some(format!("(Assistant used a tool: {})", call.title))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for line in lines.iter().rev() {
+        used += line.len();
+        if used > HANDOFF_BUDGET {
+            break;
+        }
+        kept.push(line.as_str());
+    }
+    kept.reverse();
+    let opening = match from {
+        Some(agent) => format!(
+            "You're taking over this conversation from {agent}, another coding agent, working \
+             in the same folder. Its files already include that agent's changes: check `git \
+             status` and `git diff` before redoing anything. Pick up where it left off."
+        ),
+        None => "This conversation began in an earlier session you can no longer see.".into(),
+    };
+    let plan = if transcript.plan.is_empty() {
+        String::new()
+    } else {
+        let steps: Vec<String> = transcript
+            .plan
+            .iter()
+            .map(|entry| {
+                let mark = match entry.status {
+                    helm_core::PlanStatus::Completed => "[x]",
+                    helm_core::PlanStatus::InProgress => "[~]",
+                    helm_core::PlanStatus::Pending => "[ ]",
+                };
+                format!("{mark} {}", clip(&entry.content, 200))
+            })
+            .collect();
+        format!("\n\nThe plan so far:\n{}", steps.join("\n"))
+    };
+    format!(
+        "<helm-context>\n{opening} Its recent history, oldest first:\n\n{}{plan}\n</helm-context>\n\n",
+        kept.join("\n\n")
+    )
+}
+
+/// `path` (relative to `root` when not absolute) with its deepest existing
+/// folder resolved through symlinks, and the parts that don't exist yet
+/// appended as written.
+fn resolve_existing(root: &std::path::Path, path: &std::path::Path) -> PathBuf {
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let mut existing = full.as_path();
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(resolved) = existing.canonicalize() {
+            let mut out = resolved;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return full,
+        }
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+fn with_stderr(message: String, stderr_tail: &str) -> String {
+    let tail = stderr_tail.trim();
+    if tail.is_empty() {
+        message
+    } else {
+        format!("{message}\n\n```\n{tail}\n```")
+    }
+}
+
+fn summarize_title(prompt: &str) -> String {
+    let first_line = prompt.lines().next().unwrap_or(prompt).trim();
+    let mut title: String = first_line.chars().take(60).collect();
+    if first_line.chars().count() > 60 {
+        title.push('…');
+    }
+    title
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clip, handoff_context, resolve_existing};
+    use helm_core::{ThreadEvent, Transcript, TurnOrigin};
+
+    #[test]
+    fn handoff_summarizes_the_recent_conversation() {
+        let mut transcript = Transcript::new();
+        transcript.apply(&ThreadEvent::UserPrompt {
+            turn: 1,
+            text: "Fix the login bug".into(),
+            origin: TurnOrigin::User,
+        });
+        transcript.apply(&ThreadEvent::AgentMessageChunk {
+            message_id: None,
+            text: "Fixed it in auth.rs".into(),
+        });
+        let context = handoff_context(&transcript, None);
+        assert!(context.starts_with("<helm-context>"));
+        assert!(context.contains("User: Fix the login bug"));
+        assert!(context.contains("Assistant: Fixed it in auth.rs"));
+    }
+
+    #[test]
+    fn a_new_agent_hears_who_it_takes_over_from_and_the_plan() {
+        let mut transcript = Transcript::new();
+        transcript.apply(&ThreadEvent::UserPrompt {
+            turn: 1,
+            text: "Add dark mode".into(),
+            origin: TurnOrigin::User,
+        });
+        transcript.apply(&ThreadEvent::Plan {
+            entries: vec![
+                helm_core::PlanEntry {
+                    content: "Add the theme switch".into(),
+                    status: helm_core::PlanStatus::Completed,
+                    priority: "medium".into(),
+                },
+                helm_core::PlanEntry {
+                    content: "Restyle the settings page".into(),
+                    status: helm_core::PlanStatus::Pending,
+                    priority: "medium".into(),
+                },
+            ],
+        });
+        let context = handoff_context(&transcript, Some("Claude Code"));
+        assert!(context.contains("taking over this conversation from Claude Code"));
+        assert!(context.contains("git diff"));
+        assert!(context.contains("[x] Add the theme switch"));
+        assert!(context.contains("[ ] Restyle the settings page"));
+        assert!(context.contains("User: Add dark mode"));
+    }
+
+    #[test]
+    fn handoff_keeps_the_most_recent_lines_within_budget() {
+        let mut transcript = Transcript::new();
+        for turn in 0..200 {
+            transcript.apply(&ThreadEvent::UserPrompt {
+                turn,
+                text: format!("message {turn} {}", "x".repeat(200)),
+                origin: TurnOrigin::User,
+            });
+        }
+        let context = handoff_context(&transcript, None);
+        assert!(context.len() < super::HANDOFF_BUDGET + 400);
+        assert!(context.contains("message 199"));
+        assert!(!context.contains("message 0 "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_out_of_the_worktree_are_seen_through() {
+        use helm_core::swarm::is_within;
+        let place = tempfile::tempdir().unwrap();
+        let worktree = place.path().join("worktree");
+        let outside = place.path().join("outside");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, worktree.join("escape")).unwrap();
+        let root = worktree.canonicalize().unwrap();
+
+        // Lexically these are all inside; resolved, the link isn't.
+        let linked = resolve_existing(&worktree, std::path::Path::new("escape/new.txt"));
+        assert!(!is_within(&root, &linked), "{}", linked.display());
+        let plain = resolve_existing(&worktree, std::path::Path::new("src/new/file.rs"));
+        assert!(is_within(&root, &plain), "{}", plain.display());
+        let absolute = resolve_existing(&worktree, &worktree.join("src/main.rs"));
+        assert!(is_within(&root, &absolute));
+        let dotted = resolve_existing(&worktree, std::path::Path::new("src/../escape/x"));
+        assert!(!is_within(&root, &dotted));
+    }
+
+    #[test]
+    fn clip_respects_character_boundaries() {
+        assert_eq!(clip("héllo", 2), "h…");
+        assert_eq!(clip("short", 10), "short");
+    }
+}

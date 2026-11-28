@@ -1,0 +1,768 @@
+//! Process-wide state: the agent environment, the harness catalog and the
+//! user's harness choices, and the store.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, SystemTime};
+
+use futures::FutureExt as _;
+use futures::future::Shared;
+use gpui_kit::{App, AsyncApp, Global, Task};
+use helm_acp::{AgentLaunch, AgentOutput, SessionReady, SessionSetup, SignOut};
+use helm_core::ConfigOption;
+use helm_harness::{
+    Availability, Catalog, Environment, FetchOutcome, Harness, HarnessPrefs, RegistryCache,
+    RegistryEntry, load_overrides, overrides_path, resolve_login_shell_env,
+};
+use helm_store::Store;
+
+/// The setting that turns Xcode's tools for agents off ("off").
+const XCODE_TOOLS_KEY: &str = "tools.xcode";
+/// The setting that holds [`HarnessPrefs`].
+const PREFS_KEY: &str = "harnesses";
+/// The setting that holds each agent's last offered settings.
+const AGENT_SETTINGS_KEY: &str = "agent-settings";
+/// The setting that lists the agents that can sign out.
+const SIGN_OUT_KEY: &str = "agent-sign-out";
+/// How long Helm waits for an agent it starts only to learn its settings,
+/// or to sign out.
+const LEARN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How stale the registry copy may get before Helm checks it at startup.
+const REGISTRY_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
+pub struct AppState {
+    /// The login-shell environment, resolved in the background at startup.
+    env: Option<Environment>,
+    catalog: Catalog,
+    prefs: HarnessPrefs,
+    /// What the pickers show: `catalog.listed(prefs)`.
+    listed: Rc<[Harness]>,
+    /// Each harness's state on this machine (every harness Helm knows), once
+    /// the environment is known.
+    status: HashMap<String, HarnessStatus>,
+    /// Where threads are saved; `None` if the database could not be opened.
+    store: Option<Store>,
+    registry: Vec<RegistryEntry>,
+    pub registry_checked: Option<SystemTime>,
+    pub registry_refreshing: bool,
+    pub registry_error: Option<String>,
+    /// A problem reading `harnesses.json`.
+    pub overrides_error: Option<String>,
+    /// Harnesses being downloaded now. Everyone who wants one waits on the
+    /// same download.
+    installs: HashMap<String, Install>,
+    /// The last install problem per harness.
+    pub install_errors: HashMap<String, String>,
+    /// The settings (models, modes, …) each agent offered when a session of
+    /// it last started, so a new thread can show them before its agent runs.
+    /// Saved between runs.
+    agent_settings: HashMap<String, Vec<ConfigOption>>,
+    /// Agents being started once, only to learn their settings.
+    learning: HashSet<String>,
+    /// Agents that said they can sign the user out. Saved between runs.
+    can_sign_out: HashSet<String>,
+    /// Whether agents in Xcode projects get Xcode's tools.
+    xcode_tools: bool,
+}
+
+impl Global for AppState {}
+
+/// A harness on this machine, worked out when the environment or the
+/// harnesses change, so views never look at the disk while drawing.
+#[derive(Clone, Debug)]
+pub struct HarnessStatus {
+    pub availability: Availability,
+    /// What it runs (`claude-agent-acp`, `npx @google/gemini-cli`), when ready.
+    pub runs: Option<String>,
+    /// Versions Helm downloaded earlier, other than the current one.
+    pub older_versions: Vec<String>,
+    /// Its login command's program is installed.
+    pub login_ready: bool,
+}
+
+/// A download in progress; it resolves to the install's outcome.
+pub type Install = Shared<Task<Result<(), String>>>;
+
+impl AppState {
+    pub fn xcode_tools(&self) -> bool {
+        self.xcode_tools
+    }
+
+    /// Turns Xcode's tools for agents on or off, for agents started from now on.
+    pub fn set_xcode_tools(&mut self, on: bool) {
+        self.xcode_tools = on;
+        if let Some(store) = &self.store {
+            store.set_setting(XCODE_TOOLS_KEY, if on { "on" } else { "off" });
+        }
+    }
+
+    /// What `harness` offered as settings when a session of it last started
+    /// (empty when Helm hasn't seen it yet).
+    pub fn agent_settings(&self, harness: &str) -> &[ConfigOption] {
+        self.agent_settings
+            .get(harness)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Whether Helm is starting `harness` to learn its settings.
+    pub fn is_learning(&self, harness: &str) -> bool {
+        self.learning.contains(harness)
+    }
+
+    /// Keeps what a new session of `harness` offered, for the next new thread.
+    pub fn remember_settings(&mut self, harness: &str, options: &[ConfigOption]) {
+        if options.is_empty() || self.agent_settings(harness) == options {
+            return;
+        }
+        self.agent_settings
+            .insert(harness.to_string(), options.to_vec());
+        if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.agent_settings))
+        {
+            store.set_setting(AGENT_SETTINGS_KEY, &json);
+        }
+    }
+
+    /// Whether `harness` can sign the user out, as its last session said.
+    pub fn can_sign_out(&self, harness: &str) -> bool {
+        self.can_sign_out.contains(harness)
+    }
+
+    /// Keeps what an agent's session said about signing out.
+    pub fn note_sign_out(&mut self, harness: &str, can: bool) {
+        let changed = if can {
+            self.can_sign_out.insert(harness.to_string())
+        } else {
+            self.can_sign_out.remove(harness)
+        };
+        if changed
+            && let (Some(store), Ok(json)) =
+                (&self.store, serde_json::to_string(&self.can_sign_out))
+        {
+            store.set_setting(SIGN_OUT_KEY, &json);
+        }
+    }
+
+    pub fn is_installing(&self, id: &str) -> bool {
+        self.installs.contains_key(id)
+    }
+
+    pub fn global(cx: &App) -> &Self {
+        cx.global::<Self>()
+    }
+
+    pub fn env(&self) -> Option<&Environment> {
+        self.env.as_ref()
+    }
+
+    /// The login-shell environment, or Helm's own until that is known.
+    pub fn env_or_inherited(&self) -> Environment {
+        self.env.clone().unwrap_or_else(Environment::inherited)
+    }
+
+    /// The harnesses the pickers offer.
+    pub fn harnesses(&self) -> &[Harness] {
+        &self.listed
+    }
+
+    /// The same, to keep without borrowing the app state.
+    pub fn listed(&self) -> Rc<[Harness]> {
+        self.listed.clone()
+    }
+
+    pub fn status(&self, id: &str) -> Option<&HarnessStatus> {
+        self.status.get(id)
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn prefs(&self) -> &HarnessPrefs {
+        &self.prefs
+    }
+
+    /// The harness with this id (listed or not), or a stand-in that reports
+    /// it is unavailable.
+    pub fn harness_or_unknown(&self, id: &str) -> Harness {
+        self.catalog
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| Harness::unknown(id))
+    }
+
+    /// A harness's name, or its id when Helm no longer knows it.
+    pub fn harness_name(&self, id: &str) -> String {
+        self.catalog
+            .get(id)
+            .map_or_else(|| id.to_string(), |harness| harness.name.clone())
+    }
+
+    pub fn store(&self) -> Option<&Store> {
+        self.store.as_ref()
+    }
+
+    pub fn availability(&self, id: &str) -> Option<&Availability> {
+        self.status.get(id).map(|status| &status.availability)
+    }
+
+    /// The harness new threads start with: the user's default, else
+    /// `HELM_HARNESS`, else the first one ready to run.
+    pub fn default_harness(&self) -> Harness {
+        self.default_ref()
+            .cloned()
+            .unwrap_or_else(|| Harness::unknown("none"))
+    }
+
+    fn default_ref(&self) -> Option<&Harness> {
+        let listed = |id: &str| self.listed.iter().find(|harness| harness.id == id);
+        if let Some(harness) = self.prefs.default.as_deref().and_then(listed) {
+            return Some(harness);
+        }
+        if let Ok(id) = std::env::var("HELM_HARNESS")
+            && let Some(harness) = listed(&id).or_else(|| self.catalog.get(&id))
+        {
+            return Some(harness);
+        }
+        self.listed
+            .iter()
+            .find(|harness| {
+                self.availability(&harness.id)
+                    .is_some_and(Availability::is_ready)
+            })
+            .or_else(|| self.listed.first())
+    }
+
+    /// `harness`'s login command, if its program is installed.
+    pub fn login_command(&self, harness: &Harness) -> Option<Vec<String>> {
+        harness.login_command.clone().filter(|_| {
+            self.status(&harness.id)
+                .is_some_and(|status| status.login_ready)
+        })
+    }
+
+    pub fn is_default(&self, id: &str) -> bool {
+        self.default_ref().is_some_and(|harness| harness.id == id)
+    }
+
+    fn set_env(&mut self, mut env: Environment) {
+        env.harness_dir = harness_dir();
+        self.env = Some(env);
+        self.recompute_availability();
+    }
+
+    fn recompute_availability(&mut self) {
+        let Some(env) = &self.env else {
+            return;
+        };
+        self.status = self
+            .catalog
+            .all()
+            .iter()
+            .map(|harness| {
+                let (availability, runs) = match harness.launch(env, Path::new(".")) {
+                    Ok(launch) => (
+                        Availability::Ready,
+                        Some(launch_label(&launch.program, &launch.args)),
+                    ),
+                    Err(availability) => (availability, None),
+                };
+                let status = HarnessStatus {
+                    availability,
+                    runs,
+                    older_versions: harness.installed_versions(env),
+                    login_ready: harness.login_program(env).is_ok(),
+                };
+                (harness.id.clone(), status)
+            })
+            .collect();
+    }
+
+    /// Rebuilds the catalog from the registry copy and `harnesses.json`.
+    fn rebuild(&mut self) {
+        let overrides = match data_dir().map(|dir| load_overrides(&overrides_path(&dir))) {
+            Some(Ok(overrides)) => {
+                self.overrides_error = None;
+                overrides
+            }
+            Some(Err(error)) => {
+                self.overrides_error = Some(error);
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        self.catalog = Catalog::new(self.registry.clone(), &overrides);
+        self.listed = self.catalog.listed(&self.prefs).into();
+        self.recompute_availability();
+    }
+
+    fn save_prefs(&mut self) {
+        self.listed = self.catalog.listed(&self.prefs).into();
+        if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.prefs)) {
+            store.set_setting(PREFS_KEY, &json);
+        }
+    }
+
+    pub fn set_default(&mut self, id: &str) {
+        self.prefs.default = Some(id.to_string());
+        self.prefs.hidden.retain(|hidden| hidden != id);
+        self.save_prefs();
+    }
+
+    /// Adds a registry agent to the pickers.
+    pub fn add(&mut self, id: &str) {
+        self.prefs.hidden.retain(|hidden| hidden != id);
+        if !self.catalog.is_standard(id) && !self.prefs.added.iter().any(|added| added == id) {
+            self.prefs.added.push(id.to_string());
+        }
+        self.save_prefs();
+    }
+
+    /// Environment variables with a key saved for `harness`.
+    pub fn api_key_variables(&self, harness: &str) -> Vec<String> {
+        let prefix = crate::secrets::account(harness, "");
+        self.prefs
+            .keys
+            .iter()
+            .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+            .collect()
+    }
+
+    /// Records whether a key is saved (its value is in the credential store).
+    fn note_api_key(&mut self, harness: &str, variable: &str, saved: bool) {
+        let key = crate::secrets::account(harness, variable);
+        let known = self.prefs.keys.contains(&key);
+        if saved && !known {
+            self.prefs.keys.push(key);
+        } else if !saved && known {
+            self.prefs.keys.retain(|existing| existing != &key);
+        } else {
+            return;
+        }
+        self.save_prefs();
+    }
+
+    /// Takes a harness out of the pickers. Threads that use it keep working.
+    pub fn remove(&mut self, id: &str) {
+        self.prefs.added.retain(|added| added != id);
+        if self.catalog.is_standard(id) && !self.prefs.hidden.iter().any(|hidden| hidden == id) {
+            self.prefs.hidden.push(id.to_string());
+        }
+        if self.prefs.default.as_deref() == Some(id) {
+            self.prefs.default = None;
+        }
+        self.save_prefs();
+    }
+}
+
+pub fn init(cx: &mut App) {
+    let store = open_store();
+    if let Some(store) = store.clone() {
+        // The writer batches for a moment; don't lose the last changes on quit.
+        cx.on_app_quit(move |_| {
+            store.flush();
+            async {}
+        })
+        .detach();
+    }
+    let prefs = store
+        .as_ref()
+        .and_then(|store| store.setting(PREFS_KEY).ok().flatten())
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    // The registry copy from the last run, so registry agents resolve at once.
+    let cached = data_dir()
+        .map(|dir| RegistryCache::new(&dir))
+        .and_then(|cache| cache.load())
+        .unwrap_or_default();
+    let mut state = AppState {
+        env: None,
+        catalog: Catalog::default(),
+        prefs,
+        listed: Rc::from([]),
+        status: HashMap::new(),
+        store,
+        registry: cached.entries,
+        registry_checked: cached.checked_at,
+        registry_refreshing: false,
+        registry_error: None,
+        overrides_error: None,
+        installs: HashMap::new(),
+        install_errors: HashMap::new(),
+        agent_settings: HashMap::new(),
+        learning: HashSet::new(),
+        can_sign_out: HashSet::new(),
+        xcode_tools: true,
+    };
+    if let Some(store) = &state.store {
+        state.xcode_tools = store
+            .setting(XCODE_TOOLS_KEY)
+            .ok()
+            .flatten()
+            .is_none_or(|value| value != "off");
+        state.agent_settings = store
+            .setting(AGENT_SETTINGS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        state.can_sign_out = store
+            .setting(SIGN_OUT_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+    }
+    state.rebuild();
+    let stale = state
+        .registry_checked
+        .and_then(|checked| checked.elapsed().ok())
+        .is_none_or(|age| age > REGISTRY_MAX_AGE);
+    cx.set_global(state);
+
+    // Whether Xcode can give agents its tools, for the settings page.
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .spawn(async { helm_sim::xcode::tools_available() })
+            .await;
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+
+    cx.spawn(async move |cx| {
+        let env = cx
+            .background_executor()
+            .spawn(async { resolve_login_shell_env() })
+            .await;
+        if let Some(warning) = &env.warning {
+            tracing::warn!("{warning}");
+        }
+        cx.update(|cx| {
+            cx.global_mut::<AppState>().set_env(env);
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+
+    if stale && std::env::var_os("HELM_OFFLINE").is_none() {
+        refresh_registry(cx);
+    }
+}
+
+/// Checks the ACP registry for changes in the background.
+pub fn refresh_registry(cx: &mut App) {
+    let Some(dir) = data_dir() else {
+        return;
+    };
+    let state = cx.global_mut::<AppState>();
+    if state.registry_refreshing {
+        return;
+    }
+    state.registry_refreshing = true;
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { RegistryCache::new(&dir).fetch() })
+            .await;
+        cx.update(|cx| {
+            let state = cx.global_mut::<AppState>();
+            state.registry_refreshing = false;
+            match result {
+                Ok(outcome) => {
+                    state.registry_error = None;
+                    state.registry_checked = Some(SystemTime::now());
+                    if let FetchOutcome::Updated(entries) = outcome {
+                        state.registry = entries;
+                        state.rebuild();
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "registry refresh failed");
+                    state.registry_error = Some(error);
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+/// Re-reads `harnesses.json`.
+pub fn reload_overrides(cx: &mut App) {
+    cx.global_mut::<AppState>().rebuild();
+    cx.refresh_windows();
+}
+
+/// Downloads a harness's pinned binary in the background (the Install
+/// button in settings).
+pub fn install(id: &str, cx: &mut App) {
+    install_task(id, None, cx);
+}
+
+/// Starts downloading a harness's pinned binary, or joins the download
+/// already under way, so settings and threads never fetch one twice. Uses
+/// `env` when Helm's own environment isn't known yet. When it finishes, the
+/// harness's availability is checked again everywhere.
+pub fn install_task(id: &str, env: Option<Environment>, cx: &mut App) -> Option<Install> {
+    let state = cx.global_mut::<AppState>();
+    if let Some(install) = state.installs.get(id) {
+        return Some(install.clone());
+    }
+    let env = state.env.clone().or(env)?;
+    let harness = state.harness_or_unknown(id);
+    state.install_errors.remove(id);
+    let key = id.to_string();
+    let install = cx
+        .spawn(async move |cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(feature = "dev-tools")]
+                    if crate::dev::pretend_install(&harness.id) {
+                        return Ok(());
+                    }
+                    harness.install(&env).map(|_| ())
+                })
+                .await;
+            cx.update(|cx| {
+                let state = cx.global_mut::<AppState>();
+                state.installs.remove(&key);
+                if let Err(error) = &result {
+                    state.install_errors.insert(key.clone(), error.clone());
+                }
+                state.recompute_availability();
+                cx.refresh_windows();
+            });
+            result
+        })
+        .shared();
+    cx.global_mut::<AppState>()
+        .installs
+        .insert(id.to_string(), install.clone());
+    // The download finishes even if whoever asked for it stops waiting.
+    cx.spawn({
+        let install = install.clone();
+        async move |_: &mut AsyncApp| {
+            let _ = install.await;
+        }
+    })
+    .detach();
+    cx.refresh_windows();
+    Some(install)
+}
+
+/// Helm's data folder (`HELM_DATA_DIR`, or the platform's config folder).
+pub fn data_dir() -> Option<PathBuf> {
+    Some(helm_store::default_path()?.parent()?.to_path_buf())
+}
+
+/// Where Helm installs agents it downloads: `<data>/harnesses`.
+fn harness_dir() -> Option<PathBuf> {
+    Some(data_dir()?.join("harnesses"))
+}
+
+fn open_store() -> Option<Store> {
+    let path = helm_store::default_path()?;
+    match Store::open(&path) {
+        Ok(store) => {
+            tracing::info!(path = %path.display(), "opened the Helm database");
+            Some(store)
+        }
+        Err(error) => {
+            tracing::error!(path = %path.display(), "{error:#}; threads will not be saved");
+            None
+        }
+    }
+}
+
+/// Waits until the login-shell environment is known, resolving it if needed.
+pub async fn environment(cx: &mut AsyncApp) -> Environment {
+    if let Some(env) = cx.update(|cx| AppState::global(cx).env().cloned()) {
+        return env;
+    }
+    let mut env = cx
+        .background_executor()
+        .spawn(async { resolve_login_shell_env() })
+        .await;
+    env.harness_dir = harness_dir();
+    env
+}
+
+/// How to start `harness` in `root`: its program, or why it can't start yet.
+pub fn agent_launch(
+    harness: &Harness,
+    env: &Environment,
+    root: &Path,
+) -> Result<AgentLaunch, Availability> {
+    #[cfg(feature = "dev-tools")]
+    if let Some(pretend) = crate::dev::pretend_installable(&harness.id) {
+        return Err(pretend);
+    }
+    harness.launch(env, root)
+}
+
+/// Saves an API key for `harness` in the credential store, in the
+/// background (the store may ask the user to allow it), and records it.
+pub fn save_api_key(
+    harness: &str,
+    variable: &str,
+    key: String,
+    cx: &mut App,
+) -> Task<Result<(), String>> {
+    let (harness, variable) = (harness.to_string(), variable.to_string());
+    cx.spawn(async move |cx| {
+        let saved = cx
+            .background_executor()
+            .spawn({
+                let (harness, variable) = (harness.clone(), variable.clone());
+                async move { crate::secrets::save(&harness, &variable, key.trim()) }
+            })
+            .await;
+        if saved.is_ok() {
+            cx.update(|cx| {
+                cx.global_mut::<AppState>()
+                    .note_api_key(&harness, &variable, true)
+            });
+        }
+        saved
+    })
+}
+
+/// Forgets a harness's key, here and (in the background) in the
+/// credential store.
+pub fn forget_api_key(harness: &str, variable: &str, cx: &mut App) {
+    cx.global_mut::<AppState>()
+        .note_api_key(harness, variable, false);
+    let (harness, variable) = (harness.to_string(), variable.to_string());
+    cx.background_executor()
+        .spawn(async move { crate::secrets::delete(&harness, &variable) })
+        .detach();
+}
+
+/// The keys saved for `harness`, as environment variables, read from the
+/// credential store in the background.
+pub fn api_keys(harness: &str, cx: &App) -> Task<Vec<(String, String)>> {
+    let variables = AppState::global(cx).api_key_variables(harness);
+    let harness = harness.to_string();
+    cx.background_executor().spawn(async move {
+        variables
+            .into_iter()
+            .filter_map(|variable| {
+                crate::secrets::load(&harness, &variable).map(|key| (variable, key))
+            })
+            .collect()
+    })
+}
+
+/// Gives a launch the saved API keys, replacing variables of the same name.
+pub fn with_api_keys(mut launch: AgentLaunch, keys: &[(String, String)]) -> AgentLaunch {
+    for (variable, key) in keys {
+        launch.env.retain(|(name, _)| name != variable);
+        launch.env.push((variable.clone(), key.clone()));
+    }
+    launch
+}
+
+/// Starts `harness` once in `root`, only to learn the settings it offers,
+/// when Helm hasn't seen them yet; a new thread shows them before its own
+/// agent starts with the first message. Nothing is installed for it, and
+/// an agent that needs sign-in is left alone until then.
+pub fn learn_settings(harness: &Harness, root: &Path, cx: &mut App) {
+    let state = cx.global_mut::<AppState>();
+    if !state.agent_settings(&harness.id).is_empty() || !state.learning.insert(harness.id.clone()) {
+        return;
+    }
+    let (harness, root) = (harness.clone(), root.to_path_buf());
+    cx.spawn(async move |cx| {
+        let ready = first_session(&harness, &root, cx).await;
+        cx.update(|cx| {
+            let state = cx.global_mut::<AppState>();
+            state.learning.remove(&harness.id);
+            if let Some(ready) = &ready {
+                state.remember_settings(&harness.id, &ready.config);
+                state.note_sign_out(&harness.id, ready.agent.can_sign_out);
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+    cx.refresh_windows();
+}
+
+/// Starts `harness` until its first session opens, and reports that.
+async fn first_session(harness: &Harness, root: &Path, cx: &mut AsyncApp) -> Option<SessionReady> {
+    let env = environment(cx).await;
+    let launch = agent_launch(harness, &env, root).ok()?;
+    let keys = cx.update(|cx| api_keys(&harness.id, cx)).await;
+    let setup = SessionSetup {
+        api_keys: keys.iter().map(|(variable, _)| variable.clone()).collect(),
+        ..SessionSetup::default()
+    };
+    let (handle, outputs, driver) =
+        helm_acp::start(with_api_keys(launch, &keys), None, setup).ok()?;
+    cx.background_executor().spawn(driver).detach();
+    // An agent that never answers is stopped, which ends its outputs.
+    let timer = cx.background_executor().timer(LEARN_TIMEOUT);
+    cx.background_executor()
+        .spawn({
+            let handle = handle.clone();
+            async move {
+                timer.await;
+                handle.shutdown();
+            }
+        })
+        .detach();
+    let mut session = None;
+    while let Ok(output) = outputs.recv().await {
+        match output {
+            AgentOutput::Ready(ready) => {
+                session = Some(ready);
+                break;
+            }
+            AgentOutput::Events(_) | AgentOutput::SignedIn => {}
+            _ => break,
+        }
+    }
+    handle.shutdown();
+    session
+}
+
+/// Signs the user out of `harness`: Helm starts it on its own and asks it
+/// to log out, so its next session asks the user to sign in again.
+pub fn sign_out(harness: &Harness, cx: &mut App) -> Task<Result<SignOut, String>> {
+    let harness = harness.clone();
+    cx.spawn(async move |cx| {
+        let env = environment(cx).await;
+        let launch = agent_launch(&harness, &env, &std::env::temp_dir())
+            .map_err(|_| format!("{} isn't installed.", harness.name))?;
+        let signing_out = helm_acp::sign_out(launch).map_err(|error| error.to_string())?;
+        let signing_out = cx.background_executor().spawn(signing_out);
+        let timer = cx.background_executor().timer(LEARN_TIMEOUT);
+        // Dropping the sign-out when it takes too long stops the agent.
+        match futures::future::select(signing_out, timer).await {
+            futures::future::Either::Left((outcome, _)) => outcome,
+            futures::future::Either::Right(_) => Err(format!("{} didn't answer.", harness.name)),
+        }
+    })
+}
+
+/// What a launch runs, as people would type it: `claude-agent-acp`,
+/// `npx @google/gemini-cli`.
+fn launch_label(program: &std::path::Path, args: &[String]) -> String {
+    let name = program
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let first = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .cloned()
+        .unwrap_or_default();
+    if matches!(name.as_str(), "npx" | "uvx") {
+        format!("{name} {first}")
+    } else {
+        name
+    }
+}

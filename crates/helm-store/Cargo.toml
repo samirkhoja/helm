@@ -1,0 +1,19 @@
+[package]
+name = "helm-store"
+description = "Helm's local SQLite store: projects, threads and their transcripts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+helm-core.workspace = true
+anyhow.workspace = true
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27"

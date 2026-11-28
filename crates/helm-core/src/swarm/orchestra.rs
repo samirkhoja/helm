@@ -1,0 +1,700 @@
+//! Orchestrated swarms: a lead plans the board, starts workers for tasks,
+//! reviews what they finish, and merges their branches into its own
+//! integration branch.
+//!
+//! Helm pushes outcomes to the lead instead of making it poll: a worker that
+//! completes its task, stops without finishing, or fails sends the lead a
+//! message, and the Mailroom delivers them together in the lead's next turn.
+//! Git work (diffs and merges) is the app's; the rules for when it may happen
+//! are here.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    AgentPhase, DEFAULT_HANDLES, HUMAN, MergePolicy, MessageKind, Recipient, Swarm, SwarmAgent,
+    SwarmEffect, SwarmKind, SwarmRole, SwarmState, TaskStatus,
+};
+use crate::ThreadId;
+
+/// A merge the lead asked for that waits for the human.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeRequest {
+    pub handle: String,
+    pub task: u32,
+    pub squash: bool,
+    pub requested_at: i64,
+}
+
+/// A merge to run now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeJob {
+    pub handle: String,
+    pub task: u32,
+    /// The worker's branch, merged into the integration branch.
+    pub branch: String,
+    pub squash: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeDecision {
+    /// Run this merge now (the lead may merge, or the human approved).
+    Now(MergeJob),
+    /// The swarm doesn't use worktrees: there is nothing to merge, so the
+    /// task was simply accepted. What to tell the lead, and what to do.
+    Accepted(String, Vec<SwarmEffect>),
+    /// Recorded for the human to approve.
+    AwaitingHuman,
+}
+
+/// How a merge the app ran turned out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MergeResult {
+    Merged(String),
+    UpToDate,
+    Conflicts(Vec<String>),
+    Failed(String),
+}
+
+impl Swarm {
+    pub fn workers(&self) -> impl Iterator<Item = &SwarmAgent> {
+        self.agents
+            .iter()
+            .filter(|agent| agent.role == SwarmRole::Worker)
+    }
+
+    /// Workers running now (not queued, merged or stopped).
+    pub fn active_workers(&self) -> usize {
+        self.workers()
+            .filter(|worker| worker.phase == AgentPhase::Active)
+            .count()
+    }
+
+    fn agent_mut(&mut self, handle: &str) -> Option<&mut SwarmAgent> {
+        self.agents.iter_mut().find(|agent| agent.handle == handle)
+    }
+
+    fn free_handle(&self) -> String {
+        DEFAULT_HANDLES
+            .iter()
+            .map(|handle| handle.to_string())
+            .chain((1..).map(|n| format!("w{n}")))
+            .find(|handle| self.agent(handle).is_none())
+            .expect("an unused handle")
+    }
+
+    /// The prompt that starts a worker on its task.
+    pub fn worker_brief(&self, handle: &str) -> Option<String> {
+        let worker = self.agent(handle)?;
+        let task = self.board.current_task(handle)?;
+        let lead = self
+            .lead()
+            .map(|lead| format!("@{}", lead.handle))
+            .unwrap_or_else(|| "the lead".into());
+        let mut prompt = format!("Your task from {lead}: T{} · {}", task.number, task.title);
+        if !task.detail.is_empty() {
+            prompt.push_str(&format!("\n\n{}", task.detail));
+        }
+        if let Some(brief) = worker.brief.as_ref().filter(|brief| !brief.is_empty()) {
+            prompt.push_str(&format!("\n\n{brief}"));
+        }
+        prompt.push_str(
+            "\n\nWhen it's done, commit your work and call task_complete with a short summary; \
+             the lead reviews and merges it. If you're blocked, message_send to \"lead\".",
+        );
+        Some(prompt)
+    }
+
+    /// Starts a worker on a task: an existing one (`task`) or a new one
+    /// (`title`). It runs at once if there is a free slot, else it queues.
+    pub fn spawn_worker(
+        &mut self,
+        lead: &str,
+        args: &Value,
+        harness: String,
+        now: i64,
+    ) -> Result<(Value, Vec<SwarmEffect>), String> {
+        if self.kind != SwarmKind::Orchestrated {
+            return Err("Only an orchestrated swarm's lead can start workers.".into());
+        }
+        let brief = args
+            .get("brief")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let mut effects = Vec::new();
+        let number = match args.get("task") {
+            Some(value) if !value.is_null() => {
+                super::tools::as_number(value).ok_or("task must be a task number like 3.")?
+            }
+            _ => {
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .ok_or("Give the task to work on, or a title for a new one.")?;
+                let detail = args
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let number = self
+                    .board
+                    .create(super::Actor::Agent(lead), title, detail, &[], now)
+                    .map_err(|error| error.to_string())?;
+                effects.push(SwarmEffect::Board {
+                    added: vec![number],
+                });
+                number
+            }
+        };
+        let handle = self.free_handle();
+        self.board
+            .claim(number, &handle, now)
+            .map_err(|error| error.to_string().replace(&handle, "the new worker"))?;
+        let phase = if self.active_workers() < self.settings.max_workers as usize {
+            AgentPhase::Active
+        } else {
+            AgentPhase::Queued
+        };
+        self.agents.push(SwarmAgent {
+            handle: handle.clone(),
+            role: SwarmRole::Worker,
+            thread: ThreadId::new(),
+            harness: harness.clone(),
+            summary: None,
+            worktree: None,
+            branch: None,
+            phase,
+            brief: (!brief.is_empty()).then_some(brief),
+        });
+        self.updated_at = now;
+        effects.push(SwarmEffect::Board { added: Vec::new() });
+        effects.push(SwarmEffect::Agents);
+        if phase == AgentPhase::Active {
+            effects.push(SwarmEffect::StartWorker(handle.clone()));
+        }
+        Ok((
+            json!({
+                "worker": handle,
+                "task": number,
+                "harness": harness,
+                "state": if phase == AgentPhase::Active { "starting" } else { "queued" },
+                "note": if phase == AgentPhase::Active {
+                    "It starts now. Helm tells you when it finishes, stops or fails."
+                } else {
+                    "All worker slots are busy; it starts when one frees up."
+                },
+            }),
+            effects,
+        ))
+    }
+
+    /// Starts the next queued worker if a slot is free.
+    fn promote_queued(&mut self, effects: &mut Vec<SwarmEffect>) {
+        while self.active_workers() < self.settings.max_workers as usize {
+            let Some(next) = self
+                .agents
+                .iter_mut()
+                .find(|agent| agent.role == SwarmRole::Worker && agent.phase == AgentPhase::Queued)
+            else {
+                return;
+            };
+            next.phase = AgentPhase::Active;
+            effects.push(SwarmEffect::StartWorker(next.handle.clone()));
+        }
+    }
+
+    pub fn worker_status(&self) -> Value {
+        json!({
+            "max_workers": self.settings.max_workers,
+            "merge_policy": match self.settings.merge_policy {
+                MergePolicy::AskHuman => "the human approves each merge",
+                MergePolicy::LeadMerges => "you merge",
+            },
+            "workers": self.workers().map(|worker| {
+                let task = self
+                    .board
+                    .tasks
+                    .iter()
+                    .find(|task| task.owner.as_deref() == Some(&worker.handle) && !task.status.is_closed())
+                    .or_else(|| self.board.tasks.iter().rev().find(|task| task.owner.as_deref() == Some(&worker.handle)));
+                json!({
+                    "handle": worker.handle,
+                    "phase": worker.phase.label().to_lowercase(),
+                    "harness": worker.harness,
+                    "task": task.map(|task| task.number),
+                    "task_status": task.map(|task| task.status.key()),
+                    "summary": worker.summary,
+                    "branch": worker.branch,
+                    "merge_waiting_for_human": self.merges.iter().any(|merge| merge.handle == worker.handle),
+                })
+            }).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The lead sends work in review back to its worker.
+    pub fn request_changes(
+        &mut self,
+        lead: &str,
+        handle: &str,
+        feedback: &str,
+        now: i64,
+    ) -> Result<(Value, Vec<SwarmEffect>), String> {
+        let worker = self.worker(handle)?;
+        if worker.phase != AgentPhase::Active {
+            return Err(format!(
+                "@{handle} is {}.",
+                worker.phase.label().to_lowercase()
+            ));
+        }
+        let task = self
+            .board
+            .tasks
+            .iter()
+            .find(|task| {
+                task.owner.as_deref() == Some(handle)
+                    && matches!(task.status, TaskStatus::Review | TaskStatus::InProgress)
+            })
+            .map(|task| (task.number, task.status))
+            .ok_or(format!("@{handle} has no task in review."))?;
+        if task.1 == TaskStatus::Review {
+            self.board
+                .reopen(task.0, now)
+                .map_err(|error| error.to_string())?;
+        }
+        self.merges.retain(|merge| merge.handle != handle);
+        self.idle_reported.remove(handle);
+        let (_, mut effects) = self.send(
+            lead,
+            Recipient::Agent(handle.to_string()),
+            &format!("Changes requested on T{}:\n{feedback}", task.0),
+            MessageKind::Message,
+            now,
+        )?;
+        effects.push(SwarmEffect::Board { added: Vec::new() });
+        Ok((
+            json!({ "sent": handle, "task": task.0, "status": "in_progress" }),
+            effects,
+        ))
+    }
+
+    /// The lead (or the human) stops a worker; its task goes back on the board.
+    pub fn stop_worker(
+        &mut self,
+        handle: &str,
+        now: i64,
+    ) -> Result<(Value, Vec<SwarmEffect>), String> {
+        let worker = self.worker(handle)?;
+        if matches!(worker.phase, AgentPhase::Merged | AgentPhase::Stopped) {
+            return Err(format!("@{handle} has already finished."));
+        }
+        let open: Vec<u32> = self
+            .board
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.owner.as_deref() == Some(handle)
+                    && matches!(task.status, TaskStatus::InProgress | TaskStatus::Review)
+            })
+            .map(|task| task.number)
+            .collect();
+        for number in &open {
+            if let Some(task) = self
+                .board
+                .tasks
+                .iter_mut()
+                .find(|task| task.number == *number)
+            {
+                task.status = TaskStatus::Todo;
+                task.owner = None;
+                task.updated_at = now;
+                task.version += 1;
+            }
+        }
+        if let Some(worker) = self.agent_mut(handle) {
+            worker.phase = AgentPhase::Stopped;
+            worker.summary = None;
+        }
+        self.merges.retain(|merge| merge.handle != handle);
+        self.updated_at = now;
+        let mut effects = vec![
+            SwarmEffect::StopWorker(handle.to_string()),
+            SwarmEffect::Board { added: Vec::new() },
+            SwarmEffect::Agents,
+        ];
+        self.promote_queued(&mut effects);
+        Ok((
+            json!({ "stopped": handle, "returned_to_board": open }),
+            effects,
+        ))
+    }
+
+    fn worker(&self, handle: &str) -> Result<&SwarmAgent, String> {
+        let handle = handle.trim().trim_start_matches('@');
+        self.agent(handle)
+            .filter(|agent| agent.role == SwarmRole::Worker)
+            .ok_or_else(|| format!("There's no worker called \"{handle}\"."))
+    }
+
+    /// The lead asks to merge a worker's finished task.
+    pub fn request_merge(
+        &mut self,
+        handle: &str,
+        squash: bool,
+        now: i64,
+    ) -> Result<MergeDecision, String> {
+        let handle = handle.trim().trim_start_matches('@').to_string();
+        let worker = self.worker(&handle)?;
+        if worker.phase != AgentPhase::Active {
+            return Err(format!(
+                "@{handle} is {}.",
+                worker.phase.label().to_lowercase()
+            ));
+        }
+        let task = self
+            .board
+            .tasks
+            .iter()
+            .find(|task| {
+                task.owner.as_deref() == Some(handle.as_str()) && task.status == TaskStatus::Review
+            })
+            .map(|task| task.number)
+            .ok_or(format!(
+                "@{handle} has nothing in review. Merge once it calls task_complete."
+            ))?;
+        if self.merges.iter().any(|merge| merge.handle == handle) {
+            return Ok(MergeDecision::AwaitingHuman);
+        }
+        let Some(branch) = worker.branch.clone() else {
+            // No worktrees: the work is already in the shared folder.
+            let job = self.job(&handle, task, String::new(), squash);
+            let (_, effects) = self.finish_merge(&job, &MergeResult::UpToDate, false, now);
+            return Ok(MergeDecision::Accepted(
+                format!("Accepted @{handle}'s T{task}; its work is already in the shared folder."),
+                effects,
+            ));
+        };
+        match self.settings.merge_policy {
+            MergePolicy::LeadMerges => {
+                Ok(MergeDecision::Now(self.job(&handle, task, branch, squash)))
+            }
+            MergePolicy::AskHuman => {
+                self.merges.push(MergeRequest {
+                    handle,
+                    task,
+                    squash,
+                    requested_at: now,
+                });
+                self.updated_at = now;
+                Ok(MergeDecision::AwaitingHuman)
+            }
+        }
+    }
+
+    fn job(&self, handle: &str, task: u32, branch: String, squash: bool) -> MergeJob {
+        let title = self
+            .board
+            .get(task)
+            .map(|task| task.title.clone())
+            .unwrap_or_default();
+        MergeJob {
+            handle: handle.to_string(),
+            task,
+            branch,
+            squash,
+            message: format!("T{task}: {title} (@{handle})"),
+        }
+    }
+
+    /// The human approves a waiting merge: the job to run.
+    pub fn approve_merge(&self, handle: &str) -> Option<MergeJob> {
+        let request = self.merges.iter().find(|merge| merge.handle == handle)?;
+        let branch = self.agent(handle)?.branch.clone()?;
+        Some(self.job(handle, request.task, branch, request.squash))
+    }
+
+    /// The human declines a waiting merge; the lead is told.
+    pub fn decline_merge(&mut self, handle: &str, now: i64) -> Vec<SwarmEffect> {
+        let Some(index) = self.merges.iter().position(|merge| merge.handle == handle) else {
+            return Vec::new();
+        };
+        let request = self.merges.remove(index);
+        self.tell_lead(
+            &format!(
+                "The human declined merging @{handle}'s T{}. Ask them why in your reply, or send \
+                 @{handle} changes with worker_request_changes.",
+                request.task
+            ),
+            MessageKind::Note,
+            now,
+        )
+    }
+
+    /// Records how a merge went. `tell_lead` is set when the lead isn't
+    /// waiting on the result (the human approved it).
+    pub fn finish_merge(
+        &mut self,
+        job: &MergeJob,
+        result: &MergeResult,
+        tell_lead: bool,
+        now: i64,
+    ) -> (String, Vec<SwarmEffect>) {
+        self.merges.retain(|merge| merge.handle != job.handle);
+        let mut effects = Vec::new();
+        let text = match result {
+            MergeResult::Merged(_) | MergeResult::UpToDate => {
+                let how = match result {
+                    MergeResult::Merged(hash) => format!("as {hash}"),
+                    _ => "(it had no new commits)".into(),
+                };
+                self.accept(&job.handle, job.task, now);
+                effects.push(SwarmEffect::StopWorker(job.handle.clone()));
+                effects.push(SwarmEffect::Board { added: Vec::new() });
+                effects.push(SwarmEffect::Agents);
+                self.promote_queued(&mut effects);
+                let integration = self
+                    .integration
+                    .as_ref()
+                    .map(|integration| integration.branch.clone())
+                    .unwrap_or_else(|| "your branch".into());
+                format!(
+                    "Merged @{}'s T{} into {integration} {how}.",
+                    job.handle, job.task
+                )
+            }
+            MergeResult::Conflicts(files) => format!(
+                "Merging @{}'s T{} stopped on conflicts in {}, so it was undone. Ask @{} to merge \
+                 the integration branch into its branch and resolve them (worker_request_changes).",
+                job.handle,
+                job.task,
+                files.join(", "),
+                job.handle
+            ),
+            MergeResult::Failed(error) => {
+                format!("Merging @{}'s T{} failed: {error}", job.handle, job.task)
+            }
+        };
+        if tell_lead {
+            effects.extend(self.tell_lead(&text, MessageKind::Note, now));
+        }
+        (text, effects)
+    }
+
+    /// A task in review is accepted: done, and its worker is finished.
+    fn accept(&mut self, handle: &str, task: u32, now: i64) {
+        let _ = self.board.approve(task, now);
+        if let Some(worker) = self.agent_mut(handle) {
+            worker.phase = AgentPhase::Merged;
+            worker.summary = None;
+        }
+        self.guard.note_progress();
+        self.updated_at = now;
+    }
+
+    fn tell_lead(&mut self, body: &str, kind: MessageKind, now: i64) -> Vec<SwarmEffect> {
+        let Some(lead) = self.lead().map(|lead| lead.handle.clone()) else {
+            return Vec::new();
+        };
+        self.mail.post(
+            super::HELM,
+            Recipient::Agent(lead.clone()),
+            vec![lead.clone()],
+            body,
+            kind,
+            now,
+        );
+        vec![SwarmEffect::Mail(vec![lead])]
+    }
+
+    /// A worker finished its task: the lead hears about it.
+    pub(crate) fn report_completion(
+        &mut self,
+        handle: &str,
+        task: u32,
+        summary: &str,
+        now: i64,
+    ) -> Vec<SwarmEffect> {
+        let title = self
+            .board
+            .get(task)
+            .map(|task| task.title.clone())
+            .unwrap_or_default();
+        self.idle_reported.insert(handle.to_string());
+        self.tell_lead(
+            &format!(
+                "@{handle} finished T{task} · {title}. Its summary:\n{summary}\n\nReview it with \
+                 worker_diff, then worker_merge, or worker_request_changes."
+            ),
+            MessageKind::Completion,
+            now,
+        )
+    }
+
+    /// A worker's turn ended without finishing its task: the lead hears
+    /// about it once, with what the worker last said.
+    pub fn worker_went_idle(
+        &mut self,
+        handle: &str,
+        last_words: Option<&str>,
+        now: i64,
+    ) -> Vec<SwarmEffect> {
+        let Some(worker) = self.agent(handle) else {
+            return Vec::new();
+        };
+        if worker.role != SwarmRole::Worker
+            || worker.phase != AgentPhase::Active
+            || self.state != SwarmState::Running
+            || self.idle_reported.contains(handle)
+            || self.mail.pending_count(handle) > 0
+        {
+            return Vec::new();
+        }
+        let Some(task) = self
+            .board
+            .current_task(handle)
+            .map(|task| (task.number, task.title.clone()))
+        else {
+            return Vec::new();
+        };
+        self.idle_reported.insert(handle.to_string());
+        let said = last_words
+            .map(|words| {
+                let clipped: String = words.chars().take(1200).collect();
+                format!(" Its last message:\n{clipped}")
+            })
+            .unwrap_or_default();
+        self.tell_lead(
+            &format!(
+                "@{handle} stopped without finishing T{} · {}.{said}\n\nReply with \
+                 worker_request_changes to keep it going, or worker_stop.",
+                task.0, task.1
+            ),
+            MessageKind::Idle,
+            now,
+        )
+    }
+
+    /// A worker is working again; a later stop is news.
+    pub fn worker_busy(&mut self, handle: &str) {
+        self.idle_reported.remove(handle);
+    }
+
+    /// A worker's agent crashed or couldn't start.
+    pub fn worker_failed(&mut self, handle: &str, error: &str, now: i64) -> Vec<SwarmEffect> {
+        let Some(worker) = self.agent(handle) else {
+            return Vec::new();
+        };
+        if worker.role != SwarmRole::Worker
+            || worker.phase != AgentPhase::Active
+            || self.idle_reported.contains(handle)
+        {
+            return Vec::new();
+        }
+        self.idle_reported.insert(handle.to_string());
+        let clipped: String = error.chars().take(2000).collect();
+        self.tell_lead(
+            &format!(
+                "@{handle}'s agent failed:\n{clipped}\n\nworker_request_changes restarts it; \
+                 worker_stop puts its task back on the board."
+            ),
+            MessageKind::Failed,
+            now,
+        )
+    }
+
+    /// The lead declares the swarm done.
+    pub fn finish(
+        &mut self,
+        lead: &str,
+        summary: &str,
+        now: i64,
+    ) -> Result<(Value, Vec<SwarmEffect>), String> {
+        let unmerged: Vec<String> = self
+            .workers()
+            .filter(|worker| matches!(worker.phase, AgentPhase::Active | AgentPhase::Queued))
+            .map(|worker| format!("@{}", worker.handle))
+            .collect();
+        if !unmerged.is_empty() {
+            return Err(format!(
+                "{} still running. Merge or stop them first.",
+                unmerged.join(", ")
+            ));
+        }
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err("Say briefly what the swarm did.".into());
+        }
+        let (_, mut effects) = self.send(
+            lead,
+            Recipient::Human,
+            &format!("The swarm is done.\n\n{summary}"),
+            MessageKind::Completion,
+            now,
+        )?;
+        self.state = SwarmState::Finished;
+        self.finish_summary = Some(summary.to_string());
+        for agent in &mut self.agents {
+            agent.summary = None;
+        }
+        self.updated_at = now;
+        effects.push(SwarmEffect::Agents);
+        Ok((
+            json!({ "finished": true, "note": "The human reviews the integration branch and merges it." }),
+            effects,
+        ))
+    }
+
+    /// The instructions a lead gets.
+    pub(crate) fn lead_briefing(&self, handle: &str) -> String {
+        let mut text = format!(
+            "You are {handle}, the lead of a Helm swarm.\n\nGoal:\n{}\n\n",
+            self.goal.trim()
+        );
+        text.push_str(&format!(
+            "How the swarm works:\n\
+             - You plan and coordinate; workers do the work. Break the goal into tasks with \
+             task_create (small, independent, with deps where order matters), then start a worker \
+             for each ready task with worker_spawn. At most {} workers run at once; more queue.\n\
+             - Each worker gets its own git worktree and branch from yours, and its task as its \
+             brief. Put what it needs to know in the brief.\n\
+             - Helm tells you when a worker finishes (its task goes to review), stops without \
+             finishing, or fails; those messages start your next turn. You don't need to poll.\n\
+             - Review finished work with worker_diff. Then worker_merge it into your branch, or \
+             send it back with worker_request_changes.{}\n\
+             - worker_status shows every worker; worker_stop puts a worker's task back on the board.\n\
+             - When every task is merged, call swarm_finish with a summary for the human.\n\
+             - Write to the human with message_send to \"human\" when you need a decision.",
+            self.settings.max_workers,
+            match self.settings.merge_policy {
+                MergePolicy::AskHuman => " The human approves each merge; Helm tells you when it's done.",
+                MergePolicy::LeadMerges => "",
+            }
+        ));
+        if let Some(integration) = &self.integration {
+            text.push_str(&format!(
+                "\n\nYour worktree is {} on branch {}. Workers' branches merge into it.",
+                integration.worktree.display(),
+                integration.branch
+            ));
+        }
+        text
+    }
+
+    /// The prompt that starts an orchestrated swarm's lead.
+    pub(crate) fn lead_kickoff(&self) -> String {
+        "Start the swarm: plan the goal as tasks on the board with task_create, then start \
+         workers for the ready ones with worker_spawn."
+            .into()
+    }
+
+    /// Requests the human can act on, oldest first.
+    pub fn pending_merges(&self) -> Vec<&MergeRequest> {
+        self.merges.iter().collect()
+    }
+
+    /// Whether the human has something to look at in this swarm.
+    pub fn needs_human(&self) -> usize {
+        self.merges.len() + self.mail.pending_count(HUMAN)
+    }
+}

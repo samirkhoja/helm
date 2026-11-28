@@ -1,0 +1,1559 @@
+//! The thread view: transcript, plan, and composer for one `ThreadModel`.
+
+use std::collections::{HashMap, HashSet};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use helm_core::{
+    ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
+    PermissionOutcome, PlanStatus, StopReason, ToolCall, ToolContent, ToolStatus, TurnOrigin,
+};
+
+use crate::app_state::AppState;
+use crate::items::{self, display_path, icon};
+use crate::login_terminal::login_label;
+use crate::theme::palette;
+use crate::thread::{ThreadModel, ThreadModelEvent};
+
+/// A cached Markdown document and how much of the item's text it has seen.
+struct MarkdownCache {
+    state: Entity<TextViewState>,
+    synced_len: usize,
+}
+
+pub struct ThreadView {
+    thread: Entity<ThreadModel>,
+    scroller: Entity<MessageScrollerState>,
+    composer: Entity<TextareaState>,
+    /// The text length at which the composer first stacked; see
+    /// `composer_stacks`.
+    stacked_from: Option<usize>,
+    /// Whether the composer was last drawn with its controls underneath.
+    stacked: bool,
+    /// The composer's placeholder as last set.
+    placeholder: String,
+    markdown: HashMap<usize, MarkdownCache>,
+    /// Items whose default expansion the user toggled.
+    toggled: HashSet<usize>,
+    /// The sign-in card's API key field, once opened.
+    api_key: Entity<InputState>,
+    entering_key: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ThreadView {
+    pub fn new(thread: Entity<ThreadModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let count = thread.read(cx).transcript.len();
+        let scroller = cx.new(|cx| MessageScrollerState::new(count, cx));
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 10)
+                .submit_on_enter(true)
+        });
+        let api_key = items::api_key_input(window, cx);
+
+        let subscriptions = vec![
+            cx.subscribe_in(&composer, window, Self::on_composer_event),
+            cx.subscribe(
+                &thread,
+                |this, _, event: &ThreadModelEvent, cx| match event {
+                    ThreadModelEvent::Transcript => this.sync_transcript(cx),
+                    ThreadModelEvent::Status => cx.notify(),
+                    ThreadModelEvent::LoginRequested(_) => {}
+                },
+            ),
+        ];
+
+        Self {
+            thread,
+            scroller,
+            composer,
+            stacked_from: None,
+            stacked: false,
+            placeholder: String::new(),
+            markdown: HashMap::new(),
+            toggled: HashSet::new(),
+            api_key,
+            entering_key: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn thread(&self) -> &Entity<ThreadModel> {
+        &self.thread
+    }
+
+    /// Puts `text` in the composer (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(text.replace("\\n", "\n"), window, cx);
+            composer.focus(window, cx);
+        });
+        cx.on_next_frame(window, |_, _, cx| cx.notify());
+    }
+
+    pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    fn on_composer_event(
+        &mut self,
+        _: &Entity<TextareaState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { shift: false, .. } => self.submit(window, cx),
+            // The text box lays out its new text in this frame; look at
+            // how it wrapped in the next one.
+            // The text box lays out its new text in this frame; once it has,
+            // redraw if the controls should move above or below the text.
+            InputEvent::Change => cx.on_next_frame(window, |this, _, cx| {
+                if this.composer_stacks(cx) != this.stacked {
+                    cx.notify();
+                }
+            }),
+            _ => {}
+        }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.composer
+            .update(cx, |composer, cx| composer.set_value("", window, cx));
+        self.thread
+            .update(cx, |thread, cx| thread.send_prompt(text, cx));
+        self.scroller
+            .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.thread.update(cx, |thread, cx| thread.cancel(cx));
+    }
+
+    /// Brings the virtual list and cached Markdown in line with the transcript.
+    fn sync_transcript(&mut self, cx: &mut Context<Self>) {
+        let len = self.thread.read(cx).transcript.len();
+        // The transcript was replaced (a new thread changed its agent): the
+        // cached Markdown belongs to items that are gone.
+        if len < self.scroller.read(cx).item_count() {
+            self.markdown.clear();
+        }
+        let thread = self.thread.read(cx);
+        let mut grown: Vec<(usize, String)> = Vec::new();
+        for (&index, cache) in &self.markdown {
+            if let Some(text) = item_markdown(thread.transcript.item(index))
+                && text.len() > cache.synced_len
+            {
+                grown.push((index, text[cache.synced_len..].to_string()));
+            }
+        }
+
+        let mut remeasure = Vec::new();
+        for (index, delta) in grown {
+            if let Some(cache) = self.markdown.get_mut(&index) {
+                cache.synced_len += delta.len();
+                cache
+                    .state
+                    .update(cx, |state, cx| state.push_str(&delta, cx));
+                remeasure.push(index);
+            }
+        }
+
+        self.scroller.update(cx, |scroller, cx| {
+            let count = scroller.item_count();
+            if len > count {
+                scroller.append(len - count, cx);
+            } else if len < count {
+                scroller.reset(len, cx);
+            }
+            // Cards change height when tools update or permissions resolve.
+            let start = count.saturating_sub(4);
+            if start < len.min(count) {
+                scroller.remeasure_items(start..len.min(count), cx);
+            }
+            for index in remeasure {
+                if index < len {
+                    scroller.remeasure_items(index..index + 1, cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn markdown_state(
+        &mut self,
+        index: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        if let Some(cache) = self.markdown.get(&index) {
+            return cache.state.clone();
+        }
+        let state = cx.new(|cx| TextViewState::markdown(text, cx).selectable(true));
+        self.markdown.insert(
+            index,
+            MarkdownCache {
+                state: state.clone(),
+                synced_len: text.len(),
+            },
+        );
+        state
+    }
+
+    fn is_expanded(&self, index: usize, default: bool) -> bool {
+        default != self.toggled.contains(&index)
+    }
+
+    fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.toggled.remove(&index) {
+            self.toggled.insert(index);
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.remeasure_items(index..index + 1, cx)
+        });
+        cx.notify();
+    }
+
+    fn render_item(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(item) = self.thread.read(cx).transcript.item(index).cloned() else {
+            return div().into_any_element();
+        };
+        let body = match item {
+            Item::User { text, origin, .. } => self.render_user(text, origin, cx),
+            Item::Agent { text, .. } => {
+                let state = self.markdown_state(index, &text, cx);
+                div()
+                    .w_full()
+                    .text_sm()
+                    .text_color(palette::text())
+                    .child(TextView::new(&state))
+                    .into_any_element()
+            }
+            Item::Thought { text, done, .. } => self.render_thought(index, text, done, cx),
+            Item::Tool(call) => self.render_tool(index, call, window, cx),
+            Item::Permission { request, outcome } => self.render_permission(request, outcome, cx),
+            Item::TurnEnd {
+                stop_reason,
+                error,
+                duration_ms,
+                usage,
+                ..
+            } => render_turn_end(index, stop_reason, error, duration_ms, usage),
+            Item::Notice { severity, text } => {
+                let color = match severity {
+                    NoticeSeverity::Error => palette::danger(),
+                    NoticeSeverity::Warning => palette::attention(),
+                    NoticeSeverity::Info => palette::running(),
+                };
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(color.opacity(0.4))
+                    .bg(color.opacity(0.06))
+                    .text_sm()
+                    .child(TextView::markdown(
+                        SharedString::from(format!("notice-{index}")),
+                        text,
+                    ))
+                    .into_any_element()
+            }
+        };
+        // Keep the transcript at a readable measure, centered in wide windows.
+        h_flex()
+            .w_full()
+            .justify_center()
+            .px_6()
+            .py_1()
+            .child(div().w_full().max_w(px(780.)).child(body))
+            .into_any_element()
+    }
+
+    fn render_user(
+        &mut self,
+        text: String,
+        origin: TurnOrigin,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match origin {
+            TurnOrigin::Messages => {
+                if let Some(messages) = helm_core::swarm::parse_delivery(&text) {
+                    return render_incoming(messages);
+                }
+            }
+            TurnOrigin::System => return render_from_helm(text),
+            TurnOrigin::User => {}
+        }
+        let label = match origin {
+            TurnOrigin::Messages => Some("Incoming messages"),
+            _ => None,
+        };
+        h_flex()
+            .w_full()
+            .justify_end()
+            .pt_2()
+            .child(
+                v_flex()
+                    .max_w(px(620.))
+                    .gap_1()
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded_xl()
+                    .bg(palette::selected())
+                    .text_sm()
+                    .text_color(palette::text())
+                    .when_some(label, |el, label| {
+                        el.child(div().text_xs().text_color(palette::muted()).child(label))
+                    })
+                    .child(text),
+            )
+            .into_any_element()
+    }
+
+    fn render_thought(
+        &mut self,
+        index: usize,
+        text: String,
+        done: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.is_expanded(index, false);
+        let state = expanded.then(|| self.markdown_state(index, &text, cx));
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("thought-{index}")))
+                    .gap_1()
+                    .text_size(px(12.5))
+                    .text_color(palette::subtle())
+                    .hover(|style| style.text_color(palette::muted()))
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(index, cx)),
+                    )
+                    .when(!done, |row| row.child(Spinner::new().with_size(px(12.))))
+                    .child(if done { "Thought" } else { "Thinking" })
+                    .child(
+                        icon(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .with_size(px(14.)),
+                    ),
+            )
+            .when_some(state, |el, state| {
+                el.child(
+                    div()
+                        .ml(px(2.))
+                        .pl_3()
+                        .border_l_1()
+                        .border_color(palette::hairline())
+                        .text_xs()
+                        .text_color(palette::muted())
+                        .child(TextView::new(&state)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_tool(
+        &mut self,
+        index: usize,
+        call: ToolCall,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let root = self.thread.read(cx).root.clone();
+        let has_diff = call
+            .content
+            .iter()
+            .any(|content| matches!(content, ToolContent::Diff { .. }));
+        let expanded = self.is_expanded(index, has_diff || call.status == ToolStatus::Failed);
+        let has_body = !call.content.is_empty() || call.raw_input.is_some();
+
+        let status_icon = match call.status {
+            ToolStatus::InProgress => Spinner::new().with_size(px(14.)).into_any_element(),
+            ToolStatus::Failed => icon(IconName::CircleX)
+                .with_size(px(14.))
+                .text_color(palette::danger())
+                .into_any_element(),
+            _ => icon(items::tool_icon(call.kind))
+                .with_size(px(14.))
+                .text_color(palette::subtle())
+                .into_any_element(),
+        };
+        // Only states worth noticing get a word; a finished call says nothing.
+        let status_word = match call.status {
+            ToolStatus::Failed | ToolStatus::Cancelled | ToolStatus::Pending => {
+                Some(items::tool_status_chip(call.status))
+            }
+            _ => None,
+        };
+        let header = h_flex()
+            .id(SharedString::from(format!("tool-{index}")))
+            .group("tool-row")
+            .w_full()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_sm()
+            .when(has_body, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.bg(palette::hover()))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(index, cx)),
+                    )
+            })
+            .child(status_icon)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(palette::muted())
+                    .child(call.title.clone()),
+            )
+            .children(call.locations.first().map(|location| {
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(palette::subtle())
+                    .child(match location.line {
+                        Some(line) => format!("{}:{line}", display_path(&location.path, &root)),
+                        None => display_path(&location.path, &root),
+                    })
+            }))
+            .children(status_word)
+            .child(div().flex_1())
+            .when(has_body, |el| {
+                el.child(
+                    div()
+                        .when(!expanded, |chevron| {
+                            chevron
+                                .invisible()
+                                .group_hover("tool-row", |style| style.visible())
+                        })
+                        .child(
+                            icon(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .with_size(px(14.))
+                            .text_color(palette::subtle()),
+                        ),
+                )
+            });
+
+        let mut body: Vec<AnyElement> = Vec::new();
+        if expanded {
+            for (content_index, content) in call.content.iter().enumerate() {
+                body.push(match content {
+                    ToolContent::Text { text } => div()
+                        .text_xs()
+                        .text_color(palette::muted())
+                        .child(TextView::markdown(
+                            SharedString::from(format!("tool-{index}-{content_index}")),
+                            text.clone(),
+                        ))
+                        .into_any_element(),
+                    ToolContent::Diff {
+                        path,
+                        old_text,
+                        new_text,
+                    } => items::diff_block(
+                        &display_path(path, &root),
+                        old_text.as_deref(),
+                        new_text,
+                        cx,
+                    )
+                    .into_any_element(),
+                    ToolContent::Terminal { terminal_id } => items::mono_block(
+                        format!("Command output is in the agent's terminal ({terminal_id})."),
+                        cx,
+                    )
+                    .into_any_element(),
+                    ToolContent::Other { summary } => {
+                        items::mono_block(summary.clone(), cx).into_any_element()
+                    }
+                });
+            }
+            if call.content.is_empty()
+                && let Some(input) = &call.raw_input
+            {
+                let pretty = serde_json::to_string_pretty(input).unwrap_or_default();
+                body.push(items::mono_block(truncate(&pretty, 4000), cx).into_any_element());
+            }
+        }
+
+        v_flex()
+            .w_full()
+            .child(header)
+            .when(!body.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .ml(px(15.))
+                        .mt_1()
+                        .pl_3()
+                        .gap_2()
+                        .border_l_1()
+                        .border_color(palette::hairline())
+                        .children(body),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_permission(
+        &mut self,
+        request: helm_core::PermissionRequest,
+        outcome: Option<PermissionOutcome>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let request_id = request.request_id;
+        if let Some(PermissionOutcome::Selected {
+            automatic: true, ..
+        }) = &outcome
+        {
+            return h_flex()
+                .w_full()
+                .gap_2()
+                .px_2()
+                .py_0p5()
+                .text_xs()
+                .text_color(palette::subtle())
+                .child(
+                    icon(IconName::ShieldCheck)
+                        .with_size(px(14.))
+                        .text_color(palette::success()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette::muted())
+                        .child(request.title.clone()),
+                )
+                .child("· allowed by the swarm's policy")
+                .into_any_element();
+        }
+        let resolved = outcome.as_ref().map(|outcome| match outcome {
+            PermissionOutcome::Selected {
+                option_id, kind, ..
+            } => {
+                let name = request
+                    .options
+                    .iter()
+                    .find(|option| &option.id == option_id)
+                    .map(|option| option.name.clone())
+                    .unwrap_or_else(|| option_id.clone());
+                (
+                    name,
+                    if kind.is_allow() {
+                        palette::success()
+                    } else {
+                        palette::danger()
+                    },
+                )
+            }
+            PermissionOutcome::Cancelled => ("Cancelled".to_string(), palette::subtle()),
+        });
+
+        // Answered: one quiet line saying what was decided.
+        if let Some((label, color)) = resolved {
+            let allowed = matches!(
+                &outcome,
+                Some(PermissionOutcome::Selected { kind, .. }) if kind.is_allow()
+            );
+            return h_flex()
+                .w_full()
+                .gap_2()
+                .px_2()
+                .py_0p5()
+                .text_xs()
+                .text_color(palette::subtle())
+                .child(
+                    icon(if allowed {
+                        IconName::ShieldCheck
+                    } else {
+                        IconName::ShieldAlert
+                    })
+                    .with_size(px(14.))
+                    .text_color(color),
+                )
+                .child(div().flex_shrink_0().text_color(color).child(label))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette::muted())
+                        .child(request.title.clone()),
+                )
+                .into_any_element();
+        }
+
+        let buttons = request.options.iter().map(|option| {
+            let option_id = option.id.clone();
+            let button = Button::new(SharedString::from(format!(
+                "perm-{request_id}-{}",
+                option.id
+            )))
+            .label(option.name.clone());
+            let button = match option.kind {
+                PermissionKind::AllowOnce => button.primary(),
+                PermissionKind::AllowAlways => button.outline(),
+                _ => button.ghost(),
+            };
+            button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let option_id = option_id.clone();
+                this.thread.update(cx, |thread, cx| {
+                    thread.respond_permission(request_id, Some(option_id), cx)
+                });
+            }))
+        });
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .px_3()
+            .py_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette::attention().opacity(0.5))
+            .bg(palette::attention().opacity(0.06))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child(icon(IconName::ShieldAlert).text_color(palette::attention()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(palette::text())
+                            .child(request.title.clone()),
+                    ),
+            )
+            .child(h_flex().gap_2().flex_wrap().children(buttons))
+            .into_any_element()
+    }
+
+    /// Every way to sign in to the agent, without leaving Helm: the
+    /// agent's own methods, its login command in Helm's sign-in terminal,
+    /// or an API key kept in the Keychain.
+    /// While the thread's agent downloads: what, and that it's a one-off.
+    /// It goes once the download is done.
+    fn render_installing(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let what = self.thread.read(cx).installing()?.to_string();
+        Some(
+            h_flex()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette::hairline())
+                .bg(palette::panel())
+                .text_sm()
+                .child(Spinner::new().with_size(px(14.)).color(palette::running()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(palette::text())
+                        .child(format!("Installing {what}")),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette::subtle())
+                        .child("Downloaded once and checked against the registry's checksum"),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_sign_in(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread = self.thread.read(cx);
+        if !thread.needs_sign_in() {
+            return None;
+        }
+        let harness = thread.harness.clone();
+        let options = thread.sign_in_options(cx);
+
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        let mut first = true;
+        let mut style = |button: Button| {
+            if std::mem::take(&mut first) {
+                button.primary()
+            } else {
+                button.outline()
+            }
+        };
+        for method in options.agent {
+            let method_id = method.id.clone();
+            buttons.push(
+                style(
+                    Button::new(SharedString::from(format!("sign-in-{}", method.id)))
+                        .label(method.name.clone())
+                        .when_some(method.description.clone(), |button, description| {
+                            button.tooltip(description)
+                        }),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let method_id = method_id.clone();
+                    this.thread
+                        .update(cx, |thread, cx| thread.authenticate(method_id, cx));
+                }))
+                .into_any_element(),
+            );
+        }
+        for method in options.terminal {
+            let id = SharedString::from(format!("sign-in-terminal-{}", method.id));
+            let label = method.name.clone();
+            buttons.push(
+                style(
+                    Button::new(id)
+                        .label(label)
+                        .icon(Icon::new(IconName::Terminal)),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let method = method.clone();
+                    this.thread
+                        .update(cx, |thread, cx| thread.open_login(Some(method), cx));
+                }))
+                .into_any_element(),
+            );
+        }
+        if let Some(command) = &options.login {
+            buttons.push(
+                style(
+                    Button::new("sign-in-login")
+                        .label(login_label(command))
+                        .icon(Icon::new(IconName::Terminal)),
+                )
+                .tooltip(format!("Runs `{}` here, in Helm", command.join(" ")))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.thread
+                        .update(cx, |thread, cx| thread.open_login(None, cx));
+                }))
+                .into_any_element(),
+            );
+        }
+        if options.api_key.is_some() && !self.entering_key {
+            buttons.push(
+                style(Button::new("sign-in-key").label("Use an API key"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.entering_key = true;
+                        this.api_key.update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        buttons.push(
+            Button::new("sign-in-retry")
+                .label("Try again")
+                .ghost()
+                .tooltip("Signed in some other way? Start the agent again")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.thread
+                        .update(cx, |thread, cx| thread.retry_after_sign_in(cx));
+                }))
+                .into_any_element(),
+        );
+
+        let key_row = options
+            .api_key
+            .filter(|_| self.entering_key)
+            .map(|variable| {
+                let shown = variable.clone();
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(items::framed_field(&self.api_key))
+                            .child(
+                                Button::new("sign-in-key-save")
+                                    .label("Save and sign in")
+                                    .primary()
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            let key = this.api_key.read(cx).value().to_string();
+                                            if key.trim().is_empty() {
+                                                return;
+                                            }
+                                            this.api_key.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            this.entering_key = false;
+                                            let variable = variable.clone();
+                                            this.thread.update(cx, |thread, cx| {
+                                                thread.use_api_key(variable, key, cx)
+                                            });
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(palette::subtle()).child(format!(
+                        "Saved in your Keychain and given to {} as {shown}.",
+                        harness.name
+                    )))
+            });
+
+        Some(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_2p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette::attention().opacity(0.5))
+                .bg(palette::attention().opacity(0.06))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(palette::text())
+                        .child(icon(IconName::CircleUser).text_color(palette::attention()))
+                        .child(format!("{} needs you to sign in.", harness.name)),
+                )
+                .when_some(
+                    options.login.as_ref().and(harness.login_note.clone()),
+                    |card, note| {
+                        card.child(div().text_xs().text_color(palette::muted()).child(note))
+                    },
+                )
+                .child(h_flex().gap_2().flex_wrap().children(buttons))
+                .children(key_row)
+                .into_any_element(),
+        )
+    }
+
+    fn render_plan(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let plan = &self.thread.read(cx).transcript.plan;
+        if plan.is_empty() {
+            return None;
+        }
+        let done = plan
+            .iter()
+            .filter(|entry| entry.status == PlanStatus::Completed)
+            .count();
+        Some(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(palette::hairline())
+                .bg(palette::panel())
+                .text_xs()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_color(palette::muted())
+                        .child(icon(IconName::ListChecks))
+                        .child(format!("Plan · {done}/{}", plan.len())),
+                )
+                .children(plan.iter().map(|entry| {
+                    let (marker, color) = match entry.status {
+                        PlanStatus::Completed => ("✓", palette::success()),
+                        PlanStatus::InProgress => ("•", palette::running()),
+                        PlanStatus::Pending => ("○", palette::subtle()),
+                    };
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(12.)).text_color(color).child(marker))
+                        .child(
+                            div()
+                                .text_color(if entry.status == PlanStatus::Completed {
+                                    palette::subtle()
+                                } else {
+                                    palette::text()
+                                })
+                                .child(entry.content.clone()),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Whether the composer stacks: the text on top at full width and the
+    /// controls in a row underneath. It stacks once the text wraps beside
+    /// the controls (or has a line break) and stays stacked until the text
+    /// is shorter than when it first wrapped.
+    fn composer_stacks(&mut self, cx: &App) -> bool {
+        let composer = self.composer.read(cx);
+        let text = composer.value();
+        let len = text.len();
+        if text.contains('\n') {
+            return true;
+        }
+        if let Some(from) = self.stacked_from {
+            if len >= from {
+                return true;
+            }
+            self.stacked_from = None;
+            return false;
+        }
+        let rows = composer
+            .line_height()
+            .filter(|height| *height > px(0.))
+            .map(|height| (composer.content_height_f64() / f64::from(f32::from(height))).round())
+            .unwrap_or(1.);
+        if rows > 1. && len > 0 {
+            self.stacked_from = Some(len);
+            return true;
+        }
+        false
+    }
+
+    fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let stacked = self.composer_stacks(cx);
+        self.stacked = stacked;
+        let thread = self.thread.read(cx);
+        let busy = thread.status.is_busy();
+        let draft = thread.is_new();
+        let queued = thread.queued_count();
+        let context = thread.transcript.usage.clone();
+        let agent = thread.harness.name.clone();
+        let placeholder = if draft {
+            format!("What should {agent} do?")
+        } else if busy {
+            "Queue a follow-up…".to_string()
+        } else {
+            format!("Ask {agent} to…")
+        };
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder.clone();
+            self.composer.update(cx, |composer, cx| {
+                composer.set_placeholder(placeholder, window, cx)
+            });
+        }
+        let empty = self.composer.read(cx).value().trim().is_empty();
+        let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let agent_control = self.render_agent_control(draft, cx);
+
+        let mut controls: Vec<AnyElement> = Vec::new();
+        if queued > 0 {
+            controls.push(
+                div()
+                    .h(px(22.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .bg(palette::running().opacity(0.14))
+                    .text_xs()
+                    .text_color(palette::running())
+                    .child(format!("{queued} queued"))
+                    .into_any_element(),
+            );
+        }
+        controls.extend(self.render_settings_controls(cx));
+        controls.extend(context.and_then(|usage| render_context_ring(&usage)));
+        controls.push(if busy {
+            Button::new("stop")
+                .icon(Icon::new(IconName::Square))
+                .primary()
+                .tooltip("Stop (⌘.)")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
+                .into_any_element()
+        } else {
+            Button::new("send")
+                .icon(Icon::new(IconName::ArrowUp))
+                .primary()
+                .disabled(empty)
+                .tooltip("Send (Enter)")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx)))
+                .into_any_element()
+        });
+        let controls = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .children(controls);
+        let field = div()
+            .min_w_0()
+            .text_size(px(14.))
+            .child(Textarea::new(&self.composer).appearance(false));
+
+        let frame = div()
+            .w_full()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(if focused {
+                palette::accent().opacity(0.55)
+            } else {
+                palette::hairline()
+            })
+            .bg(palette::panel_raised());
+        if stacked {
+            frame
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .pt(px(10.))
+                        .pl(px(12.))
+                        .pr(px(7.))
+                        .pb(px(7.))
+                        .child(field.w_full())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(agent_control)
+                                .child(div().flex_1())
+                                .child(controls),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            frame
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_h(px(48.))
+                        .items_center()
+                        .gap(px(10.))
+                        .pl(px(12.))
+                        .pr(px(7.))
+                        .py(px(7.))
+                        .child(agent_control)
+                        .child(field.flex_1())
+                        .child(controls),
+                )
+                .into_any_element()
+        }
+    }
+
+    /// The agent's tile, which picks the agent: on a new thread it shows the
+    /// agent's name too; on a thread with history, switching hands the
+    /// conversation to the new agent.
+    fn render_agent_control(&self, draft: bool, cx: &mut Context<Self>) -> AnyElement {
+        let thread = self.thread.read(cx);
+        let harness = thread.harness.clone();
+        let can_switch = thread.can_switch_agent();
+        let tile = items::agent_tile(
+            &harness.id,
+            &harness.name,
+            20.,
+            None,
+            palette::panel_raised(),
+        );
+        let entity = self.thread.clone();
+        let current = harness.id.clone();
+        let tooltip: SharedString = if draft {
+            "Choose the agent".into()
+        } else {
+            format!(
+                "{}. Switch agents; the new one carries on this thread",
+                harness.name
+            )
+            .into()
+        };
+        Button::new("agent-picker")
+            .ghost()
+            .tooltip(tooltip)
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .text_sm()
+                    .text_color(palette::text())
+                    .child(tile)
+                    .when(draft, |row| row.child(harness.name.clone()))
+                    .child(
+                        icon(IconName::ChevronDown)
+                            .with_size(px(14.))
+                            .text_color(palette::subtle()),
+                    ),
+            )
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
+                if !draft {
+                    menu = menu.label(if can_switch {
+                        "Switch agent: it picks up this thread"
+                    } else {
+                        "Stop the agent to switch"
+                    });
+                }
+                // Built when it opens, from the agents as they are then.
+                for harness in AppState::global(cx).harnesses() {
+                    let label = items::harness_label(harness, cx);
+                    let entity = entity.clone();
+                    let chosen = harness.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(harness.id == current)
+                            .disabled(!can_switch && harness.id != current)
+                            .on_click(move |_, _, cx| {
+                                let chosen = chosen.clone();
+                                entity.update(cx, |thread, cx| thread.set_harness(chosen, cx));
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// The model picker, then one menu for the agent's other settings
+    /// (effort, mode and so on).
+    fn render_settings_controls(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let thread = self.thread.read(cx);
+        let mut controls = Vec::new();
+        // The agent's options are on the way (it's starting, or Helm is
+        // learning what it offers).
+        if thread.config_loading(cx) {
+            let label = format!("Loading {}'s settings…", thread.harness.name);
+            controls.push(
+                div()
+                    .id("options-loading")
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                    .child(Spinner::new().with_size(px(14.)).color(palette::subtle()))
+                    .into_any_element(),
+            );
+        }
+        let mut options: Vec<&ConfigOption> = thread
+            .config(cx)
+            .iter()
+            .filter(|option| matches!(option.kind, ConfigKind::Select { .. }))
+            .collect();
+        options.sort_by_key(|option| match option.category {
+            Some(ConfigCategory::Model) => 0,
+            Some(ConfigCategory::ThoughtLevel) => 1,
+            Some(ConfigCategory::Mode) => 2,
+            _ => 3,
+        });
+        let (models, others): (Vec<&ConfigOption>, Vec<&ConfigOption>) = options
+            .into_iter()
+            .partition(|option| option.category == Some(ConfigCategory::Model));
+        for option in models {
+            let ConfigKind::Select { current, choices } = &option.kind else {
+                continue;
+            };
+            let entity = self.thread.clone();
+            let (option_id, current, choices) =
+                (option.id.clone(), current.clone(), choices.clone());
+            controls.push(
+                Button::new(SharedString::from(format!("config-{}", option.id)))
+                    .label(option.current_label())
+                    .tooltip(option.name.clone())
+                    .ghost()
+                    .small()
+                    .dropdown_caret(true)
+                    .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                        choice_items(menu, &entity, &option_id, &current, &choices)
+                    })
+                    .into_any_element(),
+            );
+        }
+        if !others.is_empty() {
+            let entity = self.thread.clone();
+            let summary = others
+                .iter()
+                .map(|option| format!("{}: {}", option.name, option.current_label()))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let others: Vec<ConfigOption> = others.into_iter().cloned().collect();
+            controls.push(
+                Button::new("agent-settings")
+                    .icon(Icon::new(IconName::SlidersHorizontal))
+                    .ghost()
+                    .small()
+                    .tooltip(summary)
+                    .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, window, cx| {
+                        for option in &others {
+                            let ConfigKind::Select { current, choices } = &option.kind else {
+                                continue;
+                            };
+                            let entity = entity.clone();
+                            let (option_id, current, choices) =
+                                (option.id.clone(), current.clone(), choices.clone());
+                            menu = menu.submenu(
+                                format!("{}: {}", option.name, option.current_label()),
+                                window,
+                                cx,
+                                move |menu, _, _| {
+                                    choice_items(menu, &entity, &option_id, &current, &choices)
+                                },
+                            );
+                        }
+                        menu
+                    })
+                    .into_any_element(),
+            );
+        }
+        controls
+    }
+
+    fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let thread = self.thread.read(cx);
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .px_8()
+            .text_center()
+            .child(
+                Icon::new(IconName::Sparkles)
+                    .size(px(28.))
+                    .text_color(palette::subtle()),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(palette::text())
+                    .child(format!("What should {} do?", thread.harness.name)),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(palette::muted())
+                    .child(format!("Working in {}", thread.root.display())),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for ThreadView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.thread.read(cx).transcript.is_empty();
+        let plan = self.render_plan(cx);
+        let installing = self.render_installing(cx);
+        let sign_in = self.render_sign_in(cx);
+        let composer = self.render_composer(window, cx);
+        let background = cx.theme().colors.background;
+
+        v_flex()
+            .size_full()
+            .bg(background)
+            .child(if empty {
+                self.render_empty(cx)
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        MessageScroller::new(
+                            "transcript",
+                            self.scroller.clone(),
+                            cx.processor(|this, index: usize, window, cx| {
+                                this.render_item(index, window, cx)
+                            }),
+                        )
+                        .with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))
+                        .size_full(),
+                    )
+                    .into_any_element()
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .px_6()
+                    .pb_4()
+                    .pt_2()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(780.))
+                            .gap_2()
+                            .children(plan)
+                            .children(installing)
+                            .children(sign_in)
+                            .child(composer),
+                    ),
+            )
+    }
+}
+
+fn render_turn_end(
+    index: usize,
+    stop_reason: StopReason,
+    error: Option<String>,
+    duration_ms: Option<u64>,
+    usage: Option<helm_core::TurnUsage>,
+) -> AnyElement {
+    let color = match stop_reason {
+        StopReason::EndTurn | StopReason::Cancelled => palette::subtle(),
+        StopReason::Error | StopReason::Refusal => palette::danger(),
+        _ => palette::attention(),
+    };
+    let duration =
+        duration_ms.map(|ms| items::duration_label(std::time::Duration::from_millis(ms)));
+    // A normal finish shows how long the turn took; anything else says why
+    // it stopped.
+    let label = if stop_reason == StopReason::EndTurn {
+        duration.map(|duration| format!("Worked for {duration}"))
+    } else {
+        let mut label = stop_reason.label().to_string();
+        if let Some(error) = error {
+            label.push_str(": ");
+            label.push_str(&error);
+        }
+        Some(match duration {
+            Some(duration) => format!("{label} · {duration}"),
+            None => label,
+        })
+    };
+    let Some(label) = label else {
+        return div().into_any_element();
+    };
+    let usage = usage.map(|usage| items::usage_label(&usage));
+    h_flex()
+        .id(SharedString::from(format!("turn-end-{index}")))
+        .pb_3()
+        .text_xs()
+        .text_color(color)
+        .child(label)
+        .when_some(usage, |row, usage| {
+            row.tooltip(move |window, cx| Tooltip::new(usage.clone()).build(window, cx))
+        })
+        .into_any_element()
+}
+
+/// A select option's choices as menu items, grouped when the agent groups them.
+fn choice_items(
+    mut menu: PopupMenu,
+    entity: &Entity<ThreadModel>,
+    option_id: &str,
+    current: &str,
+    choices: &[helm_core::ConfigChoice],
+) -> PopupMenu {
+    let mut last_group: Option<String> = None;
+    for choice in choices {
+        if choice.group != last_group {
+            if let Some(group) = &choice.group {
+                menu = menu.label(group.clone());
+            }
+            last_group = choice.group.clone();
+        }
+        let entity = entity.clone();
+        let option_id = option_id.to_string();
+        let value = choice.value.clone();
+        menu = menu.item(
+            PopupMenuItem::new(choice.name.clone())
+                .checked(choice.value == current)
+                .on_click(move |_, _, cx| {
+                    let (option_id, value) = (option_id.clone(), value.clone());
+                    entity.update(cx, |thread, cx| thread.set_config(option_id, value, cx));
+                }),
+        );
+    }
+    menu.max_h(px(420.)).scrollable(true)
+}
+
+/// How full the agent's context window is, when the agent reports it: a
+/// small ring, with the numbers on hover.
+fn render_context_ring(usage: &helm_core::Usage) -> Option<AnyElement> {
+    if usage.context_size == 0 {
+        return None;
+    }
+    let fraction = (usage.used_tokens as f32 / usage.context_size as f32).clamp(0.0, 1.0);
+    let color = if fraction >= 0.9 {
+        palette::danger()
+    } else if fraction >= 0.75 {
+        palette::attention()
+    } else {
+        palette::running()
+    };
+    let percent = (fraction * 100.0).round() as u32;
+    let mut detail = format!(
+        "{percent}% of context used · {} of {} tokens",
+        items::compact_tokens(usage.used_tokens),
+        items::compact_tokens(usage.context_size)
+    );
+    if let Some((amount, currency)) = &usage.cost {
+        detail.push_str(&format!(" · {amount:.2} {currency}"));
+    }
+    let track = palette::hairline().opacity(1.0).alpha(0.16);
+    Some(
+        div()
+            .id("context-ring")
+            .flex_shrink_0()
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let center = bounds.center();
+                        let radius = px(6.);
+                        let top = point(center.x, center.y - radius);
+                        let bottom = point(center.x, center.y + radius);
+                        let mut circle = PathBuilder::stroke(px(2.5));
+                        circle.move_to(top);
+                        circle.arc_to(point(radius, radius), px(0.), false, true, bottom);
+                        circle.arc_to(point(radius, radius), px(0.), false, true, top);
+                        if let Ok(path) = circle.build() {
+                            window.paint_path(path, track);
+                        }
+                        if fraction > 0.005 {
+                            let angle = fraction.min(0.999) * std::f32::consts::TAU;
+                            let end = point(
+                                center.x + radius * angle.sin(),
+                                center.y - radius * angle.cos(),
+                            );
+                            let mut arc = PathBuilder::stroke(px(2.5));
+                            arc.move_to(top);
+                            arc.arc_to(point(radius, radius), px(0.), fraction > 0.5, true, end);
+                            if let Ok(path) = arc.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    },
+                )
+                .size(px(16.)),
+            )
+            .into_any_element(),
+    )
+}
+
+/// The Markdown text an item renders through a cached `TextViewState`.
+fn item_markdown(item: Option<&Item>) -> Option<&str> {
+    match item? {
+        Item::Agent { text, .. } | Item::Thought { text, .. } => Some(text),
+        _ => None,
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// A turn the Mailroom started: the messages it delivered, as a card.
+fn render_incoming(messages: Vec<helm_core::swarm::IncomingMessage>) -> AnyElement {
+    use helm_core::swarm::{HELM, HUMAN, MessageKind};
+    let rows = messages.into_iter().map(|message| {
+        let from = match message.from.as_str() {
+            HUMAN => "You".to_string(),
+            HELM => "Helm".to_string(),
+            handle => format!("@{handle}"),
+        };
+        let note = message.kind != MessageKind::Message;
+        v_flex()
+            .gap_0p5()
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if note {
+                                palette::muted()
+                            } else {
+                                palette::text()
+                            })
+                            .child(from),
+                    )
+                    .when(note, |row| {
+                        row.child(
+                            div()
+                                .px_1p5()
+                                .rounded_md()
+                                .bg(palette::base())
+                                .text_color(palette::subtle())
+                                .child(message.kind.key()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(palette::text())
+                    .child(message.body),
+            )
+    });
+    v_flex()
+        .w_full()
+        .mt_2()
+        .gap_2()
+        .px_3()
+        .py_2p5()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette::accent().opacity(0.3))
+        .bg(palette::accent().opacity(0.05))
+        .child(
+            h_flex()
+                .gap_2()
+                .text_xs()
+                .text_color(palette::accent())
+                .child(icon(IconName::MessagesSquare))
+                .child("Incoming messages"),
+        )
+        .children(rows)
+        .into_any_element()
+}
+
+/// A prompt Helm sent on its own, such as a swarm's kickoff.
+fn render_from_helm(text: String) -> AnyElement {
+    v_flex()
+        .w_full()
+        .mt_2()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(palette::hairline())
+        .bg(palette::panel())
+        .child(
+            h_flex()
+                .gap_2()
+                .text_xs()
+                .text_color(palette::muted())
+                .child(icon(IconName::UsersRound).text_color(palette::accent()))
+                .child("From Helm"),
+        )
+        .child(div().text_sm().text_color(palette::muted()).child(text))
+        .into_any_element()
+}

@@ -1,0 +1,785 @@
+//! End-to-end tests of `helm-acp` against the scripted fake agent.
+
+use std::time::Duration;
+
+use helm_acp::{
+    AgentCommand, AgentLaunch, AgentOutput, McpServerSpec, SessionOrigin, SessionSetup, SignOut,
+    sign_out, start,
+};
+use helm_core::{ConfigKind, StopReason, ThreadEvent, Transcript};
+
+fn launch() -> AgentLaunch {
+    AgentLaunch {
+        program: env!("CARGO_BIN_EXE_fake-acp-agent").into(),
+        args: vec![],
+        env: std::env::vars().collect(),
+        cwd: std::env::temp_dir(),
+    }
+}
+
+/// Collects output until `stop` returns true, applying events to a transcript.
+async fn drive(
+    outputs: &async_channel::Receiver<AgentOutput>,
+    transcript: &mut Transcript,
+    mut on_permission: impl FnMut(helm_acp::PendingPermission),
+    mut stop: impl FnMut(&ThreadEvent) -> bool,
+) {
+    loop {
+        let output = outputs.recv().await.expect("agent output");
+        match output {
+            AgentOutput::Events(events) => {
+                for event in events {
+                    transcript.apply(&event);
+                    if stop(&event) {
+                        return;
+                    }
+                }
+            }
+            AgentOutput::Permission(pending) => on_permission(pending),
+            AgentOutput::Failed {
+                message,
+                stderr_tail,
+            } => panic!("agent failed: {message}\n{stderr_tail}"),
+            AgentOutput::Exited { code, stderr_tail } => {
+                panic!("agent exited early: {code:?}\n{stderr_tail}")
+            }
+            AgentOutput::NeedsAuth { methods, .. } => panic!("unexpected sign-in: {methods:?}"),
+            AgentOutput::Ready(_) | AgentOutput::SignedIn => {}
+        }
+    }
+}
+
+fn run<F: std::future::Future<Output = ()> + Send + 'static>(
+    driver: F,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || futures::executor::block_on(driver))
+}
+
+fn ready(outputs: &async_channel::Receiver<AgentOutput>) -> helm_acp::SessionReady {
+    match futures::executor::block_on(outputs.recv()).expect("ready") {
+        AgentOutput::Ready(ready) => ready,
+        other => panic!("expected ready, got {other:?}"),
+    }
+}
+
+fn turn_ended(event: &ThreadEvent) -> bool {
+    matches!(event, ThreadEvent::TurnEnded { .. })
+}
+
+#[test]
+fn streams_a_plain_reply() {
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+
+    let ready = ready(&outputs);
+    assert_eq!(ready.agent.name.as_deref(), Some("fake-acp-agent"));
+    assert_eq!(ready.config[0].id, "model");
+
+    handle.prompt(1, "plain hello there");
+    let mut transcript = Transcript::new();
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |_| panic!("no permission"),
+        turn_ended,
+    ));
+
+    assert_eq!(
+        transcript.last_agent_text(),
+        Some("You said: plain hello there")
+    );
+    handle.shutdown();
+    driver.join().unwrap();
+    assert!(matches!(
+        futures::executor::block_on(outputs.recv()),
+        Ok(AgentOutput::Exited { .. })
+    ));
+}
+
+#[test]
+fn permission_round_trip_applies_edit() {
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+
+    handle.prompt(1, "please edit the greeting");
+    let mut transcript = Transcript::new();
+    let mut seen_request = None;
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |pending| {
+            seen_request = Some(pending.request.clone());
+            pending.respond(Some("allow".into()));
+        },
+        turn_ended,
+    ));
+
+    let request = seen_request.expect("permission requested");
+    assert_eq!(request.title, "Edit hello.txt");
+    assert_eq!(request.options.len(), 3);
+    assert_eq!(transcript.plan.len(), 2);
+    assert!(
+        transcript
+            .last_agent_text()
+            .unwrap()
+            .contains("greets Helm")
+    );
+    let tool = transcript
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            helm_core::Item::Tool(call) => Some(call),
+            _ => None,
+        })
+        .expect("tool call");
+    assert_eq!(tool.status, helm_core::ToolStatus::Completed);
+    assert!(matches!(
+        tool.content[0],
+        helm_core::ToolContent::Diff { .. }
+    ));
+
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn dropped_permission_counts_as_rejection() {
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+
+    handle.prompt(1, "please edit");
+    let mut transcript = Transcript::new();
+    futures::executor::block_on(drive(&outputs, &mut transcript, drop, turn_ended));
+    assert!(
+        transcript
+            .last_agent_text()
+            .unwrap()
+            .contains("left the file alone")
+    );
+
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn cancel_stops_a_running_turn() {
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+
+    handle.prompt(1, "slow please");
+    let mut transcript = Transcript::new();
+    let mut cancelled = false;
+    let mut stop_reason = None;
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |_| {},
+        |event| {
+            if !cancelled && matches!(event, ThreadEvent::AgentMessageChunk { .. }) {
+                cancelled = true;
+                handle.cancel();
+            }
+            if let ThreadEvent::TurnEnded {
+                stop_reason: reason,
+                ..
+            } = event
+            {
+                stop_reason = Some(reason.clone());
+                return true;
+            }
+            false
+        },
+    ));
+    assert_eq!(stop_reason, Some(StopReason::Cancelled));
+
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn config_option_changes_round_trip() {
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+
+    handle.send(helm_acp::AgentCommand::SetConfig {
+        option_id: "model".into(),
+        value: "smart".into(),
+    });
+    let mut transcript = Transcript::new();
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |_| {},
+        |event| matches!(event, ThreadEvent::ConfigOptions { .. }),
+    ));
+    let ConfigKind::Select { current, .. } = &transcript.config[0].kind else {
+        panic!("select option");
+    };
+    assert_eq!(current, "smart");
+
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn crash_mid_turn_reports_exit() {
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+
+    handle.prompt(1, "crash now");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "no exit reported");
+        match futures::executor::block_on(outputs.recv()) {
+            Ok(AgentOutput::Exited { .. } | AgentOutput::Failed { .. }) => break,
+            Ok(_) => continue,
+            Err(_) => panic!("channel closed without exit"),
+        }
+    }
+    driver.join().unwrap();
+}
+
+fn launch_with(env: &[(&str, &str)]) -> AgentLaunch {
+    let mut launch = launch();
+    launch
+        .env
+        .extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    launch
+}
+
+/// Reads outputs up to `Ready`, failing if any events arrive first.
+fn ready_without_events(outputs: &async_channel::Receiver<AgentOutput>) -> helm_acp::SessionReady {
+    match futures::executor::block_on(outputs.recv()).expect("output") {
+        AgentOutput::Ready(ready) => ready,
+        AgentOutput::Events(events) => panic!("replayed events leaked: {events:?}"),
+        other => panic!("unexpected output before ready: {other:?}"),
+    }
+}
+
+#[test]
+fn resume_uses_session_load_and_hides_the_replay() {
+    let (handle, outputs, driver) = start(
+        launch(),
+        Some("fake-session-1".into()),
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    let ready = ready_without_events(&outputs);
+    assert_eq!(ready.origin, SessionOrigin::Loaded);
+    assert_eq!(ready.session_id, "fake-session-1");
+    let ConfigKind::Select { current, .. } = &ready.config[0].kind else {
+        panic!("select option");
+    };
+    assert_eq!(current, "smart");
+
+    // The session keeps working after the load.
+    handle.prompt(2, "plain after resume");
+    let mut transcript = Transcript::new();
+    futures::executor::block_on(drive(&outputs, &mut transcript, |_| {}, turn_ended));
+    assert_eq!(
+        transcript.last_agent_text(),
+        Some("You said: plain after resume")
+    );
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn resume_prefers_session_resume_when_offered() {
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_RESUME", "1")]),
+        Some("fake-session-1".into()),
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    let ready = ready_without_events(&outputs);
+    assert_eq!(ready.origin, SessionOrigin::Resumed);
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn resume_falls_back_to_a_new_session() {
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_NO_LOAD", "1")]),
+        Some("fake-session-1".into()),
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    let ready = ready_without_events(&outputs);
+    assert_eq!(ready.origin, SessionOrigin::New);
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn sign_in_is_requested_and_then_the_session_starts() {
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_AUTH", "1")]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+
+    let methods = match futures::executor::block_on(outputs.recv()).expect("output") {
+        AgentOutput::NeedsAuth { methods, error } => {
+            assert!(error.is_none());
+            methods
+        }
+        other => panic!("expected a sign-in request, got {other:?}"),
+    };
+    assert_eq!(methods.len(), 1);
+    assert_eq!(methods[0].id, "fake-login");
+    assert!(!methods[0].in_terminal);
+
+    // A wrong method is reported and asked again.
+    handle.send(AgentCommand::Authenticate {
+        method_id: "nope".into(),
+    });
+    match futures::executor::block_on(outputs.recv()).expect("output") {
+        AgentOutput::NeedsAuth { error, .. } => assert!(error.is_some()),
+        other => panic!("expected a retry, got {other:?}"),
+    }
+
+    // A prompt sent while signing in waits for the session.
+    handle.prompt(1, "plain queued while signing in");
+    handle.send(AgentCommand::Authenticate {
+        method_id: "fake-login".into(),
+    });
+    match futures::executor::block_on(outputs.recv()).expect("output") {
+        AgentOutput::Ready(ready) => assert_eq!(ready.origin, SessionOrigin::New),
+        other => panic!("expected ready, got {other:?}"),
+    }
+    let mut transcript = Transcript::new();
+    futures::executor::block_on(drive(&outputs, &mut transcript, |_| {}, turn_ended));
+    assert_eq!(
+        transcript.last_agent_text(),
+        Some("You said: plain queued while signing in")
+    );
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn session_setup_reaches_the_agent() {
+    let setup = SessionSetup {
+        mcp_servers: vec![McpServerSpec {
+            name: "helm".into(),
+            command: "/bin/false".into(),
+            args: vec![],
+            env: vec![],
+        }],
+        system_prompt: Some("You are ada.\nMore lines.".into()),
+        ..SessionSetup::default()
+    };
+    for (supported, expected) in [
+        (true, "mcp: helm; system prompt: You are ada."),
+        (false, "mcp: helm; system prompt: none"),
+    ] {
+        let env: &[(&str, &str)] = if supported {
+            &[("FAKE_ACP_SYSTEM_PROMPT", "1")]
+        } else {
+            &[]
+        };
+        let (handle, outputs, driver) =
+            start(launch_with(env), None, setup.clone()).expect("spawn fake agent");
+        let driver = run(driver);
+        assert_eq!(ready(&outputs).system_prompt_applied, supported);
+        handle.prompt(1, "show setup");
+        let mut transcript = Transcript::new();
+        futures::executor::block_on(drive(&outputs, &mut transcript, |_| {}, turn_ended));
+        assert_eq!(transcript.last_agent_text(), Some(expected));
+        handle.shutdown();
+        driver.join().unwrap();
+    }
+}
+
+#[test]
+fn api_key_sign_in_reads_the_key_from_the_environment() {
+    // Without a key, the method is offered but refused.
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_AUTH", "key"), ("OPENAI_API_KEY", "")]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    let methods = match futures::executor::block_on(outputs.recv()).unwrap() {
+        AgentOutput::NeedsAuth { methods, .. } => methods,
+        other => panic!("expected a sign-in request, got {other:?}"),
+    };
+    assert_eq!(methods[0].id, "api-key");
+    assert_eq!(methods[0].api_key_provider.as_deref(), Some("openai"));
+    handle.send(AgentCommand::Authenticate {
+        method_id: "api-key".into(),
+    });
+    assert!(matches!(
+        futures::executor::block_on(outputs.recv()).unwrap(),
+        AgentOutput::NeedsAuth { error: Some(_), .. }
+    ));
+    handle.shutdown();
+    driver.join().unwrap();
+
+    // With a key in its environment, the same method signs in.
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_AUTH", "key"), ("OPENAI_API_KEY", "sk-test")]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    assert!(matches!(
+        futures::executor::block_on(outputs.recv()).unwrap(),
+        AgentOutput::NeedsAuth { .. }
+    ));
+    handle.send(AgentCommand::Authenticate {
+        method_id: "api-key".into(),
+    });
+    assert_eq!(ready(&outputs).agent.auth_methods[0].id, "api-key");
+    handle.shutdown();
+    driver.join().unwrap();
+
+    // A key the user saved in Helm is used without asking.
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_AUTH", "key"), ("OPENAI_API_KEY", "sk-test")]),
+        None,
+        SessionSetup {
+            api_keys: vec!["OPENAI_API_KEY".into()],
+            ..SessionSetup::default()
+        },
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    assert_eq!(ready(&outputs).agent.auth_methods[0].id, "api-key");
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn a_turn_can_end_needing_sign_in_without_any_method() {
+    let place = tempfile_dir();
+    let marker = place.join("signed-in");
+    let mode = format!("file:{}", marker.display());
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_AUTH", mode.as_str())]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    let ready = ready(&outputs);
+    assert!(
+        ready.agent.auth_methods.is_empty(),
+        "like Claude Code: no ACP sign-in method"
+    );
+    handle.prompt(1, "plain hello");
+    let mut transcript = Transcript::new();
+    let mut stop = None;
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |_| {},
+        |event| {
+            if let ThreadEvent::TurnEnded { stop_reason, .. } = event {
+                stop = Some(stop_reason.clone());
+                true
+            } else {
+                false
+            }
+        },
+    ));
+    assert_eq!(stop, Some(StopReason::AuthRequired));
+    // The client hears that sign-in is needed, with no way to do it over ACP.
+    match futures::executor::block_on(outputs.recv()).unwrap() {
+        AgentOutput::NeedsAuth { methods, error } => {
+            assert!(methods.is_empty() && error.is_none());
+        }
+        other => panic!("expected a sign-in request, got {other:?}"),
+    }
+
+    // Once the user signs in outside the session, the next prompt works.
+    std::fs::write(&marker, "").unwrap();
+    handle.prompt(2, "plain again");
+    futures::executor::block_on(drive(&outputs, &mut transcript, |_| {}, turn_ended));
+    assert_eq!(transcript.last_agent_text(), Some("You said: plain again"));
+    handle.shutdown();
+    driver.join().unwrap();
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[test]
+fn sign_out_asks_the_agent_to_log_out() {
+    let place = tempfile_dir();
+    let marker = place.join("signed-in");
+    std::fs::write(&marker, "").unwrap();
+    let mode = format!("file:{}", marker.display());
+    let env = [("FAKE_ACP_AUTH", mode.as_str()), ("FAKE_ACP_LOGOUT", "1")];
+
+    // A session says the agent can sign out.
+    let (handle, outputs, driver) =
+        start(launch_with(&env), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    assert!(ready(&outputs).agent.can_sign_out);
+    handle.shutdown();
+    driver.join().unwrap();
+
+    let signed_out =
+        futures::executor::block_on(sign_out(launch_with(&env)).expect("spawn fake agent"));
+    assert_eq!(signed_out, Ok(SignOut::Done));
+    assert!(!marker.exists(), "the agent forgot the sign-in");
+
+    // The next session needs sign-in again.
+    let (handle, outputs, driver) =
+        start(launch_with(&env), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+    handle.prompt(1, "plain hello");
+    let mut transcript = Transcript::new();
+    let mut stop = None;
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |_| {},
+        |event| {
+            if let ThreadEvent::TurnEnded { stop_reason, .. } = event {
+                stop = Some(stop_reason.clone());
+                true
+            } else {
+                false
+            }
+        },
+    ));
+    assert_eq!(stop, Some(StopReason::AuthRequired));
+    handle.shutdown();
+    driver.join().unwrap();
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[test]
+fn sign_out_needs_an_agent_that_offers_it() {
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    assert!(!ready(&outputs).agent.can_sign_out);
+    handle.shutdown();
+    driver.join().unwrap();
+
+    let signed_out = futures::executor::block_on(sign_out(launch()).expect("spawn fake agent"));
+    assert_eq!(signed_out, Ok(SignOut::Unsupported));
+}
+
+fn tempfile_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "helm-acp-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+mod swarm {
+    use std::sync::{Arc, Mutex};
+
+    use helm_core::swarm::{
+        Swarm, SwarmAgent, SwarmKind, SwarmRole, TaskStatus, ToolReply, delivery_prompt,
+    };
+    use helm_core::{ProjectId, ThreadId};
+    use helm_mcp::{Backend, Caller, Hub};
+    use serde_json::Value;
+
+    use super::*;
+
+    struct SwarmBackend(Mutex<Swarm>);
+
+    impl Backend for SwarmBackend {
+        fn call(&self, caller: &Caller, tool: &str, arguments: Value) -> ToolReply {
+            self.0
+                .lock()
+                .unwrap()
+                .call_tool(&caller.handle, tool, &arguments, 0)
+                .0
+        }
+    }
+
+    fn setup_for(hub: &Hub, swarm: &Swarm, handle: &str) -> SessionSetup {
+        let agent = swarm.agent(handle).unwrap();
+        let token = hub
+            .register(Caller {
+                swarm: swarm.id,
+                thread: agent.thread,
+                handle: handle.into(),
+                role: agent.role,
+            })
+            .unwrap();
+        SessionSetup {
+            mcp_servers: vec![McpServerSpec {
+                name: "helm".into(),
+                command: env!("CARGO_BIN_EXE_test-mcp-bridge").into(),
+                args: vec![],
+                env: vec![
+                    (helm_mcp::SOCKET_ENV.into(), hub.socket().into()),
+                    (helm_mcp::TOKEN_ENV.into(), token),
+                ],
+            }],
+            system_prompt: Some(swarm.briefing(handle)),
+            ..SessionSetup::default()
+        }
+    }
+
+    /// Runs one turn of a fake agent in the swarm, allowing every request.
+    fn turn(setup: SessionSetup, prompt: String) -> Transcript {
+        let (handle, outputs, driver) = start(launch(), None, setup).expect("spawn fake agent");
+        let driver = run(driver);
+        ready(&outputs);
+        handle.prompt(1, prompt);
+        let mut transcript = Transcript::new();
+        futures::executor::block_on(drive(
+            &outputs,
+            &mut transcript,
+            |pending| pending.respond(Some("allow".into())),
+            turn_ended,
+        ));
+        handle.shutdown();
+        driver.join().unwrap();
+        transcript
+    }
+
+    #[test]
+    fn fake_agents_work_a_board_through_the_real_bridge() {
+        let mut swarm = Swarm::new(
+            ProjectId::new(),
+            SwarmKind::Mesh,
+            "Parser",
+            "Write a parser",
+            0,
+        );
+        for handle in ["ada", "bo"] {
+            swarm
+                .add_agent(SwarmAgent {
+                    handle: handle.into(),
+                    role: SwarmRole::Peer,
+                    thread: ThreadId::new(),
+                    harness: "fake".into(),
+                    summary: None,
+                    worktree: None,
+                    branch: None,
+                    phase: Default::default(),
+                    brief: None,
+                })
+                .unwrap();
+        }
+        let backend = Arc::new(SwarmBackend(Mutex::new(swarm.clone())));
+        let hub = Hub::start(backend.clone()).unwrap();
+
+        let ada = turn(setup_for(&hub, &swarm, "ada"), swarm.kickoff());
+        assert!(
+            ada.last_agent_text().unwrap().contains("parser is done"),
+            "{:?}",
+            ada.last_agent_text()
+        );
+        {
+            let swarm = backend.0.lock().unwrap();
+            assert_eq!(swarm.board.tasks.len(), 3);
+            assert_eq!(swarm.board.tasks[0].status, TaskStatus::Done);
+            assert_eq!(swarm.board.tasks[0].owner.as_deref(), Some("ada"));
+            assert_eq!(
+                swarm.mail.pending_count("bo"),
+                1,
+                "ada's broadcast waits for bo"
+            );
+        }
+
+        // Helm tells idle bo what's ready and delivers its mail in one turn.
+        let prompt = {
+            let mut swarm = backend.0.lock().unwrap();
+            swarm.nudge_idle(&["bo".to_string()], 1);
+            let mail = swarm.mail.take_for("bo");
+            assert_eq!(mail.len(), 2);
+            delivery_prompt(&mail)
+        };
+        let bo = turn(setup_for(&hub, &swarm, "bo"), prompt);
+        assert_eq!(bo.last_agent_text(), Some("T2 is done."));
+        let swarm = backend.0.lock().unwrap();
+        assert_eq!(swarm.board.get(2).unwrap().status, TaskStatus::Done);
+        assert_eq!(swarm.board.get(2).unwrap().owner.as_deref(), Some("bo"));
+        // bo set a status line while working; finishing the task cleared it.
+        assert_eq!(swarm.agent("bo").unwrap().summary, None);
+        assert_eq!(
+            swarm.board.get(2).unwrap().summary.as_deref(),
+            Some("Finished T2; tests pass.")
+        );
+        hub.shutdown();
+    }
+
+    #[test]
+    fn a_fake_lead_plans_and_a_fake_worker_hands_in_its_task() {
+        use helm_core::swarm::{AgentPhase, MessageKind};
+        let mut swarm = Swarm::new(
+            ProjectId::new(),
+            SwarmKind::Orchestrated,
+            "Parser",
+            "Write a parser and document it",
+            0,
+        );
+        swarm
+            .add_agent(SwarmAgent {
+                handle: "ada".into(),
+                role: SwarmRole::Lead,
+                thread: ThreadId::new(),
+                harness: "fake".into(),
+                summary: None,
+                worktree: None,
+                branch: None,
+                phase: AgentPhase::Active,
+                brief: None,
+            })
+            .unwrap();
+        let backend = Arc::new(SwarmBackend(Mutex::new(swarm.clone())));
+        let hub = Hub::start(backend.clone()).unwrap();
+
+        let lead = turn(setup_for(&hub, &swarm, "ada"), swarm.kickoff());
+        assert_eq!(
+            lead.last_agent_text(),
+            Some("Two workers are on it. I'll review each as it finishes.")
+        );
+        let (brief, current) = {
+            let swarm = backend.0.lock().unwrap();
+            assert_eq!(swarm.board.tasks.len(), 2);
+            let workers: Vec<&str> = swarm
+                .workers()
+                .map(|worker| worker.handle.as_str())
+                .collect();
+            assert_eq!(workers, vec!["bo", "cy"]);
+            assert_eq!(swarm.board.get(1).unwrap().owner.as_deref(), Some("bo"));
+            (swarm.worker_brief("bo").unwrap(), swarm.clone())
+        };
+
+        let worker = turn(setup_for(&hub, &current, "bo"), brief);
+        assert_eq!(worker.last_agent_text(), Some("T1 is ready for review."));
+        let swarm = backend.0.lock().unwrap();
+        assert_eq!(swarm.board.get(1).unwrap().status, TaskStatus::Review);
+        let report = &swarm.mail.pending_for("ada")[0];
+        assert_eq!(report.kind, MessageKind::Completion);
+        assert!(report.body.contains("@bo finished T1"));
+        hub.shutdown();
+    }
+}

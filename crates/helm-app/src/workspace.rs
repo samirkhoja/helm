@@ -1,0 +1,4228 @@
+//! The main window: sidebar of projects and threads, the active thread, and
+//! the rail with everything that needs you.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_flex, v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use helm_core::swarm::{DEFAULT_HANDLES, Swarm, SwarmAgent, SwarmKind, SwarmRole, SwarmState};
+use helm_core::{ConfigKind, PermissionKind, PermissionRequest, ProjectId, SwarmId, ThreadId};
+use helm_store::{ProjectRecord, Store, ThreadRecord, now_ms};
+
+use crate::actions::{
+    CloseThread, Dismiss, FocusComposer, NewSwarm, NewThread, NextThread, OpenPalette, OpenProject,
+    OpenSettings, PreviousThread, StopTurn, ToggleRail, ToggleSidebar,
+};
+use crate::app_state::AppState;
+use crate::changes::ChangesPanel;
+use crate::command_palette::{Palette, PaletteAction, PaletteEvent, PaletteTarget, PaletteThread};
+use crate::files::{FilePreview, FilesEvent, FilesPanel};
+use crate::harness_settings::{HarnessSettings, SettingsEvent};
+use crate::items::{self, icon};
+use crate::login_terminal::{LoginEvent, LoginRequest, LoginTerminal, login_label};
+use crate::simulator;
+use crate::swarm_view::mcp_chip;
+use crate::swarm_view::{
+    SwarmPanel, SwarmPanelEvent, SwarmPlan, SwarmSheet, SwarmSheetEvent, SwarmTab, swarm_agent_look,
+};
+use crate::swarms::{self, Membership, Swarms, SwarmsGlobal};
+use crate::terminal::TerminalView;
+use crate::theme::palette;
+use crate::thread::{ThreadModel, ThreadModelEvent, ThreadStatus};
+use crate::thread_view::ThreadView;
+
+/// How often relative times ("2m") and waiting ages refresh.
+const CLOCK_TICK: Duration = Duration::from_secs(30);
+/// The sidebar's width, which the toolbar's left part matches.
+const SIDEBAR_WIDTH: f32 = 264.;
+/// The side rail's width until it is dragged, and the narrowest it goes.
+const RAIL_WIDTH: f32 = 336.;
+const RAIL_MIN_WIDTH: f32 = 280.;
+/// Room the thread keeps when the rail is dragged wider.
+const CENTER_MIN_WIDTH: f32 = 560.;
+const RAIL_WIDTH_SETTING: &str = "layout.rail_width";
+/// How long a folder's branch, once looked up, is taken as current.
+const BRANCH_FRESH: Duration = Duration::from_secs(5);
+
+struct Project {
+    id: ProjectId,
+    name: SharedString,
+    root: PathBuf,
+    threads: Vec<Entity<ThreadModel>>,
+    /// Archived threads, most recently archived first.
+    archived: Vec<ArchivedThread>,
+    /// The Archived list is open.
+    show_archived: bool,
+    collapsed: bool,
+    created_at: i64,
+}
+
+/// A thread in a project's Archived list.
+struct ArchivedThread {
+    record: ThreadRecord,
+    title: SharedString,
+    harness: SharedString,
+    archived_at: i64,
+}
+
+impl ArchivedThread {
+    fn new(record: ThreadRecord, archived_at: i64, cx: &App) -> Self {
+        let title = record
+            .title
+            .clone()
+            .unwrap_or_else(|| "New thread".into())
+            .into();
+        let harness = AppState::global(cx)
+            .harness_or_unknown(&record.harness_id)
+            .name
+            .into();
+        Self {
+            record,
+            title,
+            harness,
+            archived_at,
+        }
+    }
+}
+
+impl Project {
+    fn record(&self) -> ProjectRecord {
+        ProjectRecord {
+            id: self.id,
+            name: self.name.to_string(),
+            root: self.root.clone(),
+            collapsed: self.collapsed,
+            created_at: self.created_at,
+            last_opened_at: now_ms(),
+        }
+    }
+}
+
+/// A swarm as the sidebar shows it.
+struct SidebarSwarm {
+    id: SwarmId,
+    title: SharedString,
+    state: SwarmState,
+    counts: helm_core::swarm::BoardCounts,
+    needs_you: usize,
+    agents: Vec<ThreadId>,
+}
+
+/// What a running thread is doing now: its latest tool call still under way.
+fn thread_activity(thread: &ThreadModel) -> Option<String> {
+    let transcript = &thread.transcript;
+    for item in transcript.items().iter().rev() {
+        match item {
+            helm_core::Item::Tool(call)
+                if matches!(
+                    call.status,
+                    helm_core::ToolStatus::InProgress | helm_core::ToolStatus::Pending
+                ) =>
+            {
+                return Some(call.title.clone());
+            }
+            helm_core::Item::User { .. } | helm_core::Item::TurnEnd { .. } => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A permission request waiting for the human, in any thread.
+struct PendingAsk {
+    thread: Entity<ThreadModel>,
+    thread_id: ThreadId,
+    thread_title: SharedString,
+    harness: String,
+    request: PermissionRequest,
+    since: Instant,
+}
+
+pub struct Workspace {
+    projects: Vec<Project>,
+    views: HashMap<ThreadId, Entity<ThreadView>>,
+    active: Option<ThreadId>,
+    sidebar_open: bool,
+    /// What each folder (a project's root or a worktree) keeps.
+    folders: HashMap<PathBuf, Folder>,
+    rail_open: bool,
+    /// The rail's width as last dragged; kept between runs.
+    rail_width: Pixels,
+    /// The "Waiting on you" tab, which belongs to no folder: whether it's
+    /// open, and whether it's the one showing.
+    waiting_tab: bool,
+    waiting_selected: bool,
+    /// The command palette, while open.
+    palette: Option<Entity<Palette>>,
+    /// The Agents settings page, shown in place of the thread while open.
+    settings: Option<Entity<HarnessSettings>>,
+    /// The sign-in terminal, while open.
+    login: Option<Entity<LoginTerminal>>,
+    /// The swarm coordinator.
+    swarms: Entity<Swarms>,
+    /// The New swarm sheet, while open.
+    swarm_sheet: Option<Entity<SwarmSheet>>,
+    swarm_panels: HashMap<SwarmId, Entity<SwarmPanel>>,
+    collapsed_swarms: HashSet<SwarmId>,
+    focus_handle: FocusHandle,
+    _clock: Task<()>,
+    _subscriptions: Vec<Subscription>,
+    /// The title bar's spinner (its own view, so it doesn't redraw the window).
+    busy_spinner: Entity<items::BusySpinner>,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let clock = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CLOCK_TICK).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        let swarms = cx.new(Swarms::new);
+        cx.set_global(SwarmsGlobal(swarms.clone()));
+        let watch_swarms = cx.observe(&swarms, |_, _, cx| cx.notify());
+        let archived = cx.subscribe_in(
+            &swarms,
+            window,
+            |this, _, event: &swarms::SwarmArchived, window, cx| {
+                this.swarm_archived(event.swarm, &event.threads, window, cx)
+            },
+        );
+        let workers = cx.subscribe_in(
+            &swarms,
+            window,
+            |this, _, event: &swarms::WorkerWanted, window, cx| {
+                this.spawn_worker_thread(event.swarm, event.handle.clone(), window, cx)
+            },
+        );
+        let mut workspace = Self {
+            projects: Vec::new(),
+            views: HashMap::new(),
+            active: None,
+            sidebar_open: true,
+            folders: HashMap::new(),
+            rail_open: false,
+            rail_width: px(saved_rail_width(cx)),
+            waiting_tab: false,
+            waiting_selected: false,
+            palette: None,
+            busy_spinner: cx.new(|_| items::BusySpinner::new(palette::running())),
+            settings: None,
+            login: None,
+            swarms,
+            swarm_sheet: None,
+            swarm_panels: HashMap::new(),
+            collapsed_swarms: HashSet::new(),
+            focus_handle: cx.focus_handle(),
+            _clock: clock,
+            _subscriptions: vec![watch_swarms, workers, archived],
+        };
+        workspace.restore(window, cx);
+
+        // Open the project Helm was started in, at its latest thread; else the
+        // latest thread anywhere.
+        let initial = initial_project().map(|root| workspace.add_project(root, cx));
+        let latest = match initial {
+            Some(project) => workspace
+                .projects
+                .iter()
+                .find(|p| p.id == project)
+                .and_then(|p| p.threads.first().cloned()),
+            None => workspace
+                .projects
+                .iter()
+                .flat_map(|p| p.threads.iter())
+                .max_by_key(|thread| thread.read(cx).last_activity)
+                .cloned(),
+        };
+        match (latest, initial) {
+            (Some(thread), _) => {
+                let id = thread.read(cx).id;
+                workspace.activate(id, window, cx);
+            }
+            (None, Some(project)) => workspace.new_thread_in(project, window, cx),
+            (None, None) => {}
+        }
+        workspace
+    }
+
+    /// Rebuilds projects and threads saved in earlier runs.
+    fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = AppState::global(cx).store().cloned() else {
+            return;
+        };
+        import_legacy_projects(&store);
+        let (projects, threads) = match (store.load_projects(), store.load_threads()) {
+            (Ok(projects), Ok(threads)) => (projects, threads),
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::error!("{error:#}; starting without saved threads");
+                return;
+            }
+        };
+        for record in projects {
+            self.projects.push(Project {
+                id: record.id,
+                name: record.name.into(),
+                root: record.root,
+                threads: Vec::new(),
+                archived: Vec::new(),
+                show_archived: false,
+                collapsed: record.collapsed,
+                created_at: record.created_at,
+            });
+        }
+        for record in threads {
+            let Some(project) = self.projects.iter_mut().find(|p| p.id == record.project_id) else {
+                continue;
+            };
+            let harness = AppState::global(cx).harness_or_unknown(&record.harness_id);
+            let name = project.name.clone();
+            let thread = cx.new(|_| ThreadModel::restored(record, name, harness));
+            project.threads.push(thread);
+        }
+        match store.load_archived_threads() {
+            Ok(archived) => {
+                for (record, archived_at) in archived {
+                    let archived = ArchivedThread::new(record, archived_at, cx);
+                    if let Some(project) = self
+                        .projects
+                        .iter_mut()
+                        .find(|p| p.id == archived.record.project_id)
+                    {
+                        project.archived.push(archived);
+                    }
+                }
+            }
+            Err(error) => tracing::error!("{error:#}; starting without archived threads"),
+        }
+        match store.load_swarms() {
+            Ok(saved) => self
+                .swarms
+                .update(cx, |swarms, cx| swarms.restore(saved, cx)),
+            Err(error) => tracing::error!("{error:#}; starting without saved swarms"),
+        }
+        let threads: Vec<_> = self
+            .projects
+            .iter()
+            .flat_map(|project| project.threads.clone())
+            .collect();
+        for thread in threads {
+            let membership = self
+                .swarms
+                .update(cx, |swarms, cx| swarms.attach_thread(&thread, cx));
+            if membership.is_some() {
+                thread.update(cx, |thread, _| thread.membership = membership);
+            }
+            self.track(&thread, window, cx);
+        }
+    }
+
+    fn add_project(&mut self, root: PathBuf, cx: &App) -> ProjectId {
+        if let Some(project) = self.projects.iter().find(|project| project.root == root) {
+            return project.id;
+        }
+        let project = Project {
+            id: ProjectId::new(),
+            name: project_name(&root).into(),
+            root,
+            threads: Vec::new(),
+            archived: Vec::new(),
+            show_archived: false,
+            collapsed: false,
+            created_at: now_ms(),
+        };
+        let id = project.id;
+        self.save_project(&project, cx);
+        self.projects.push(project);
+        id
+    }
+
+    fn save_project(&self, project: &Project, cx: &App) {
+        if let Some(store) = AppState::global(cx).store() {
+            store.save_project(project.record());
+        }
+    }
+
+    fn track(&mut self, thread: &Entity<ThreadModel>, window: &mut Window, cx: &mut Context<Self>) {
+        self._subscriptions.push(cx.subscribe_in(
+            thread,
+            window,
+            |this, thread, event: &ThreadModelEvent, window, cx| {
+                if let ThreadModelEvent::LoginRequested(request) = event {
+                    this.open_login(request.clone(), window, cx);
+                    return;
+                }
+                // Work finished in the thread you're looking at is already read.
+                if this.active == Some(thread.read(cx).id) && thread.read(cx).unread {
+                    thread.update(cx, |thread, cx| thread.mark_read(cx));
+                }
+                // The agent may have changed files; update its folder's Changes.
+                if matches!(event, ThreadModelEvent::Status)
+                    && thread.read(cx).status == ThreadStatus::Idle
+                    && let Some(panel) = this
+                        .folders
+                        .get(&thread.read(cx).root)
+                        .and_then(|folder| folder.changes.as_ref())
+                {
+                    panel.update(cx, |panel, cx| panel.refresh(cx));
+                }
+                cx.notify();
+            },
+        ));
+    }
+
+    fn thread(&self, id: ThreadId, cx: &App) -> Option<Entity<ThreadModel>> {
+        self.projects
+            .iter()
+            .flat_map(|project| project.threads.iter())
+            .find(|thread| thread.read(cx).id == id)
+            .cloned()
+    }
+
+    fn active_project(&self, cx: &App) -> Option<ProjectId> {
+        let active = self.active?;
+        self.projects
+            .iter()
+            .find(|project| {
+                project
+                    .threads
+                    .iter()
+                    .any(|thread| thread.read(cx).id == active)
+            })
+            .map(|project| project.id)
+    }
+
+    fn active_thread(&self, cx: &App) -> Option<Entity<ThreadModel>> {
+        let view = self.active.and_then(|id| self.views.get(&id))?;
+        Some(view.read(cx).thread().clone())
+    }
+
+    fn new_thread_in(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) else {
+            return;
+        };
+        if project.collapsed {
+            project.collapsed = false;
+            let record = project.record();
+            if let Some(store) = AppState::global(cx).store() {
+                store.save_project(record);
+            }
+        }
+        // A new thread nobody has written in yet is reused, rather than
+        // making another empty one.
+        if let Some(unused) = project
+            .threads
+            .iter()
+            .find(|thread| thread.read(cx).is_new())
+        {
+            let id = unused.read(cx).id;
+            self.activate(id, window, cx);
+            return;
+        }
+        let harness = AppState::global(cx).default_harness();
+        let (name, root) = (project.name.clone(), project.root.clone());
+        let thread = cx.new(|_| ThreadModel::new(project_id, name, root, harness));
+        let id = thread.read(cx).id;
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            project.threads.insert(0, thread.clone());
+        }
+        self.track(&thread, window, cx);
+        self.activate(id, window, cx);
+    }
+
+    fn toggle_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            self.close_settings(window, cx);
+            return;
+        }
+        let settings = cx.new(|cx| HarnessSettings::new(window, cx));
+        self._subscriptions.push(cx.subscribe_in(
+            &settings,
+            window,
+            |this, _, event: &SettingsEvent, window, cx| match event {
+                SettingsEvent::Close => this.close_settings(window, cx),
+                SettingsEvent::Login(request) => this.open_login(request.clone(), window, cx),
+                SettingsEvent::KeySaved(harness) => this.retry_sign_ins(harness, cx),
+                SettingsEvent::SignedOut(harness) => this.stop_signed_out(harness, cx),
+            },
+        ));
+        self.settings = Some(settings);
+        cx.notify();
+    }
+
+    fn open_login(&mut self, request: LoginRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal = cx.new(|cx| LoginTerminal::new(request, window, cx));
+        self._subscriptions.push(cx.subscribe_in(
+            &terminal,
+            window,
+            |this, terminal, event: &LoginEvent, window, cx| match event {
+                LoginEvent::Closed => {
+                    let harness = terminal.read(cx).request.harness.clone();
+                    this.login = None;
+                    this.retry_sign_ins(&harness, cx);
+                    if let Some(view) = this.active.and_then(|id| this.views.get(&id)) {
+                        view.update(cx, |view, cx| view.focus_composer(window, cx));
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        self.login = Some(terminal);
+        cx.notify();
+    }
+
+    /// The user may have signed in to `harness`: threads waiting on it retry.
+    fn retry_sign_ins(&mut self, harness: &str, cx: &mut Context<Self>) {
+        let waiting: Vec<Entity<ThreadModel>> = self
+            .projects
+            .iter()
+            .flat_map(|project| project.threads.iter())
+            .filter(|thread| {
+                let thread = thread.read(cx);
+                thread.harness.id == harness && thread.needs_sign_in()
+            })
+            .cloned()
+            .collect();
+        for thread in waiting {
+            thread.update(cx, |thread, cx| thread.retry_after_sign_in(cx));
+        }
+    }
+
+    /// After signing out of `harness`, its idle agents stop, so each
+    /// thread's next message asks the user to sign in again.
+    fn stop_signed_out(&mut self, harness: &str, cx: &mut Context<Self>) {
+        let threads: Vec<Entity<ThreadModel>> = self
+            .projects
+            .iter()
+            .flat_map(|project| project.threads.iter())
+            .filter(|thread| thread.read(cx).harness.id == harness)
+            .cloned()
+            .collect();
+        for thread in threads {
+            thread.update(cx, |thread, cx| thread.stop_after_sign_out(cx));
+        }
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            if let Some(view) = self.active.and_then(|id| self.views.get(&id)) {
+                view.update(cx, |view, cx| view.focus_composer(window, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    fn new_swarm(&mut self, _: &NewSwarm, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self
+            .active_project(cx)
+            .or_else(|| self.projects.first().map(|project| project.id));
+        match project {
+            Some(project) => self.open_swarm_sheet(project, window, cx),
+            None => self.open_project(&OpenProject, window, cx),
+        }
+    }
+
+    fn open_swarm_sheet(
+        &mut self,
+        project: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(found) = self.projects.iter().find(|p| p.id == project) else {
+            return;
+        };
+        let (name, root) = (found.name.clone(), found.root.clone());
+        let can_branch = helm_git::Repo::discover(&root).is_some_and(|repo| repo.has_commits());
+        let sheet = cx.new(|cx| SwarmSheet::new(project, name, can_branch, window, cx));
+        self._subscriptions.push(cx.subscribe_in(
+            &sheet,
+            window,
+            |this, _, event: &SwarmSheetEvent, window, cx| match event {
+                SwarmSheetEvent::Cancel => this.close_swarm_sheet(window, cx),
+                SwarmSheetEvent::Start(plan) => {
+                    let plan = plan.clone();
+                    this.close_swarm_sheet(window, cx);
+                    this.start_swarm(plan, window, cx);
+                }
+            },
+        ));
+        self.swarm_sheet = Some(sheet);
+        cx.notify();
+    }
+
+    fn close_swarm_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.swarm_sheet.take().is_some() {
+            if let Some(view) = self.active.and_then(|id| self.views.get(&id)) {
+                view.update(cx, |view, cx| view.focus_composer(window, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    /// Creates a swarm's worktrees (off the UI thread), then its agents'
+    /// threads, and starts its first agent: the lead, or the first peer.
+    fn start_swarm(&mut self, plan: SwarmPlan, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.iter().find(|p| p.id == plan.project) else {
+            return;
+        };
+        let (project_name, root) = (project.name.clone(), project.root.clone());
+        let mut swarm = Swarm::new(
+            plan.project,
+            plan.kind,
+            Swarm::title_from_goal(&plan.goal),
+            plan.goal.clone(),
+            now_ms(),
+        );
+        swarm.settings.worktrees = plan.worktrees;
+        swarm.settings.max_workers = plan.max_workers;
+        swarm.settings.merge_policy = plan.merge_policy;
+        let slug = swarms::slug(&swarm.title, swarm.id);
+        let folder = plan
+            .worktrees
+            .then(|| swarms::worktree_folder(&project_name, &slug))
+            .flatten();
+        let led = plan.kind == SwarmKind::Orchestrated;
+        let count = if led { 1 } else { plan.harnesses.len() };
+        let handles: Vec<String> = DEFAULT_HANDLES
+            .iter()
+            .take(count)
+            .map(|handle| handle.to_string())
+            .collect();
+        // A lead works on the integration branch that workers merge into.
+        let branches: Vec<String> = handles
+            .iter()
+            .map(|handle| {
+                if led {
+                    format!("helm/{slug}/integration")
+                } else {
+                    format!("helm/{slug}/{handle}")
+                }
+            })
+            .collect();
+        // Peers' branches are combined into an integration branch at the
+        // end, as a lead's workers are along the way.
+        let combine_into = (!led).then(|| format!("helm/{slug}/integration"));
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let made = cx
+                .background_executor()
+                .spawn({
+                    let (root, handles) = (root.clone(), handles.clone());
+                    async move {
+                        let (Some(folder), Some(repo)) = (folder, helm_git::Repo::discover(&root))
+                        else {
+                            return (Vec::new(), None, None);
+                        };
+                        let base = repo.status().ok().and_then(|status| status.branch);
+                        let mut made = Vec::new();
+                        for (handle, branch) in handles.iter().zip(&branches) {
+                            let path = folder.join(handle);
+                            if let Err(error) = repo.add_worktree(&path, branch, None) {
+                                return (made, Some(error.to_string()), base);
+                            }
+                            made.push((path, branch.clone()));
+                        }
+                        if let Some(branch) = combine_into {
+                            let path = folder.join("integration");
+                            if let Err(error) = repo.add_worktree(&path, &branch, None) {
+                                return (made, Some(error.to_string()), base);
+                            }
+                            made.push((path, branch));
+                        }
+                        (made, None, base)
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_swarm(swarm, plan, handles, made, window, cx)
+            });
+        });
+        task.detach();
+    }
+
+    fn finish_swarm(
+        &mut self,
+        mut swarm: Swarm,
+        plan: SwarmPlan,
+        handles: Vec<String>,
+        worktrees: (Vec<(PathBuf, String)>, Option<String>, Option<String>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (made, error, base) = worktrees;
+        // All agents get a worktree, or none do.
+        let made = if error.is_some() { Vec::new() } else { made };
+        let Some(project) = self.projects.iter().find(|p| p.id == plan.project) else {
+            return;
+        };
+        let (name, root) = (project.name.clone(), project.root.clone());
+        let role = if plan.kind == SwarmKind::Orchestrated {
+            SwarmRole::Lead
+        } else {
+            SwarmRole::Peer
+        };
+        // A lead works in the integration worktree; peers' is the one after
+        // their own.
+        let integration = match role {
+            SwarmRole::Lead => made.first(),
+            _ => made.get(handles.len()),
+        };
+        if let Some((path, branch)) = integration {
+            swarm.integration = Some(helm_core::swarm::Integration {
+                worktree: path.clone(),
+                branch: branch.clone(),
+                base,
+            });
+        }
+        let mut threads = Vec::new();
+        for (index, (handle, harness)) in handles.iter().zip(&plan.harnesses).enumerate() {
+            let worktree = made.get(index).cloned();
+            let folder = worktree
+                .as_ref()
+                .map(|(path, _)| path.clone())
+                .unwrap_or_else(|| root.clone());
+            let thread =
+                cx.new(|_| ThreadModel::new(plan.project, name.clone(), folder, harness.clone()));
+            let id = thread.read(cx).id;
+            let _ = swarm.add_agent(SwarmAgent {
+                handle: handle.clone(),
+                role,
+                thread: id,
+                harness: harness.id.clone(),
+                summary: None,
+                worktree: worktree.as_ref().map(|(path, _)| path.clone()),
+                branch: worktree.map(|(_, branch)| branch),
+                phase: Default::default(),
+                brief: None,
+            });
+            thread.update(cx, |thread, _| {
+                thread.title = Some(format!("@{handle}").into());
+                thread.membership = Some(Membership {
+                    swarm: swarm.id,
+                    handle: handle.clone(),
+                    role,
+                });
+            });
+            threads.push(thread);
+        }
+        if let Some(error) = &error {
+            tracing::warn!(%error, "swarm worktrees failed; agents share the project folder");
+        }
+        let id = swarm.id;
+        // The swarm's row first: threads refer to it.
+        self.swarms
+            .update(cx, |swarms, cx| swarms.create(swarm, &threads, cx));
+        for thread in &threads {
+            thread.update(cx, |thread, cx| thread.persist(cx));
+        }
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == plan.project) {
+            for thread in threads.iter().rev() {
+                project.threads.insert(0, thread.clone());
+            }
+            project.collapsed = false;
+        }
+        for thread in &threads {
+            self.track(thread, window, cx);
+        }
+        if let (Some(error), Some(first)) = (error, threads.first()) {
+            first.update(cx, |thread, cx| {
+                thread.notice(
+                    format!(
+                        "Helm couldn't make worktrees ({error}), so the agents share the \
+                         project folder."
+                    ),
+                    cx,
+                )
+            });
+        }
+        self.swarms.update(cx, |swarms, cx| swarms.kickoff(id, cx));
+        if let Some(first) = threads.first() {
+            let first = first.read(cx).id;
+            self.activate(first, window, cx);
+        }
+        self.open_tab(RailTab::Agents, cx);
+        cx.notify();
+    }
+
+    /// A lead started a worker: make its worktree (from the lead's branch)
+    /// and thread, then hand it to the coordinator to brief.
+    fn spawn_worker_thread(
+        &mut self,
+        swarm: SwarmId,
+        handle: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (agent, integration, project_id) = {
+            let swarms = self.swarms.read(cx);
+            let Some(found) = swarms.get(swarm) else {
+                return;
+            };
+            let Some(agent) = found.agent(&handle).cloned() else {
+                return;
+            };
+            (agent, found.integration.clone(), found.project)
+        };
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
+            return;
+        };
+        let (name, root) = (project.name.clone(), project.root.clone());
+        let harness = AppState::global(cx).harness_or_unknown(&agent.harness);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let worktree = cx
+                .background_executor()
+                .spawn({
+                    let handle = handle.clone();
+                    async move {
+                        let integration = integration?;
+                        let repo = helm_git::Repo::discover(&integration.worktree)?;
+                        let path = integration.worktree.parent()?.join(&handle);
+                        let branch = match integration.branch.rsplit_once('/') {
+                            Some((prefix, _)) => format!("{prefix}/{handle}"),
+                            None => format!("{}-{handle}", integration.branch),
+                        };
+                        // A start cut off by a quit may have made it already.
+                        let existing = helm_git::Repo::discover(&path)
+                            .and_then(|worktree| worktree.status().ok())
+                            .and_then(|status| status.branch);
+                        if existing.as_deref() == Some(branch.as_str()) {
+                            return Some(Ok((path, branch)));
+                        }
+                        Some(
+                            repo.add_worktree(&path, &branch, Some(&integration.branch))
+                                .map(|()| (path, branch))
+                                .map_err(|error| error.to_string()),
+                        )
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let (worktree, error) = match worktree {
+                    Some(Ok(made)) => (Some(made), None),
+                    Some(Err(error)) => (None, Some(error)),
+                    None => (None, None),
+                };
+                let folder = worktree
+                    .as_ref()
+                    .map(|(path, _)| path.clone())
+                    .unwrap_or_else(|| root.clone());
+                let thread = cx.new(|_| {
+                    let mut thread = ThreadModel::new(project_id, name.clone(), folder, harness.clone());
+                    thread.id = agent.thread;
+                    thread.title = Some(format!("@{}", agent.handle).into());
+                    thread.membership = Some(Membership {
+                        swarm,
+                        handle: agent.handle.clone(),
+                        role: agent.role,
+                    });
+                    thread
+                });
+                if let Some(error) = error {
+                    thread.update(cx, |thread, cx| {
+                        thread.notice(
+                            format!("Helm couldn't make this worker's worktree ({error}), so it works in the project folder."),
+                            cx,
+                        )
+                    });
+                }
+                if let Some(project) = this.projects.iter_mut().find(|p| p.id == project_id) {
+                    project.threads.insert(0, thread.clone());
+                }
+                this.track(&thread, window, cx);
+                this.swarms.update(cx, |swarms, cx| {
+                    swarms.worker_ready(swarm, &agent.handle, &thread, worktree, cx)
+                });
+                cx.notify();
+            });
+        });
+        task.detach();
+    }
+
+    /// Drops an archived swarm's threads from the sidebar and views.
+    fn swarm_archived(
+        &mut self,
+        swarm: SwarmId,
+        threads: &[ThreadId],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for project in &mut self.projects {
+            project
+                .threads
+                .retain(|thread| !threads.contains(&thread.read(cx).id));
+        }
+        for thread in threads {
+            self.views.remove(thread);
+        }
+        self.swarm_panels.remove(&swarm);
+        self.collapsed_swarms.remove(&swarm);
+        if self.active.is_some_and(|active| threads.contains(&active)) {
+            self.active = None;
+            if let Some(next) = self.ordered_threads(cx).first().copied() {
+                self.activate(next, window, cx);
+            }
+        }
+        // The workers' worktrees are gone, and their tabs with them.
+        self.forget_unused_folders(cx);
+        cx.notify();
+    }
+
+    /// Forgets folders no project or thread uses any more (a removed
+    /// project, a swarm's deleted worktrees). A terminal tab's shell ends
+    /// with it.
+    fn forget_unused_folders(&mut self, cx: &App) {
+        let in_use: HashSet<PathBuf> = self
+            .projects
+            .iter()
+            .flat_map(|project| {
+                std::iter::once(project.root.clone()).chain(
+                    project
+                        .threads
+                        .iter()
+                        .map(|thread| thread.read(cx).root.clone()),
+                )
+            })
+            .collect();
+        self.folders.retain(|root, _| in_use.contains(root));
+    }
+
+    /// The swarm the active thread belongs to.
+    fn active_swarm(&self, cx: &App) -> Option<SwarmId> {
+        self.active_thread(cx)?
+            .read(cx)
+            .membership
+            .as_ref()
+            .map(|membership| membership.swarm)
+    }
+
+    fn activate(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread(id, cx) else {
+            return;
+        };
+        self.active = Some(id);
+        // Views are made on first open; restored transcripts load then too.
+        let view = self
+            .views
+            .entry(id)
+            .or_insert_with(|| cx.new(|cx| ThreadView::new(thread.clone(), window, cx)))
+            .clone();
+        thread.update(cx, |thread, cx| {
+            thread.ensure_loaded(cx);
+            thread.mark_read(cx);
+            // So a new thread's model and settings can be chosen first.
+            thread.learn_settings(cx);
+        });
+        view.update(cx, |view, cx| view.focus_composer(window, cx));
+        let root = thread.read(cx).root.clone();
+        self.refresh_branch(root, cx);
+        cx.notify();
+    }
+
+    /// Looks up the branch checked out in `root`, in the background, unless
+    /// that was done a moment ago.
+    fn refresh_branch(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let folder = self.folder(&root, cx);
+        if folder
+            .branch_checked
+            .is_some_and(|checked| checked.elapsed() < BRANCH_FRESH)
+        {
+            return;
+        }
+        folder.branch_checked = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            let branch = cx
+                .background_executor()
+                .spawn({
+                    let root = root.clone();
+                    async move { helm_git::current_branch_at(&root) }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let folder = this.folder(&root, cx);
+                if folder.branch != branch {
+                    folder.branch = branch;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Threads in sidebar order.
+    fn ordered_threads(&self, cx: &App) -> Vec<ThreadId> {
+        self.projects
+            .iter()
+            .filter(|project| !project.collapsed)
+            .flat_map(|project| project.threads.iter().map(|thread| thread.read(cx).id))
+            .collect()
+    }
+
+    /// Every permission request waiting for the human, oldest first.
+    fn pending_asks(&self, cx: &App) -> Vec<PendingAsk> {
+        let mut asks: Vec<PendingAsk> = self
+            .projects
+            .iter()
+            .flat_map(|project| project.threads.iter())
+            .flat_map(|thread| {
+                let model = thread.read(cx);
+                model
+                    .pending_requests()
+                    .into_iter()
+                    .map(|(request, since)| PendingAsk {
+                        thread: thread.clone(),
+                        thread_id: model.id,
+                        thread_title: model.display_title(),
+                        harness: model.harness.name.clone(),
+                        request,
+                        since,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        asks.sort_by_key(|ask| ask.since);
+        asks
+    }
+
+    fn open_project(&mut self, _: &OpenProject, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open Project".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(root) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let project = this.add_project(root, cx);
+                this.new_thread_in(project, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
+        match self
+            .active_project(cx)
+            .or_else(|| self.projects.first().map(|project| project.id))
+        {
+            Some(project) => self.new_thread_in(project, window, cx),
+            None => self.open_project(&OpenProject, window, cx),
+        }
+    }
+
+    fn close_thread(&mut self, _: &CloseThread, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = self.active else {
+            return;
+        };
+        let order = self.ordered_threads(cx);
+        let position = order.iter().position(|id| *id == active);
+        // A swarm agent belongs to its swarm: closing only leaves its view.
+        // Archiving it would leave the swarm delivering to a hidden thread.
+        if self
+            .thread(active, cx)
+            .is_some_and(|thread| thread.read(cx).membership.is_some())
+        {
+            let next = position
+                .map(|position| if position == 0 { 1 } else { position - 1 })
+                .and_then(|index| order.get(index))
+                .copied()
+                .filter(|id| *id != active);
+            self.views.remove(&active);
+            self.active = None;
+            if let Some(next) = next {
+                self.activate(next, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        // Closing archives the thread: it leaves the sidebar, its history stays.
+        self.archive_thread(active, window, cx);
+    }
+
+    /// Archives a solo thread: its agent stops and it moves to its project's
+    /// Archived list. (A swarm's agents belong to the swarm.)
+    fn archive_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let position = self
+            .ordered_threads(cx)
+            .iter()
+            .position(|thread| *thread == id);
+        for project in &mut self.projects {
+            let Some(index) = project
+                .threads
+                .iter()
+                .position(|thread| thread.read(cx).id == id)
+            else {
+                continue;
+            };
+            if project.threads[index].read(cx).membership.is_some() {
+                return;
+            }
+            let thread = project.threads.remove(index);
+            let title = thread.read(cx).display_title();
+            let saved = thread.update(cx, |thread, cx| {
+                let saved = thread.saved_record();
+                thread.archive(cx);
+                saved
+            });
+            // A thread that was never sent anything has nothing to keep.
+            if let Some(record) = saved {
+                project.archived.insert(
+                    0,
+                    ArchivedThread {
+                        title,
+                        ..ArchivedThread::new(record, now_ms(), cx)
+                    },
+                );
+            }
+        }
+        self.drop_view(id, position, window, cx);
+    }
+
+    /// Asks before deleting a solo thread, live or archived.
+    fn confirm_delete(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let title = match self.thread(id, cx) {
+            Some(thread) if thread.read(cx).membership.is_some() => return,
+            Some(thread) => thread.read(cx).display_title(),
+            None => match self
+                .projects
+                .iter()
+                .flat_map(|project| project.archived.iter())
+                .find(|archived| archived.record.id == id)
+            {
+                Some(archived) => archived.title.clone(),
+                None => return,
+            },
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete “{title}”?"),
+            Some("Its conversation is removed from Helm for good. This can't be undone."),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| this.delete_thread(id, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Deletes a solo thread and its history, whether live or archived.
+    fn delete_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let position = self
+            .ordered_threads(cx)
+            .iter()
+            .position(|thread| *thread == id);
+        let store = AppState::global(cx).store().cloned();
+        for project in &mut self.projects {
+            if let Some(index) = project
+                .threads
+                .iter()
+                .position(|thread| thread.read(cx).id == id)
+            {
+                if project.threads[index].read(cx).membership.is_some() {
+                    return;
+                }
+                let thread = project.threads.remove(index);
+                thread.update(cx, |thread, cx| thread.delete(cx));
+            }
+            if let Some(index) = project
+                .archived
+                .iter()
+                .position(|archived| archived.record.id == id)
+            {
+                project.archived.remove(index);
+                project.show_archived &= !project.archived.is_empty();
+                if let Some(store) = &store {
+                    store.delete_thread(id);
+                }
+            }
+        }
+        self.drop_view(id, position, window, cx);
+    }
+
+    /// Brings an archived thread back to the top of its project and opens it.
+    fn restore_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self
+            .projects
+            .iter_mut()
+            .find(|project| project.archived.iter().any(|a| a.record.id == id))
+        else {
+            return;
+        };
+        let Some(index) = project.archived.iter().position(|a| a.record.id == id) else {
+            return;
+        };
+        let archived = project.archived.remove(index);
+        project.show_archived &= !project.archived.is_empty();
+        if let Some(store) = AppState::global(cx).store() {
+            store.unarchive_thread(id);
+        }
+        let harness = AppState::global(cx).harness_or_unknown(&archived.record.harness_id);
+        let name = project.name.clone();
+        let thread = cx.new(|_| ThreadModel::restored(archived.record, name, harness));
+        project.threads.insert(0, thread.clone());
+        self.track(&thread, window, cx);
+        self.activate(id, window, cx);
+    }
+
+    /// Asks before removing a project from Helm.
+    fn confirm_remove_project(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+        else {
+            return;
+        };
+        let threads = project
+            .threads
+            .iter()
+            .filter(|thread| thread.read(cx).membership.is_none())
+            .count()
+            + project.archived.len();
+        let swarms = self
+            .swarms
+            .read(cx)
+            .all()
+            .filter(|swarm| swarm.project == project_id)
+            .count();
+        let count = |n: usize, one: &str, many: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {many}"),
+        };
+        let mut lost = Vec::new();
+        if threads > 0 {
+            lost.push(count(threads, "thread", "threads"));
+        }
+        if swarms > 0 {
+            lost.push(count(swarms, "swarm", "swarms"));
+        }
+        let mut detail = if lost.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Its {} {} deleted from Helm, and running agents stop. ",
+                lost.join(" and "),
+                if threads + swarms == 1 { "is" } else { "are" }
+            )
+        };
+        detail.push_str("The folder and its files stay as they are");
+        detail.push_str(if swarms > 0 {
+            ", and so do swarm worktrees and branches."
+        } else {
+            "."
+        });
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Remove “{}” from Helm?", project.name),
+            Some(&detail),
+            &["Remove", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.remove_project(project_id, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Takes a project out of Helm: its agents stop, and its threads and
+    /// swarms are deleted. Nothing on disk changes.
+    fn remove_project(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .projects
+            .iter()
+            .position(|project| project.id == project_id)
+        else {
+            return;
+        };
+        let project = self.projects.remove(index);
+        let ids: Vec<ThreadId> = project
+            .threads
+            .iter()
+            .map(|thread| thread.read(cx).id)
+            .collect();
+        // Deleted first, so nothing a stopping agent says saves them again.
+        for thread in &project.threads {
+            thread.update(cx, |thread, cx| thread.delete(cx));
+        }
+        let swarms: Vec<SwarmId> = self
+            .swarms
+            .read(cx)
+            .all()
+            .filter(|swarm| swarm.project == project_id)
+            .map(|swarm| swarm.id)
+            .collect();
+        self.swarms.update(cx, |coordinator, cx| {
+            for swarm in swarms {
+                coordinator.archive(swarm, cx);
+            }
+        });
+        if let Some(store) = AppState::global(cx).store() {
+            store.delete_project(project_id);
+        }
+        for id in &ids {
+            self.views.remove(id);
+        }
+        if self.active.is_some_and(|active| ids.contains(&active)) {
+            self.active = None;
+            if let Some(next) = self.ordered_threads(cx).first().copied() {
+                self.activate(next, window, cx);
+            }
+        }
+        self.forget_unused_folders(cx);
+        cx.notify();
+    }
+
+    /// Forgets a thread's view; if it was showing, shows the one that took
+    /// its place in the sidebar.
+    fn drop_view(
+        &mut self,
+        id: ThreadId,
+        position: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.views.remove(&id);
+        if self.active == Some(id) {
+            self.active = None;
+            let remaining = self.ordered_threads(cx);
+            if let Some(next) = position
+                .and_then(|position| remaining.get(position.min(remaining.len().saturating_sub(1))))
+                .copied()
+            {
+                self.activate(next, window, cx);
+            }
+        }
+        self.forget_unused_folders(cx);
+        cx.notify();
+    }
+
+    fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let order = self.ordered_threads(cx);
+        if order.is_empty() {
+            return;
+        }
+        let current = self
+            .active
+            .and_then(|active| order.iter().position(|id| *id == active))
+            .unwrap_or(0) as isize;
+        let next = (current + step).rem_euclid(order.len() as isize) as usize;
+        self.activate(order[next], window, cx);
+    }
+
+    /// Opens the rail on a tab and optionally previews a file (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_show(&mut self, tab: Option<String>, file: Option<String>, cx: &mut Context<Self>) {
+        // Comma-separated, opened in order: the last one shows.
+        for tab in tab.iter().flat_map(|tabs| tabs.split(',')) {
+            match tab.trim() {
+                "files" => self.open_tab(RailTab::Files, cx),
+                "thread" => self.open_tab(RailTab::Thread, cx),
+                "agents" => self.open_tab(RailTab::Agents, cx),
+                "tasks" => self.open_tab(RailTab::Tasks, cx),
+                "terminal" => self.add_terminal(cx),
+                "simulator" => self.open_tab(RailTab::Simulator, cx),
+                "waiting" => self.open_waiting(cx),
+                _ => self.open_tab(RailTab::Changes, cx),
+            }
+        }
+        if let Some(file) = file
+            && let Some(thread) = self.active_thread(cx)
+        {
+            let root = thread.read(cx).root.clone();
+            let (path, line) = match file.rsplit_once(':') {
+                Some((path, line)) if line.parse::<u32>().is_ok() => {
+                    (path.to_string(), line.parse().ok())
+                }
+                _ => (file, None),
+            };
+            self.open_preview(root, path, line, cx);
+        }
+        cx.notify();
+    }
+
+    /// Sends each prompt in its own thread in the active project (development
+    /// builds only). The first prompt uses the active thread.
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_send_prompts(
+        &mut self,
+        prompts: Vec<String>,
+        auto_allow: bool,
+        open_rail: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rail_open |= open_rail;
+        for (index, prompt) in prompts.into_iter().enumerate() {
+            if index > 0
+                && let Some(project) = self.active_project(cx)
+            {
+                self.new_thread_in(project, window, cx);
+            }
+            let Some(thread) = self.active_thread(cx) else {
+                return;
+            };
+            if auto_allow {
+                self._subscriptions.push(cx.subscribe(
+                    &thread,
+                    |_, thread, _: &ThreadModelEvent, cx| {
+                        let pending: Vec<(u64, String)> = thread
+                            .read(cx)
+                            .pending_requests()
+                            .into_iter()
+                            .filter_map(|(request, _)| {
+                                request
+                                    .options
+                                    .iter()
+                                    .find(|option| option.kind.is_allow())
+                                    .map(|option| (request.request_id, option.id.clone()))
+                            })
+                            .collect();
+                        for (request_id, option_id) in pending {
+                            thread.update(cx, |thread, cx| {
+                                thread.respond_permission(request_id, Some(option_id), cx)
+                            });
+                        }
+                    },
+                ));
+            }
+            thread.update(cx, |thread, cx| thread.send_prompt(prompt, cx));
+        }
+        cx.notify();
+    }
+
+    /// One 44 px toolbar across the window. Its left part continues the
+    /// sidebar (traffic lights and the sidebar toggle); the rest names the
+    /// thread and holds its status, branch and the side-panel toggle.
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let traffic_lights = if cfg!(target_os = "macos") {
+            px(80.)
+        } else {
+            px(12.)
+        };
+        let thread = self.active_thread(cx).map(|thread| thread.read(cx));
+        let breadcrumb = thread.map(|thread| {
+            let swarm_title = thread.membership.as_ref().and_then(|membership| {
+                self.swarms
+                    .read(cx)
+                    .get(membership.swarm)
+                    .map(|swarm| swarm.title.clone())
+            });
+            let chevron = || {
+                icon(IconName::ChevronRight)
+                    .with_size(px(14.))
+                    .text_color(palette::subtle().opacity(0.7))
+            };
+            h_flex()
+                .min_w_0()
+                .gap_1p5()
+                .text_sm()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(palette::subtle())
+                        .child(thread.project_name.clone()),
+                )
+                .child(chevron())
+                .when_some(swarm_title, |crumbs, title| {
+                    crumbs
+                        .child(
+                            div()
+                                .flex_shrink(1.)
+                                .min_w_0()
+                                .truncate()
+                                .text_color(palette::subtle())
+                                .child(title),
+                        )
+                        .child(chevron())
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text())
+                        .child(thread.display_title()),
+                )
+        });
+
+        // A word for states worth seeing at a glance; quiet otherwise.
+        let status = thread.and_then(|thread| {
+            let status = thread.status.clone();
+            let busy = status.is_busy();
+            let look = items::thread_status_look(&status, false)?;
+            let label = match thread.turn_elapsed() {
+                Some(elapsed) if busy => {
+                    format!("{} · {}", look.word, items::duration_label(elapsed))
+                }
+                _ => look.word.to_string(),
+            };
+            Some(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(look.color)
+                    .child(if look.spinner {
+                        self.busy_spinner.clone().into_any_element()
+                    } else {
+                        icon(look.icon)
+                            .with_size(px(14.))
+                            .text_color(look.color)
+                            .into_any_element()
+                    })
+                    .child(label),
+            )
+        });
+        let swarm_agent = thread.and_then(|thread| {
+            let membership = thread.membership.as_ref()?;
+            let swarms = self.swarms.read(cx);
+            let swarm = swarms.get(membership.swarm)?;
+            let branch = swarm
+                .agent(&membership.handle)
+                .and_then(|agent| agent.branch.clone());
+            Some((swarms.is_attached(thread.id), branch))
+        });
+        let branch = match &swarm_agent {
+            Some((_, branch)) => branch.clone(),
+            None => thread.and_then(|thread| {
+                self.folders
+                    .get(&thread.root)
+                    .and_then(|folder| folder.branch.clone())
+            }),
+        };
+
+        let left = h_flex()
+            .h_full()
+            .flex_shrink_0()
+            .pl(traffic_lights)
+            .pr_2()
+            .gap_1()
+            .justify_end()
+            .when(self.sidebar_open, |left| {
+                left.w(px(SIDEBAR_WIDTH))
+                    .bg(palette::panel())
+                    .border_r_1()
+                    .border_color(palette::hairline())
+            })
+            .when(!self.sidebar_open, |left| {
+                left.border_b_1()
+                    .border_color(palette::hairline().opacity(0.75))
+                    .child(
+                        Button::new("new-thread")
+                            .icon(Icon::new(IconName::SquarePen))
+                            .ghost()
+                            .tooltip("New thread (⌘N)")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.new_thread(&NewThread, window, cx)
+                            })),
+                    )
+            })
+            .child(
+                Button::new("toggle-sidebar")
+                    .icon(Icon::new(IconName::PanelLeft))
+                    .ghost()
+                    .tooltip(if self.sidebar_open {
+                        "Hide sidebar (⌘B)"
+                    } else {
+                        "Show sidebar (⌘B)"
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.sidebar_open = !this.sidebar_open;
+                        cx.notify();
+                    })),
+            );
+
+        let right = h_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .pl_5()
+            .pr_3()
+            .gap_3()
+            .border_b_1()
+            .border_color(palette::hairline().opacity(0.75))
+            .children(breadcrumb)
+            .child(div().flex_1())
+            .children(status)
+            .when_some(swarm_agent, |bar, (attached, _)| {
+                bar.child(mcp_chip(attached))
+            })
+            .when_some(branch, |bar, branch| {
+                bar.child(
+                    h_flex()
+                        .id("branch")
+                        .flex_shrink_0()
+                        .max_w(px(260.))
+                        .h(px(24.))
+                        .px_2()
+                        .gap_1p5()
+                        .rounded(px(6.))
+                        .bg(palette::panel_raised())
+                        .text_xs()
+                        .text_color(palette::muted())
+                        .tooltip({
+                            let branch = branch.clone();
+                            move |window, cx| {
+                                Tooltip::new(format!("On branch {branch}")).build(window, cx)
+                            }
+                        })
+                        .child(icon(IconName::GitBranch).with_size(px(14.)))
+                        .child(div().min_w_0().truncate().child(branch)),
+                )
+            })
+            .child(
+                Button::new("toggle-rail")
+                    .icon(Icon::new(IconName::PanelRight))
+                    .ghost()
+                    .tooltip("Changes, files and swarm (⌥⌘B)")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.rail_open = !this.rail_open;
+                        cx.notify();
+                    })),
+            );
+
+        TitleBar::new()
+            .h(px(44.))
+            .pl(px(0.))
+            .bg(palette::base())
+            .border_color(gpui_kit::transparent_black())
+            .child(h_flex().flex_1().h_full().child(left).child(right))
+            .into_any_element()
+    }
+
+    /// What the sidebar shows for each swarm in a project.
+    fn sidebar_swarms(&self, project: ProjectId, cx: &App) -> Vec<SidebarSwarm> {
+        let asks = self.pending_asks(cx);
+        self.swarms
+            .read(cx)
+            .in_project(project)
+            .into_iter()
+            .map(|swarm| {
+                let needs_you = asks
+                    .iter()
+                    .filter(|ask| swarm.agent_by_thread(ask.thread_id).is_some())
+                    .count()
+                    + swarm.needs_human();
+                SidebarSwarm {
+                    id: swarm.id,
+                    title: swarm.title.clone().into(),
+                    state: swarm.state,
+                    counts: swarm.board.counts(),
+                    needs_you,
+                    agents: swarm.agents.iter().map(|agent| agent.thread).collect(),
+                }
+            })
+            .collect()
+    }
+
+    fn render_swarm_row(
+        &self,
+        swarm: SidebarSwarm,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = swarm.id;
+        let active = self.active_swarm(cx) == Some(id);
+        let total = swarm.counts.total();
+        let meta = if total == 0 {
+            "Planning".to_string()
+        } else {
+            format!("{} of {total} tasks", swarm.counts.done)
+        };
+        let (state_word, state_color) = match swarm.state {
+            SwarmState::Paused => (Some("Paused"), palette::attention()),
+            SwarmState::Finished => (Some("Finished"), palette::success()),
+            SwarmState::Running => (None, palette::subtle()),
+        };
+        h_flex()
+            .id(SharedString::from(format!("swarm-{id}")))
+            .group("swarm-row")
+            .w_full()
+            .pl(px(24.))
+            .pr(px(10.))
+            .py(px(7.))
+            .gap(px(10.))
+            .items_start()
+            .rounded(px(8.))
+            .when(active, |row| row.bg(palette::hover()))
+            .hover(|style| style.bg(palette::hover()))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.collapsed_swarms.remove(&id) {
+                    this.collapsed_swarms.insert(id);
+                }
+                cx.notify();
+            }))
+            .child(items::swarm_tile(20.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(palette::text())
+                            .child(swarm.title.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(palette::subtle())
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(44.))
+                                    .child(crate::swarm_view::progress_bar(&swarm.counts)),
+                            )
+                            .when_some(state_word, |row, word| {
+                                row.child(div().flex_shrink_0().text_color(state_color).child(word))
+                            })
+                            .child(div().min_w_0().truncate().child(meta))
+                            .when(swarm.needs_you > 0, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(palette::attention())
+                                        .child(if swarm.needs_you == 1 {
+                                            "1 needs you".to_string()
+                                        } else {
+                                            format!("{} need you", swarm.needs_you)
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .pt(px(3.))
+                    .when(!collapsed, |chevron| {
+                        chevron
+                            .invisible()
+                            .group_hover("swarm-row", |style| style.visible())
+                    })
+                    .child(
+                        icon(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .with_size(px(14.))
+                        .text_color(palette::subtle()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_thread_row(
+        &self,
+        thread: &Entity<ThreadModel>,
+        nested: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let model = thread.read(cx);
+        let id = model.id;
+        let active = self.active == Some(id);
+        let unread = model.unread && !active;
+        let ring = if active {
+            palette::selected()
+        } else {
+            palette::panel()
+        };
+        let dot = items::status_dot(&model.status, unread);
+        if nested {
+            // A swarm agent: its handle and what it's doing.
+            let activity = model
+                .membership
+                .as_ref()
+                .and_then(|membership| {
+                    let swarms = self.swarms.read(cx);
+                    let swarm = swarms.get(membership.swarm)?;
+                    swarm.agent_activity(&membership.handle).or_else(|| {
+                        Some(
+                            swarm_agent_look(swarm, &membership.handle, Some(model))
+                                .word
+                                .to_string(),
+                        )
+                    })
+                })
+                .unwrap_or_default();
+            let handle = model
+                .membership
+                .as_ref()
+                .map(|membership| format!("@{}", membership.handle))
+                .unwrap_or_default();
+            let row = h_flex()
+                .id(SharedString::from(format!("thread-{id}")))
+                .w_full()
+                .h(px(28.))
+                .pl(px(54.))
+                .pr(px(10.))
+                .gap_2()
+                .rounded(px(8.))
+                .text_xs()
+                .when(active, |el| el.bg(palette::selected()))
+                .when(!active, |el| el.hover(|style| style.bg(palette::hover())))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.activate(id, window, cx)
+                }))
+                .child(items::agent_tile(
+                    &model.harness.id,
+                    &model.harness.name,
+                    16.,
+                    dot,
+                    ring,
+                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(palette::text())
+                        .child(handle),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette::muted())
+                        .child(activity),
+                );
+            return row.into_any_element();
+        }
+
+        // A solo thread: one line when idle, a second when something's
+        // happening, saying what.
+        let look = items::thread_status_look(&model.status, false);
+        let second_line = look.as_ref().map(|look| {
+            let activity = model
+                .status
+                .is_busy()
+                .then(|| thread_activity(model))
+                .flatten();
+            h_flex()
+                .min_w_0()
+                .gap_1()
+                .text_xs()
+                .text_color(palette::subtle())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(look.color)
+                        .child(look.word),
+                )
+                .when_some(activity, |line, activity| {
+                    line.child("·")
+                        .child(div().min_w_0().truncate().child(activity))
+                })
+        });
+        let when = (look.is_none()).then(|| items::relative_time(model.last_activity.elapsed()));
+        let row = h_flex()
+            .id(SharedString::from(format!("thread-{id}")))
+            .w_full()
+            .pl(px(24.))
+            .pr(px(10.))
+            .py(px(7.))
+            .gap(px(10.))
+            .when(second_line.is_some(), |row| row.items_start())
+            .when(second_line.is_none(), |row| row.items_center())
+            .rounded(px(8.))
+            .when(active, |el| el.bg(palette::selected()))
+            .when(!active, |el| el.hover(|style| style.bg(palette::hover())))
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, window, cx| this.activate(id, window, cx)),
+            )
+            .child(items::agent_tile(
+                &model.harness.id,
+                &model.harness.name,
+                20.,
+                dot,
+                ring,
+            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .when(unread, |title| title.font_weight(FontWeight::MEDIUM))
+                            .text_color(if active || unread || look.is_some() {
+                                palette::text()
+                            } else {
+                                palette::muted()
+                            })
+                            .child(model.display_title()),
+                    )
+                    .children(second_line),
+            )
+            .when_some(when, |row, when| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(palette::subtle())
+                        .child(when),
+                )
+            });
+
+        let workspace = cx.entity().downgrade();
+        row.context_menu(move |menu, _, _| {
+            let (archive, delete) = (workspace.clone(), workspace.clone());
+            menu.item(
+                PopupMenuItem::new("Archive")
+                    .icon(Icon::new(IconName::Archive))
+                    .on_click(move |_, window, cx| {
+                        let _ = archive.update(cx, |this, cx| this.archive_thread(id, window, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Delete…")
+                    .icon(Icon::new(IconName::Trash))
+                    .on_click(move |_, window, cx| {
+                        let _ = delete.update(cx, |this, cx| this.confirm_delete(id, window, cx));
+                    }),
+            )
+        })
+        .into_any_element()
+    }
+
+    /// The "Archived · n" row that opens a project's archived threads.
+    fn render_archived_toggle(&self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
+        let project_id = project.id;
+        h_flex()
+            .id(SharedString::from(format!("archived-{project_id}")))
+            .w_full()
+            .pl_3()
+            .pr_2()
+            .py_1()
+            .gap_1p5()
+            .rounded_md()
+            .text_xs()
+            .text_color(palette::subtle())
+            .hover(|style| style.bg(palette::hover()))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(project) = this.projects.iter_mut().find(|p| p.id == project_id) {
+                    project.show_archived = !project.show_archived;
+                }
+                cx.notify();
+            }))
+            .child(icon(if project.show_archived {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            }))
+            .child(format!("Archived · {}", project.archived.len()))
+            .into_any_element()
+    }
+
+    fn render_archived_row(&self, archived: &ArchivedThread, cx: &mut Context<Self>) -> AnyElement {
+        let id = archived.record.id;
+        let age = Duration::from_millis((now_ms() - archived.archived_at).max(0) as u64);
+        let when = match items::relative_time(age).as_str() {
+            "now" => "archived just now".to_string(),
+            when => format!("archived {when} ago"),
+        };
+        let workspace = cx.entity().downgrade();
+        h_flex()
+            .id(SharedString::from(format!("archived-thread-{id}")))
+            .group("archived-row")
+            .relative()
+            .w_full()
+            .pl_3()
+            .pr_2()
+            .py_1p5()
+            .gap_2()
+            .items_start()
+            .rounded_md()
+            .hover(|style| style.bg(palette::hover()))
+            .child(
+                div()
+                    .pt(px(3.))
+                    .child(icon(IconName::Archive).text_color(palette::subtle())),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(palette::muted())
+                            .child(archived.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(palette::subtle())
+                            .child(format!("{} · {when}", archived.harness)),
+                    ),
+            )
+            .child(
+                // Over the text on the right, so it isn't cut short.
+                h_flex()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .rounded_md()
+                    .bg(palette::hover())
+                    .invisible()
+                    .group_hover("archived-row", |style| style.visible())
+                    .child(
+                        Button::new(SharedString::from(format!("restore-{id}")))
+                            .icon(Icon::new(IconName::ArchiveRestore))
+                            .ghost()
+                            .small()
+                            .tooltip("Restore")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.restore_thread(id, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("delete-{id}")))
+                            .icon(Icon::new(IconName::Trash))
+                            .ghost()
+                            .small()
+                            .tooltip("Delete…")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.confirm_delete(id, window, cx)
+                            })),
+                    ),
+            )
+            .context_menu(move |menu, _, _| {
+                let (restore, delete) = (workspace.clone(), workspace.clone());
+                menu.item(
+                    PopupMenuItem::new("Restore")
+                        .icon(Icon::new(IconName::ArchiveRestore))
+                        .on_click(move |_, window, cx| {
+                            let _ =
+                                restore.update(cx, |this, cx| this.restore_thread(id, window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Delete…")
+                        .icon(Icon::new(IconName::Trash))
+                        .on_click(move |_, window, cx| {
+                            let _ =
+                                delete.update(cx, |this, cx| this.confirm_delete(id, window, cx));
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for project in &self.projects {
+            let project_id = project.id;
+            let collapsed = project.collapsed;
+            rows.push(
+                h_flex()
+                    .id(SharedString::from(format!("project-{}", project.id)))
+                    .group("project-row")
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .gap_2()
+                    .rounded(px(8.))
+                    .text_sm()
+                    .text_color(palette::muted())
+                    .hover(|style| style.bg(palette::hover()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(project) = this.projects.iter_mut().find(|p| p.id == project_id)
+                        {
+                            project.collapsed = !project.collapsed;
+                        }
+                        if let Some(project) = this.projects.iter().find(|p| p.id == project_id) {
+                            this.save_project(project, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        icon(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .with_size(px(14.))
+                        .text_color(palette::subtle()),
+                    )
+                    .child(icon(IconName::Folder))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(project.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .invisible()
+                            .group_hover("project-row", |style| style.visible())
+                            .child(
+                                h_flex()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "swarm-in-{}",
+                                            project.id
+                                        )))
+                                        .icon(Icon::new(IconName::UsersRound))
+                                        .ghost()
+                                        .small()
+                                        .tooltip("New swarm in this project (⇧⌘N)")
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_swarm_sheet(project_id, window, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "new-in-{}",
+                                            project.id
+                                        )))
+                                        .icon(Icon::new(IconName::Plus))
+                                        .ghost()
+                                        .small()
+                                        .tooltip("New thread in this project")
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.new_thread_in(project_id, window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .context_menu({
+                        let workspace = cx.entity().downgrade();
+                        move |menu, _, _| {
+                            let (thread, swarm, remove) =
+                                (workspace.clone(), workspace.clone(), workspace.clone());
+                            menu.item(
+                                PopupMenuItem::new("New thread")
+                                    .icon(Icon::new(IconName::Plus))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = thread.update(cx, |this, cx| {
+                                            this.new_thread_in(project_id, window, cx)
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("New swarm…")
+                                    .icon(Icon::new(IconName::UsersRound))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = swarm.update(cx, |this, cx| {
+                                            this.open_swarm_sheet(project_id, window, cx)
+                                        });
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Remove project…")
+                                    .icon(Icon::new(IconName::Trash))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = remove.update(cx, |this, cx| {
+                                            this.confirm_remove_project(project_id, window, cx)
+                                        });
+                                    }),
+                            )
+                        }
+                    })
+                    .into_any_element(),
+            );
+            if collapsed {
+                continue;
+            }
+            let project_swarms = self.sidebar_swarms(project_id, cx);
+            for swarm in project_swarms {
+                let collapsed = self.collapsed_swarms.contains(&swarm.id);
+                let agents = swarm.agents.clone();
+                rows.push(self.render_swarm_row(swarm, collapsed, cx));
+                if collapsed {
+                    continue;
+                }
+                for thread_id in agents {
+                    if let Some(thread) = project
+                        .threads
+                        .iter()
+                        .find(|thread| thread.read(cx).id == thread_id)
+                    {
+                        rows.push(self.render_thread_row(thread, true, cx));
+                    }
+                }
+            }
+            for thread in &project.threads {
+                if thread.read(cx).membership.is_none() {
+                    rows.push(self.render_thread_row(thread, false, cx));
+                }
+            }
+            if !project.archived.is_empty() {
+                rows.push(self.render_archived_toggle(project, cx));
+                if project.show_archived {
+                    for archived in &project.archived {
+                        rows.push(self.render_archived_row(archived, cx));
+                    }
+                }
+            }
+        }
+
+        let waiting = self.waiting_count(cx);
+        let nav_row = |id: &'static str, name: IconName, label: &'static str| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .h(px(32.))
+                .px(px(10.))
+                .gap(px(10.))
+                .rounded(px(8.))
+                .text_sm()
+                .text_color(palette::muted())
+                .hover(|style| style.bg(palette::hover()).text_color(palette::text()))
+                .cursor_pointer()
+                .child(icon(name))
+                .child(div().flex_1().child(label))
+        };
+        let shortcut =
+            |keys: &'static str| div().text_xs().text_color(palette::subtle()).child(keys);
+        let nav = v_flex()
+            .px_2()
+            .pt_1()
+            .pb_3()
+            .gap(px(1.))
+            .child(
+                nav_row("nav-new-thread", IconName::SquarePen, "New thread")
+                    .text_color(palette::text())
+                    .child(shortcut("⌘N"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.new_thread(&NewThread, window, cx)
+                    })),
+            )
+            .child(
+                nav_row("nav-search", IconName::Search, "Search")
+                    .child(shortcut("⌘K"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_palette(&OpenPalette, window, cx)
+                    })),
+            )
+            .child(
+                nav_row("nav-waiting", IconName::Inbox, "Waiting on you")
+                    .when(waiting > 0, |row| {
+                        row.child(
+                            div()
+                                .min_w(px(18.))
+                                .h(px(18.))
+                                .px(px(5.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(palette::attention().opacity(0.18))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::attention())
+                                .child(waiting.to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_waiting(cx))),
+            );
+        let projects_label = h_flex()
+            .px(px(10.))
+            .pt_1()
+            .pb_1()
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette::subtle())
+                    .child("PROJECTS"),
+            )
+            .child(
+                Button::new("open-project")
+                    .icon(Icon::new(IconName::Plus))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Open project (⌘O)")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_project(&OpenProject, window, cx)
+                    })),
+            );
+        let footer = div()
+            .p_2()
+            .border_t_1()
+            .border_color(palette::hairline())
+            .child(
+                nav_row("nav-settings", IconName::Settings2, "Agents and settings")
+                    .child(shortcut("⌘,"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_settings(&OpenSettings, window, cx)
+                    })),
+            );
+
+        v_flex()
+            .h_full()
+            .w(px(SIDEBAR_WIDTH))
+            .flex_shrink_0()
+            .bg(palette::panel())
+            .border_r_1()
+            .border_color(palette::hairline())
+            .child(nav)
+            .child(
+                v_flex()
+                    .id("sidebar-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .pb_3()
+                    .gap(px(1.))
+                    .child(projects_label)
+                    .children(rows),
+            )
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn render_ask(&self, ask: PendingAsk, cx: &mut Context<Self>) -> AnyElement {
+        let request_id = ask.request.request_id;
+        let thread_id = ask.thread_id;
+        let buttons: Vec<AnyElement> = ask
+            .request
+            .options
+            .iter()
+            .map(|option| {
+                let thread = ask.thread.clone();
+                let option_id = option.id.clone();
+                let button = Button::new(SharedString::from(format!(
+                    "ask-{thread_id}-{request_id}-{}",
+                    option.id
+                )))
+                .label(option.name.clone())
+                .small();
+                let button = match option.kind {
+                    PermissionKind::AllowOnce => button.primary(),
+                    PermissionKind::AllowAlways => button.outline(),
+                    _ => button.ghost(),
+                };
+                button
+                    .on_click(move |_, _, cx| {
+                        let option_id = option_id.clone();
+                        thread.update(cx, |thread, cx| {
+                            thread.respond_permission(request_id, Some(option_id), cx)
+                        });
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        // "Open" sits on the card's first line, so the answer buttons get the row.
+        let open = (self.active != Some(thread_id)).then(|| {
+            Button::new(SharedString::from(format!(
+                "ask-open-{thread_id}-{request_id}"
+            )))
+            .label("Open")
+            .ghost()
+            .xsmall()
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.activate(thread_id, window, cx)
+            }))
+        });
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette::attention().opacity(0.35))
+            .bg(palette::attention().opacity(0.05))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(palette::muted())
+                            .child(format!(
+                                "{} · {} · {}",
+                                ask.thread_title,
+                                ask.harness,
+                                items::relative_time(ask.since.elapsed())
+                            )),
+                    )
+                    .children(open),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .text_sm()
+                    .text_color(palette::text())
+                    .child(div().pt(px(2.)).child(
+                        icon(items::tool_icon(ask.request.tool_kind)).text_color(palette::muted()),
+                    ))
+                    .child(div().flex_1().min_w_0().child(ask.request.title.clone())),
+            )
+            .child(h_flex().gap_1p5().flex_wrap().children(buttons))
+            .into_any_element()
+    }
+
+    /// Threads whose agent is waiting for the human to sign in.
+    fn pending_sign_ins(&self, cx: &App) -> Vec<Entity<ThreadModel>> {
+        self.projects
+            .iter()
+            .flat_map(|project| project.threads.iter())
+            .filter(|thread| thread.read(cx).needs_sign_in())
+            .cloned()
+            .collect()
+    }
+
+    fn waiting_count(&self, cx: &App) -> usize {
+        let swarms = self.swarms.read(cx);
+        self.pending_asks(cx).len()
+            + self.pending_sign_ins(cx).len()
+            + swarms.paused().len()
+            + swarms.human_inbox().len()
+            + swarms.merge_requests().len()
+    }
+
+    fn render_merge_request(
+        &self,
+        swarm: SwarmId,
+        request: helm_core::swarm::MergeRequest,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let swarms = self.swarms.read(cx);
+        let Some(found) = swarms.get(swarm) else {
+            return div().into_any_element();
+        };
+        let title = found
+            .board
+            .get(request.task)
+            .map(|task| task.title.clone())
+            .unwrap_or_default();
+        let into = found
+            .integration
+            .as_ref()
+            .map(|integration| integration.branch.clone())
+            .unwrap_or_default();
+        let lead = found
+            .lead()
+            .map(|lead| format!("@{}", lead.handle))
+            .unwrap_or_else(|| "The lead".into());
+        let worker_thread = swarms
+            .thread(swarm, &request.handle)
+            .map(|thread| thread.read(cx).id);
+        let merging = swarms.is_merging(swarm, &request.handle);
+        let notice = swarms.notices.get(&swarm).cloned();
+        let handle = request.handle.clone();
+        v_flex()
+            .w_full()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette::review().opacity(0.4))
+            .bg(palette::review().opacity(0.06))
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette::muted())
+                    .child(format!("{lead} · {}", found.title)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .text_sm()
+                    .text_color(palette::text())
+                    .child(
+                        div()
+                            .pt(px(2.))
+                            .child(icon(IconName::GitMerge).text_color(palette::review())),
+                    )
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "Merge @{handle}'s T{} · {title} into {into}",
+                        request.task
+                    ))),
+            )
+            .when_some(notice, |card, notice| {
+                card.child(div().text_xs().text_color(palette::muted()).child(notice))
+            })
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(
+                        Button::new(SharedString::from(format!("merge-{swarm}-{handle}")))
+                            .label(if merging { "Merging…" } else { "Merge" })
+                            .primary()
+                            .small()
+                            .disabled(merging)
+                            .on_click(cx.listener({
+                                let handle = handle.clone();
+                                move |this, _: &ClickEvent, _, cx| {
+                                    let handle = handle.clone();
+                                    this.swarms.update(cx, |swarms, cx| {
+                                        swarms.approve_merge(swarm, &handle, cx)
+                                    })
+                                }
+                            })),
+                    )
+                    .when_some(worker_thread, |row, thread| {
+                        row.child(
+                            Button::new(SharedString::from(format!("merge-open-{swarm}-{handle}")))
+                                .label(format!("Open @{handle}"))
+                                .outline()
+                                .small()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.activate(thread, window, cx);
+                                    this.open_tab(RailTab::Changes, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "merge-decline-{swarm}-{handle}"
+                        )))
+                        .label("Decline")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                let handle = handle.clone();
+                                this.swarms.update(cx, |swarms, cx| {
+                                    swarms.decline_merge(swarm, &handle, cx)
+                                })
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_paused_swarm(
+        &self,
+        swarm: SwarmId,
+        title: String,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .w_full()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette::attention().opacity(0.35))
+            .bg(palette::attention().opacity(0.05))
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette::muted())
+                    .child(format!("{title} · swarm paused")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .text_sm()
+                    .text_color(palette::text())
+                    .child(
+                        div()
+                            .pt(px(2.))
+                            .child(icon(IconName::Pause).text_color(palette::attention())),
+                    )
+                    .child(div().flex_1().min_w_0().child(reason)),
+            )
+            .child(
+                h_flex().gap_1p5().child(
+                    Button::new(SharedString::from(format!("resume-{swarm}")))
+                        .label("Resume")
+                        .icon(Icon::new(IconName::Play))
+                        .primary()
+                        .small()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.swarms
+                                .update(cx, |swarms, cx| swarms.resume(swarm, cx))
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_human_message(
+        &self,
+        swarm: SwarmId,
+        message: helm_core::swarm::SwarmMessage,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let swarms = self.swarms.read(cx);
+        let title = swarms
+            .get(swarm)
+            .map(|swarm| swarm.title.clone())
+            .unwrap_or_default();
+        let from_agent = swarms.thread(swarm, &message.from);
+        let from = if message.from == helm_core::swarm::HELM {
+            "Helm".to_string()
+        } else {
+            format!("@{}", message.from)
+        };
+        let seq = message.seq;
+        v_flex()
+            .w_full()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette::hairline())
+            .bg(palette::panel_raised())
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette::muted())
+                    .child(format!("{from} → you · {title}")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .text_sm()
+                    .text_color(palette::text())
+                    .child(
+                        div()
+                            .pt(px(2.))
+                            .child(icon(IconName::MessagesSquare).text_color(palette::accent())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .line_clamp(6)
+                            .child(message.body.clone()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .when_some(from_agent, |row, thread| {
+                        let thread_id = thread.read(cx).id;
+                        row.child(
+                            Button::new(SharedString::from(format!("reply-{swarm}-{seq}")))
+                                .label("Reply")
+                                .outline()
+                                .small()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.swarms.update(cx, |swarms, cx| {
+                                        swarms.dismiss_human_message(swarm, seq, cx)
+                                    });
+                                    this.activate(thread_id, window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("dismiss-{swarm}-{seq}")))
+                            .label("Dismiss")
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.swarms.update(cx, |swarms, cx| {
+                                    swarms.dismiss_human_message(swarm, seq, cx)
+                                })
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_sign_in_ask(
+        &self,
+        thread: Entity<ThreadModel>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let model = thread.read(cx);
+        let thread_id = model.id;
+        let title = model.display_title();
+        let harness = model.harness.name.clone();
+        let options = model.sign_in_options(cx);
+        let mut buttons: Vec<AnyElement> = options
+            .agent
+            .iter()
+            .enumerate()
+            .map(|(index, method)| {
+                let thread = thread.clone();
+                let method_id = method.id.clone();
+                let button = Button::new(SharedString::from(format!(
+                    "rail-sign-in-{thread_id}-{}",
+                    method.id
+                )))
+                .label(method.name.clone())
+                .small();
+                let button = if index == 0 {
+                    button.primary()
+                } else {
+                    button.outline()
+                };
+                button
+                    .on_click(move |_, _, cx| {
+                        let method_id = method_id.clone();
+                        thread.update(cx, |thread, cx| thread.authenticate(method_id, cx));
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        for method in options.terminal {
+            let thread = thread.clone();
+            buttons.push(
+                Button::new(SharedString::from(format!(
+                    "rail-sign-in-terminal-{thread_id}-{}",
+                    method.id
+                )))
+                .label(method.name.clone())
+                .icon(Icon::new(IconName::Terminal))
+                .outline()
+                .small()
+                .on_click(move |_, _, cx| {
+                    let method = method.clone();
+                    thread.update(cx, |thread, cx| thread.open_login(Some(method), cx))
+                })
+                .into_any_element(),
+            );
+        }
+        if let Some(command) = options.login {
+            let thread = thread.clone();
+            buttons.push(
+                Button::new(SharedString::from(format!("rail-login-{thread_id}")))
+                    .label(login_label(&command))
+                    .icon(Icon::new(IconName::Terminal))
+                    .outline()
+                    .small()
+                    .on_click(move |_, _, cx| {
+                        thread.update(cx, |thread, cx| thread.open_login(None, cx))
+                    })
+                    .into_any_element(),
+            );
+        }
+        buttons.push(
+            Button::new(SharedString::from(format!("rail-sign-in-open-{thread_id}")))
+                .label("Open")
+                .ghost()
+                .small()
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.activate(thread_id, window, cx)
+                }))
+                .into_any_element(),
+        );
+        v_flex()
+            .w_full()
+            .gap_2()
+            .p_2p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(palette::attention().opacity(0.35))
+            .bg(palette::attention().opacity(0.05))
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette::muted())
+                    .child(format!("{title} · {harness}")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(palette::text())
+                    .child(icon(IconName::CircleUser).text_color(palette::muted()))
+                    .child(format!("Sign in to {harness}")),
+            )
+            .child(h_flex().gap_1p5().flex_wrap().children(buttons))
+            .into_any_element()
+    }
+
+    /// What the workspace keeps for `root`, made on first use. Its rail
+    /// starts on the swarm's agents and board when the active thread is in
+    /// a swarm, else on its changes.
+    fn folder(&mut self, root: &Path, cx: &App) -> &mut Folder {
+        let in_swarm = self.active_swarm(cx).is_some();
+        self.folders
+            .entry(root.to_path_buf())
+            .or_insert_with(|| Folder {
+                tabs: if in_swarm {
+                    vec![RailTab::Agents, RailTab::Tasks, RailTab::Changes]
+                } else {
+                    vec![RailTab::Changes]
+                },
+                ..Folder::default()
+            })
+    }
+
+    /// Whether a tab applies to the active thread: the swarm's agents and
+    /// board only to swarm threads.
+    fn tab_applies(&self, tab: &RailTab, cx: &App) -> bool {
+        match tab {
+            RailTab::Agents | RailTab::Tasks => self.active_swarm(cx).is_some(),
+            _ => true,
+        }
+    }
+
+    /// The tab the rail shows.
+    fn rail_selection(&self, cx: &App) -> Option<RailSelection> {
+        if self.waiting_tab && self.waiting_selected {
+            return Some(RailSelection::Waiting);
+        }
+        let folder = self
+            .current_root(cx)
+            .and_then(|root| self.folders.get(&root))
+            .and_then(|folder| {
+                folder
+                    .tabs
+                    .get(folder.active)
+                    .filter(|tab| self.tab_applies(tab, cx))
+                    .or_else(|| folder.tabs.iter().find(|tab| self.tab_applies(tab, cx)))
+            });
+        match folder {
+            Some(tab) => Some(RailSelection::Tab(tab.clone())),
+            None => self.waiting_tab.then_some(RailSelection::Waiting),
+        }
+    }
+
+    /// Opens `tab` in the active folder's rail, or shows it if it's open.
+    fn open_tab(&mut self, tab: RailTab, cx: &mut Context<Self>) {
+        if let Some(root) = self.current_root(cx) {
+            self.open_tab_in(root, tab, cx);
+        }
+    }
+
+    /// Opens `tab` in `root`'s rail, or shows it if it's open.
+    fn open_tab_in(&mut self, root: PathBuf, tab: RailTab, cx: &mut Context<Self>) {
+        let folder = self.folder(&root, cx);
+        folder.active = match folder.tabs.iter().position(|open| open.same(&tab)) {
+            Some(index) => index,
+            None => {
+                folder.tabs.push(tab);
+                folder.tabs.len() - 1
+            }
+        };
+        self.waiting_selected = false;
+        self.rail_open = true;
+        self.tab_shown(&root, cx);
+        cx.notify();
+    }
+
+    /// A tab coming into view catches up: Changes looks at the folder again.
+    fn tab_shown(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if let Some(folder) = self.folders.get(root)
+            && matches!(folder.tabs.get(folder.active), Some(RailTab::Changes))
+            && let Some(panel) = &folder.changes
+        {
+            panel.update(cx, |panel, cx| panel.refresh(cx));
+        }
+    }
+
+    fn select_tab(
+        &mut self,
+        root: PathBuf,
+        tab: &RailTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(folder) = self.folders.get_mut(&root)
+            && let Some(index) = folder.tabs.iter().position(|open| open.same(tab))
+        {
+            folder.active = index;
+        }
+        self.waiting_selected = false;
+        self.tab_shown(&root, cx);
+        self.focus_active_terminal(window, cx);
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, root: PathBuf, tab: &RailTab, cx: &mut Context<Self>) {
+        if let Some(folder) = self.folders.get_mut(&root)
+            && let Some(index) = folder.tabs.iter().position(|open| open.same(tab))
+        {
+            // A terminal's shell ends with its tab.
+            folder.tabs.remove(index);
+            if folder.active > index {
+                folder.active -= 1;
+            }
+            folder.active = folder.active.min(folder.tabs.len().saturating_sub(1));
+        }
+        cx.notify();
+    }
+
+    /// A new shell in the active folder, in a tab of its own.
+    fn add_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.current_root(cx) else {
+            return;
+        };
+        let view = cx.new(|cx| TerminalView::new(root.clone(), cx));
+        let folder = self.folder(&root, cx);
+        folder.terminals += 1;
+        let number = folder.terminals;
+        self.open_tab_in(root, RailTab::Terminal { number, view }, cx);
+    }
+
+    /// A new terminal tab, with the keyboard in it.
+    fn open_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_terminal(cx);
+        self.focus_active_terminal(window, cx);
+    }
+
+    /// Puts the keyboard in the shown tab when it's a terminal.
+    fn focus_active_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(RailSelection::Tab(RailTab::Terminal { view, .. })) = self.rail_selection(cx) {
+            let focus = view.read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+        }
+    }
+
+    fn open_waiting(&mut self, cx: &mut Context<Self>) {
+        self.waiting_tab = true;
+        self.waiting_selected = true;
+        self.rail_open = true;
+        cx.notify();
+    }
+
+    fn close_waiting(&mut self, cx: &mut Context<Self>) {
+        self.waiting_tab = false;
+        self.waiting_selected = false;
+        cx.notify();
+    }
+
+    /// The palette, already searching files.
+    fn open_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() {
+            self.open_palette(window, cx);
+        }
+        if let Some(palette) = &self.palette {
+            palette.update(cx, |palette, cx| palette.type_query("/".into(), window, cx));
+        }
+    }
+
+    /// The view for the tab the rail shows, made when first needed.
+    fn rail_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyView> {
+        let root = self.current_root(cx)?;
+        let RailSelection::Tab(tab) = self.rail_selection(cx)? else {
+            return None;
+        };
+        match tab {
+            RailTab::Agents | RailTab::Tasks => {
+                let swarm = self.active_swarm(cx)?;
+                if !self.swarm_panels.contains_key(&swarm) {
+                    let swarms = self.swarms.clone();
+                    let panel = cx.new(|cx| SwarmPanel::new(swarm, swarms, window, cx));
+                    self._subscriptions.push(cx.subscribe_in(
+                        &panel,
+                        window,
+                        |this, _, event: &SwarmPanelEvent, window, cx| match event {
+                            SwarmPanelEvent::Open(thread) => this.activate(*thread, window, cx),
+                        },
+                    ));
+                    self.swarm_panels.insert(swarm, panel);
+                }
+                let panel = self.swarm_panels.get(&swarm)?.clone();
+                let shown = if matches!(tab, RailTab::Tasks) {
+                    SwarmTab::Tasks
+                } else {
+                    SwarmTab::Agents
+                };
+                // A kept panel redraws only when told to.
+                panel.update(cx, |panel, cx| {
+                    if panel.tab != shown {
+                        panel.tab = shown;
+                        cx.notify();
+                    }
+                });
+                Some(panel.into())
+            }
+            RailTab::Changes => {
+                let folder = self.folder(&root, cx);
+                let panel = folder
+                    .changes
+                    .get_or_insert_with(|| cx.new(|cx| ChangesPanel::new(root.clone(), window, cx)))
+                    .clone();
+                Some(panel.into())
+            }
+            RailTab::Files => {
+                if let Some(panel) = &self.folder(&root, cx).files {
+                    return Some(panel.clone().into());
+                }
+                let panel = cx.new(|_| FilesPanel::new(root.clone()));
+                let folder = root.clone();
+                self._subscriptions.push(cx.subscribe_in(
+                    &panel,
+                    window,
+                    move |this, _, event: &FilesEvent, _, cx| match event {
+                        FilesEvent::Open(path) => {
+                            this.open_preview(folder.clone(), path.clone(), None, cx)
+                        }
+                    },
+                ));
+                self.folder(&root, cx).files = Some(panel.clone());
+                Some(panel.into())
+            }
+            RailTab::Thread => None,
+            RailTab::File { view, .. } => Some(view.into()),
+            RailTab::Terminal { view, .. } => Some(view.into()),
+            RailTab::Simulator => Some(simulator::view(cx).into()),
+        }
+    }
+
+    /// Shows a file in a rail tab of its own; a file already open is shown
+    /// again, at `line` when one is given.
+    fn open_preview(
+        &mut self,
+        root: PathBuf,
+        path: String,
+        line: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self
+            .folder(&root, cx)
+            .tabs
+            .iter()
+            .position(|tab| matches!(tab, RailTab::File { path: shown, .. } if *shown == path));
+        let tab = match (open, line) {
+            // Already open, and no line to go to: just show it.
+            (Some(index), None) => self.folder(&root, cx).tabs[index].clone(),
+            _ => {
+                let view = cx.new(|_| FilePreview::new(root.clone(), path.clone(), line));
+                let tab = RailTab::File { path, view };
+                if let Some(index) = open {
+                    self.folder(&root, cx).tabs[index] = tab.clone();
+                }
+                tab
+            }
+        };
+        self.open_tab_in(root, tab, cx);
+    }
+
+    /// The folder file search and previews use: the active thread's, else the
+    /// first project's.
+    fn current_root(&self, cx: &App) -> Option<PathBuf> {
+        self.active_thread(cx)
+            .map(|thread| thread.read(cx).root.clone())
+            .or_else(|| self.projects.first().map(|project| project.root.clone()))
+    }
+
+    fn toggle_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+        } else {
+            self.open_palette(window, cx);
+        }
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let threads: Vec<PaletteThread> = self
+            .projects
+            .iter()
+            .flat_map(|project| {
+                project.threads.iter().map(|thread| {
+                    let thread = thread.read(cx);
+                    PaletteThread {
+                        id: thread.id,
+                        title: thread.display_title().to_string(),
+                        detail: format!("{} · {}", project.name, thread.harness.name),
+                    }
+                })
+            })
+            .collect();
+        let root = self.current_root(cx);
+        let palette = cx.new(|cx| Palette::new(threads, root, window, cx));
+        self._subscriptions.push(cx.subscribe_in(
+            &palette,
+            window,
+            |this, _, event: &PaletteEvent, window, cx| match event {
+                PaletteEvent::Dismiss => this.close_palette(window, cx),
+                PaletteEvent::Pick(target) => {
+                    let target = target.clone();
+                    this.close_palette(window, cx);
+                    this.run_palette_target(target, window, cx);
+                }
+            },
+        ));
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_none() {
+            return;
+        }
+        match self.active.and_then(|id| self.views.get(&id)) {
+            Some(view) => view.update(cx, |view, cx| view.focus_composer(window, cx)),
+            None => self.focus_handle.focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn run_palette_target(
+        &mut self,
+        target: PaletteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            PaletteTarget::Thread(id) => self.activate(id, window, cx),
+            PaletteTarget::File { path, line } => {
+                if let Some(root) = self.current_root(cx) {
+                    self.open_preview(root, path, line, cx);
+                }
+            }
+            PaletteTarget::Action(action) => match action {
+                PaletteAction::NewThread => self.new_thread(&NewThread, window, cx),
+                PaletteAction::NewSwarm => self.new_swarm(&NewSwarm, window, cx),
+                PaletteAction::OpenSettings => {
+                    if self.settings.is_none() {
+                        self.toggle_settings(&OpenSettings, window, cx)
+                    }
+                }
+                PaletteAction::OpenProject => self.open_project(&OpenProject, window, cx),
+                PaletteAction::ToggleSidebar => {
+                    self.sidebar_open = !self.sidebar_open;
+                    cx.notify();
+                }
+                PaletteAction::ToggleRail => {
+                    self.rail_open = !self.rail_open;
+                    cx.notify();
+                }
+                PaletteAction::ShowChanges => self.open_tab(RailTab::Changes, cx),
+                PaletteAction::ShowFiles => self.open_tab(RailTab::Files, cx),
+                PaletteAction::StopTurn => {
+                    if let Some(thread) = self.active_thread(cx) {
+                        thread.update(cx, |thread, cx| thread.cancel(cx));
+                    }
+                }
+            },
+        }
+    }
+
+    /// Starts a swarm in the active project as if from the sheet
+    /// (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_swarm(
+        &mut self,
+        goal: String,
+        kind: SwarmKind,
+        agents: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self
+            .active_project(cx)
+            .or_else(|| self.projects.first().map(|project| project.id))
+        else {
+            return;
+        };
+        if goal.trim().is_empty() {
+            // Just show the sheet.
+            self.open_swarm_sheet(project, window, cx);
+            if let Some(sheet) = &self.swarm_sheet {
+                sheet.update(cx, |sheet, cx| {
+                    sheet.set_goal(
+                        "Add a parser for the config format, with tests and docs.",
+                        kind,
+                        agents,
+                        window,
+                        cx,
+                    )
+                });
+            }
+            return;
+        }
+        let harness = AppState::global(cx).default_harness();
+        let root = self
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .map(|p| p.root.clone());
+        let can_branch = root
+            .and_then(|root| helm_git::Repo::discover(&root))
+            .is_some_and(|repo| repo.has_commits());
+        self.start_swarm(
+            SwarmPlan {
+                project,
+                kind,
+                goal,
+                harnesses: vec![harness; agents.clamp(1, crate::swarm_view::MAX_AGENTS)],
+                worktrees: can_branch,
+                max_workers: agents.clamp(1, crate::swarm_view::MAX_AGENTS) as u32,
+                merge_policy: if std::env::var("HELM_DEV_LEAD_MERGES")
+                    .is_ok_and(|value| value == "1")
+                {
+                    helm_core::swarm::MergePolicy::LeadMerges
+                } else {
+                    helm_core::swarm::MergePolicy::AskHuman
+                },
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the Agents page, on the registry tab with `query` when given
+    /// (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_settings(
+        &mut self,
+        query: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.is_none() {
+            self.toggle_settings(&OpenSettings, window, cx);
+        }
+        if let (Some(query), Some(settings)) = (query, &self.settings) {
+            settings.update(cx, |settings, cx| settings.dev_search(query, window, cx));
+        }
+    }
+
+    /// Archives, restores or deletes threads (development builds only; see
+    /// `HELM_DEV_THREADS` in dev.rs).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_thread_op(&mut self, op: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let newest = self
+            .projects
+            .iter()
+            .filter_map(|project| project.archived.first())
+            .max_by_key(|archived| archived.archived_at)
+            .map(|archived| archived.record.id);
+        match op {
+            "archive" => {
+                if let Some(id) = self.active {
+                    self.archive_thread(id, window, cx);
+                }
+            }
+            "show" => {
+                for project in &mut self.projects {
+                    project.show_archived = !project.archived.is_empty();
+                }
+                cx.notify();
+            }
+            "restore" => {
+                if let Some(id) = newest {
+                    self.restore_thread(id, window, cx);
+                }
+            }
+            "delete" => {
+                if let Some(id) = newest {
+                    self.delete_thread(id, window, cx);
+                }
+            }
+            "confirm" => {
+                if let Some(id) = newest {
+                    self.confirm_delete(id, window, cx);
+                }
+            }
+            _ => tracing::warn!(op, "unknown HELM_DEV_THREADS op"),
+        }
+    }
+
+    /// Switches the active thread's agent (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_switch_agent(&mut self, harness: &str, cx: &mut Context<Self>) {
+        let harness = AppState::global(cx).harness_or_unknown(harness);
+        if let Some(thread) = self.active_thread(cx) {
+            thread.update(cx, |thread, cx| thread.set_harness(harness, cx));
+        }
+    }
+
+    /// Sends `text` in the active thread (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_send(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(thread) = self.active_thread(cx) {
+            thread.update(cx, |thread, cx| thread.send_prompt(text.to_string(), cx));
+        }
+    }
+
+    /// Puts `text` in the active thread's composer (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active.and_then(|id| self.views.get(&id)).cloned() {
+            view.update(cx, |view, cx| view.dev_set_draft(text, window, cx));
+        }
+    }
+
+    /// Removes the project with this name, without asking (development
+    /// builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_remove_project(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self
+            .projects
+            .iter()
+            .find(|project| project.name.as_ref() == name)
+            .map(|project| project.id)
+        {
+            self.remove_project(id, window, cx);
+        }
+    }
+
+    /// Signs waiting threads in by `route` (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_sign_in(&mut self, route: &str, cx: &mut Context<Self>) {
+        if let Some(terminal) = self.login.clone() {
+            if terminal.read(cx).dev_finished() {
+                terminal.update(cx, |_, cx| cx.emit(LoginEvent::Closed));
+            }
+            return;
+        }
+        let waiting = self
+            .projects
+            .iter()
+            .flat_map(|project| project.threads.iter())
+            .find(|thread| thread.read(cx).needs_sign_in())
+            .cloned();
+        let Some(thread) = waiting else {
+            return;
+        };
+        if route == "login" {
+            thread.update(cx, |thread, cx| thread.open_login(None, cx));
+        } else if let Some(key) = route.strip_prefix("key:")
+            && let Some(variable) = thread.read(cx).sign_in_options(cx).api_key
+        {
+            let key = key.to_string();
+            thread.update(cx, |thread, cx| thread.use_api_key(variable, key, cx));
+        }
+    }
+
+    /// Opens the palette with a query typed in (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_palette(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() {
+            self.open_palette(window, cx);
+        }
+        if let Some(palette) = &self.palette {
+            palette.update(cx, |palette, cx| palette.type_query(query, window, cx));
+        }
+    }
+
+    /// The rail's width, kept narrow enough to leave the thread its room.
+    fn rail_width(&self, window: &Window) -> Pixels {
+        let sidebar = if self.sidebar_open { SIDEBAR_WIDTH } else { 0. };
+        let widest =
+            (window.bounds().size.width - px(sidebar + CENTER_MIN_WIDTH)).max(px(RAIL_MIN_WIDTH));
+        self.rail_width.clamp(px(RAIL_MIN_WIDTH), widest)
+    }
+
+    /// The strip on the rail's left edge that drags it wider or narrower;
+    /// a double-click puts it back.
+    fn render_rail_handle(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("rail-resize")
+            .group("rail-resize")
+            .absolute()
+            .top_0()
+            .left(px(-4.))
+            .h_full()
+            .w(px(8.))
+            .cursor_ew_resize()
+            .on_drag(DraggedRail, |_, _, _, cx| cx.new(|_| DraggedRail))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.rail_width = px(RAIL_WIDTH);
+                    this.save_rail_width(cx);
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(3.))
+                    .h_full()
+                    .w(px(2.))
+                    .group_hover("rail-resize", |style| {
+                        style.bg(palette::accent().opacity(0.5))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn save_rail_width(&self, cx: &mut Context<Self>) {
+        if let Some(store) = AppState::global(cx).store() {
+            store.set_setting(RAIL_WIDTH_SETTING, &f32::from(self.rail_width).to_string());
+        }
+    }
+
+    fn render_rail(
+        &self,
+        panel: Option<AnyView>,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selection = self.rail_selection(cx);
+        let strip = self.render_rail_tabs(selection.as_ref(), cx);
+        let scrolling = |child: AnyElement| {
+            div()
+                .id("rail-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_3()
+                .child(child)
+                .into_any_element()
+        };
+        let body = match selection {
+            Some(RailSelection::Waiting) => scrolling(self.render_waiting(cx)),
+            Some(RailSelection::Tab(RailTab::Thread)) => scrolling(self.render_thread_details(cx)),
+            // Panels fill the tab and scroll themselves, so they're kept
+            // while the rest of the window redraws.
+            Some(RailSelection::Tab(_)) => div()
+                .flex_1()
+                .min_h_0()
+                .children(panel.map(|panel| panel.cached(filled())))
+                .into_any_element(),
+            None => self.render_rail_empty(cx),
+        };
+        let content = v_flex()
+            .size_full()
+            .bg(palette::panel())
+            .border_l_1()
+            .border_color(palette::hairline())
+            .child(strip)
+            .child(body);
+        div()
+            .relative()
+            .h_full()
+            .w(width)
+            .flex_shrink_0()
+            .child(content)
+            .child(self.render_rail_handle(cx))
+            .into_any_element()
+    }
+
+    /// Everything waiting on the human, across threads and swarms.
+    fn render_waiting(&self, cx: &mut Context<Self>) -> AnyElement {
+        let asks = self.pending_asks(cx);
+        let sign_ins = self.pending_sign_ins(cx);
+        let (paused, inbox, merges) = {
+            let swarms = self.swarms.read(cx);
+            (
+                swarms.paused(),
+                swarms.human_inbox(),
+                swarms.merge_requests(),
+            )
+        };
+        let mut cards: Vec<AnyElement> = paused
+            .into_iter()
+            .map(|(swarm, title, reason)| self.render_paused_swarm(swarm, title, reason, cx))
+            .collect();
+        cards.extend(
+            sign_ins
+                .into_iter()
+                .map(|thread| self.render_sign_in_ask(thread, cx)),
+        );
+        cards.extend(asks.into_iter().map(|ask| self.render_ask(ask, cx)));
+        cards.extend(
+            merges
+                .into_iter()
+                .map(|(swarm, request)| self.render_merge_request(swarm, request, cx)),
+        );
+        cards.extend(
+            inbox
+                .into_iter()
+                .map(|(swarm, message)| self.render_human_message(swarm, message, cx)),
+        );
+        if cards.is_empty() {
+            return v_flex()
+                .items_center()
+                .gap_2()
+                .pt_10()
+                .text_sm()
+                .text_color(palette::subtle())
+                .child(icon(IconName::ShieldCheck).text_color(palette::subtle()))
+                .child("Nothing is waiting on you")
+                .into_any_element();
+        }
+        v_flex().gap_2().children(cards).into_any_element()
+    }
+
+    /// The active thread's agent, settings, folder and usage.
+    fn render_thread_details(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut details: Vec<(String, String)> = Vec::new();
+        if let Some(thread) = self.active_thread(cx) {
+            let thread = thread.read(cx);
+            details.push(("Status".into(), thread.status.label().into()));
+            details.push(("Harness".into(), thread.harness.name.clone()));
+            if let Some(agent) = &thread.agent_name {
+                details.push(("Agent".into(), agent.clone()));
+            }
+            for option in &thread.transcript.config {
+                if let ConfigKind::Select { .. } = option.kind {
+                    details.push((option.name.clone(), option.current_label()));
+                }
+            }
+            details.push(("Folder".into(), thread.root.display().to_string()));
+            if let Some(usage) = &thread.transcript.usage {
+                if usage.context_size > 0 {
+                    details.push((
+                        "Context".into(),
+                        format!(
+                            "{} of {} tokens ({}%)",
+                            items::compact_tokens(usage.used_tokens),
+                            items::compact_tokens(usage.context_size),
+                            (usage.used_tokens * 100 / usage.context_size.max(1)).min(100)
+                        ),
+                    ));
+                }
+                if let Some((amount, currency)) = &usage.cost {
+                    details.push(("Cost".into(), format!("{amount:.2} {currency}")));
+                }
+            }
+            if let Some(totals) = thread.transcript.token_totals() {
+                details.push(("Tokens in this thread".into(), items::usage_label(&totals)));
+            }
+        }
+        v_flex()
+            .gap_3()
+            .children(details.into_iter().map(|(label, value)| {
+                v_flex()
+                    .gap_0p5()
+                    .child(div().text_xs().text_color(palette::subtle()).child(label))
+                    .child(div().text_sm().text_color(palette::text()).child(value))
+            }))
+            .into_any_element()
+    }
+
+    /// The rail with every tab closed: ways to open one.
+    fn render_rail_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let add = |id: &'static str, label: SharedString, name: IconName| {
+            Button::new(id)
+                .label(label)
+                .icon(Icon::new(name))
+                .outline()
+                .small()
+        };
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .text_center()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(palette::subtle())
+                    .child("Open a tab"),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .justify_center()
+                    .child(
+                        add(
+                            "rail-empty-changes",
+                            RailTab::Changes.label(),
+                            RailTab::Changes.icon(),
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.open_tab(RailTab::Changes, cx),
+                        )),
+                    )
+                    .child(
+                        add(
+                            "rail-empty-files",
+                            RailTab::Files.label(),
+                            RailTab::Files.icon(),
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.open_tab(RailTab::Files, cx),
+                        )),
+                    )
+                    .child(
+                        add(
+                            "rail-empty-terminal",
+                            "Terminal".into(),
+                            IconName::SquareTerminal,
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.open_terminal_tab(window, cx),
+                        )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The row of open tabs, then the menu that adds one.
+    fn render_rail_tabs(
+        &self,
+        selection: Option<&RailSelection>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let this = cx.entity();
+        let mut chips: Vec<AnyElement> = Vec::new();
+        if self.waiting_tab {
+            let count = self.waiting_count(cx);
+            let (select, close) = (this.clone(), this.clone());
+            chips.push(rail_tab_chip(
+                "rail-tab-waiting".into(),
+                IconName::Inbox,
+                "Waiting on you".into(),
+                None,
+                matches!(selection, Some(RailSelection::Waiting)),
+                count,
+                move |_, cx| select.update(cx, |this, cx| this.open_waiting(cx)),
+                move |_, cx| close.update(cx, |this, cx| this.close_waiting(cx)),
+            ));
+        }
+        if let Some(root) = self.current_root(cx)
+            && let Some(folder) = self.folders.get(&root)
+        {
+            for (index, tab) in folder.tabs.iter().enumerate() {
+                if !self.tab_applies(tab, cx) {
+                    continue;
+                }
+                let selected =
+                    matches!(selection, Some(RailSelection::Tab(shown)) if shown.same(tab));
+                let tooltip = match tab {
+                    RailTab::File { path, .. } => Some(SharedString::from(path.clone())),
+                    _ => None,
+                };
+                let (select, close) = (this.clone(), this.clone());
+                let (select_root, close_root) = (root.clone(), root.clone());
+                let (select_tab, close_tab) = (tab.clone(), tab.clone());
+                chips.push(rail_tab_chip(
+                    SharedString::from(format!("rail-tab-{index}")),
+                    tab.icon(),
+                    tab.label(),
+                    tooltip,
+                    selected,
+                    0,
+                    move |window, cx| {
+                        select.update(cx, |this, cx| {
+                            this.select_tab(select_root.clone(), &select_tab, window, cx)
+                        })
+                    },
+                    move |_, cx| {
+                        close.update(cx, |this, cx| {
+                            this.close_tab(close_root.clone(), &close_tab, cx)
+                        })
+                    },
+                ));
+            }
+        }
+
+        let in_swarm = self.active_swarm(cx).is_some();
+        let simulator = simulator::available(cx);
+        let add_menu = Button::new("rail-add")
+            .icon(Icon::new(IconName::Plus))
+            .ghost()
+            .small()
+            .tooltip("Open a tab")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                let item = |tab: RailTab| {
+                    let this = this.clone();
+                    let label = match tab {
+                        RailTab::Thread => "Thread details".into(),
+                        ref tab => tab.label(),
+                    };
+                    PopupMenuItem::new(label)
+                        .icon(tab.icon())
+                        .on_click(move |_, _, cx| {
+                            let tab = tab.clone();
+                            this.update(cx, |this, cx| this.open_tab(tab, cx))
+                        })
+                };
+                if in_swarm {
+                    menu = menu.item(item(RailTab::Agents)).item(item(RailTab::Tasks));
+                }
+                menu = menu
+                    .item(item(RailTab::Changes))
+                    .item(item(RailTab::Files))
+                    .item({
+                        let this = this.clone();
+                        PopupMenuItem::new("Terminal")
+                            .icon(IconName::SquareTerminal)
+                            .on_click(move |_, window, cx| {
+                                this.update(cx, |this, cx| this.open_terminal_tab(window, cx))
+                            })
+                    })
+                    .when(simulator, |menu| {
+                        let this = this.clone();
+                        menu.item(
+                            PopupMenuItem::new("Simulator")
+                                .icon(IconName::Smartphone)
+                                .on_click(move |_, _, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.open_tab(RailTab::Simulator, cx)
+                                    })
+                                }),
+                        )
+                    })
+                    .item({
+                        let this = this.clone();
+                        PopupMenuItem::new("Open a file…")
+                            .icon(IconName::FileText)
+                            .on_click(move |_, window, cx| {
+                                this.update(cx, |this, cx| this.open_file_search(window, cx))
+                            })
+                    });
+                if !in_swarm {
+                    menu = menu.item(item(RailTab::Thread));
+                }
+                menu.separator().item({
+                    let this = this.clone();
+                    PopupMenuItem::new("Waiting on you")
+                        .icon(IconName::Inbox)
+                        .on_click(move |_, _, cx| this.update(cx, |this, cx| this.open_waiting(cx)))
+                })
+            });
+
+        h_flex()
+            .h(px(38.))
+            .flex_shrink_0()
+            .bg(palette::base())
+            .border_b_1()
+            .border_color(palette::hairline())
+            .child(
+                h_flex()
+                    .id("rail-tab-strip")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .children(chips),
+            )
+            .child(div().flex_shrink_0().px_1().child(add_menu))
+            .into_any_element()
+    }
+
+    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                Icon::new(IconName::UsersRound)
+                    .size(px(32.))
+                    .text_color(palette::subtle()),
+            )
+            .child(div().text_lg().text_color(palette::text()).child("Helm"))
+            .map(|welcome| {
+                match self
+                    .projects
+                    .first()
+                    .map(|project| (project.id, project.name.clone()))
+                {
+                    // A project is open: start something in it.
+                    Some((project, name)) => welcome
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(palette::muted())
+                                .child(format!("Start a thread or a swarm in {name}.")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("welcome-thread")
+                                        .label("New thread")
+                                        .icon(Icon::new(IconName::SquarePen))
+                                        .primary()
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.new_thread_in(project, window, cx)
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    Button::new("welcome-swarm")
+                                        .label("New swarm")
+                                        .icon(Icon::new(IconName::UsersRound))
+                                        .outline()
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.open_swarm_sheet(project, window, cx)
+                                            },
+                                        )),
+                                ),
+                        ),
+                    None => welcome
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(palette::muted())
+                                .child("Open a project to start a thread with any agent."),
+                        )
+                        .child(
+                            Button::new("welcome-open")
+                                .label("Open Project…")
+                                .primary()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.open_project(&OpenProject, window, cx)
+                                })),
+                        ),
+                }
+            })
+            .into_any_element()
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_view = self.active.and_then(|id| self.views.get(&id)).cloned();
+        let title_bar = self.render_title_bar(cx);
+        let sidebar = self.sidebar_open.then(|| self.render_sidebar(cx));
+        let rail = if self.rail_open {
+            let panel = self.rail_panel(window, cx);
+            let width = self.rail_width(window);
+            Some(self.render_rail(panel, width, cx))
+        } else {
+            None
+        };
+        // Big views are kept from frame to frame (cached): the workspace
+        // redraws often (a spinner, a thread's status), and they redraw only
+        // when they themselves change.
+        let center = match (self.settings.clone(), active_view) {
+            (Some(settings), _) => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(settings.cached(filled()))
+                .into_any_element(),
+            (None, Some(view)) => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(view.cached(filled()))
+                .into_any_element(),
+            (None, None) => self.render_welcome(cx),
+        };
+        let background = cx.theme().colors.background;
+        let palette_overlay = self.palette.clone().map(|palette| {
+            div()
+                .id("palette-scrim")
+                .absolute()
+                .inset_0()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(96.))
+                .bg(palette::scrim())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.close_palette(window, cx)
+                    }),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(palette),
+                )
+        });
+
+        // The sign-in terminal doesn't close on a stray click: it may be
+        // halfway through a login.
+        let login_overlay = self.login.clone().map(|terminal| {
+            div()
+                .id("login-scrim")
+                .absolute()
+                .inset_0()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(72.))
+                .bg(palette::scrim())
+                .child(terminal)
+        });
+        let sheet_overlay = self.swarm_sheet.clone().map(|sheet| {
+            div()
+                .id("sheet-scrim")
+                .absolute()
+                .inset_0()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(80.))
+                .bg(palette::scrim())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.close_swarm_sheet(window, cx)
+                    }),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(sheet),
+                )
+        });
+
+        v_flex()
+            .id("workspace")
+            .key_context("Workspace")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .bg(background)
+            .text_color(palette::text())
+            .on_action(cx.listener(Self::open_project))
+            .on_action(cx.listener(Self::new_thread))
+            .on_action(cx.listener(Self::close_thread))
+            .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(Self::new_swarm))
+            .on_action(cx.listener(Self::toggle_settings))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_open = !this.sidebar_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRail, _, cx| {
+                this.rail_open = !this.rail_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.swarm_sheet.is_some() {
+                    this.close_swarm_sheet(window, cx);
+                } else if this.settings.is_some() {
+                    this.close_settings(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &StopTurn, _, cx| {
+                if let Some(thread) = this.active_thread(cx) {
+                    thread.update(cx, |thread, cx| thread.cancel(cx));
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &PreviousThread, window, cx| this.cycle(-1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NextThread, window, cx| this.cycle(1, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                if let Some(view) = this.active.and_then(|id| this.views.get(&id)) {
+                    view.update(cx, |view, cx| view.focus_composer(window, cx));
+                }
+            }))
+            .child(title_bar)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    // Dragging the rail's edge: it ends at the window's right.
+                    .on_drag_move(cx.listener(
+                        |this, event: &DragMoveEvent<DraggedRail>, window, cx| {
+                            this.rail_width = event.bounds.right() - event.event.position.x;
+                            this.rail_width = this.rail_width(window);
+                            cx.notify();
+                        },
+                    ))
+                    .children(sidebar)
+                    .child(center)
+                    .children(rail),
+            )
+            .on_drop(cx.listener(|this, _: &DraggedRail, _, cx| this.save_rail_width(cx)))
+            .children(sheet_overlay)
+            .children(login_overlay)
+            .children(palette_overlay)
+    }
+}
+
+/// What the rail's edge drags. It draws nothing: the edge is the handle.
+struct DraggedRail;
+
+impl Render for DraggedRail {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// The rail width saved from an earlier run, if any.
+fn saved_rail_width(cx: &App) -> f32 {
+    AppState::global(cx)
+        .store()
+        .and_then(|store| store.setting(RAIL_WIDTH_SETTING).ok().flatten())
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|width| width.is_finite())
+        .unwrap_or(RAIL_WIDTH)
+}
+
+/// How a kept (cached) view is laid out: filling its slot.
+fn filled() -> StyleRefinement {
+    StyleRefinement::default().size_full()
+}
+
+/// What a rail tab shows.
+#[derive(Clone)]
+enum RailTab {
+    /// The swarm's agents and board (swarm threads only).
+    Agents,
+    Tasks,
+    /// The folder's uncommitted changes, as diffs.
+    Changes,
+    /// The folder's file tree.
+    Files,
+    /// The active thread's agent, settings and usage.
+    Thread,
+    /// One file.
+    File {
+        path: String,
+        view: Entity<FilePreview>,
+    },
+    /// A shell in the folder.
+    Terminal {
+        number: usize,
+        view: Entity<TerminalView>,
+    },
+    /// The iOS Simulator (one for the whole app).
+    Simulator,
+}
+
+impl RailTab {
+    /// Whether two tabs are the same one: there's one of each kind per
+    /// folder, except files (one per file) and terminals.
+    fn same(&self, other: &RailTab) -> bool {
+        match (self, other) {
+            (Self::File { path: a, .. }, Self::File { path: b, .. }) => a == b,
+            (Self::Terminal { view: a, .. }, Self::Terminal { view: b, .. }) => a == b,
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        }
+    }
+
+    fn label(&self) -> SharedString {
+        match self {
+            Self::Agents => "Agents".into(),
+            Self::Tasks => "Tasks".into(),
+            Self::Changes => "Changes".into(),
+            Self::Files => "Files".into(),
+            Self::Thread => "Thread".into(),
+            Self::File { path, .. } => path.rsplit('/').next().unwrap_or(path).to_string().into(),
+            Self::Simulator => "Simulator".into(),
+            Self::Terminal { number: 1, .. } => "Terminal".into(),
+            Self::Terminal { number, .. } => format!("Terminal {number}").into(),
+        }
+    }
+
+    fn icon(&self) -> IconName {
+        match self {
+            Self::Agents => IconName::UsersRound,
+            Self::Tasks => IconName::ListChecks,
+            Self::Changes => IconName::GitCompare,
+            Self::Files => IconName::Folder,
+            Self::Thread => IconName::Info,
+            Self::File { .. } => IconName::FileText,
+            Self::Terminal { .. } => IconName::SquareTerminal,
+            Self::Simulator => IconName::Smartphone,
+        }
+    }
+}
+
+/// What the workspace keeps for one folder (a project's root or a
+/// worktree): its rail tabs, its Changes and Files panels once shown, and
+/// the branch checked out there.
+#[derive(Default)]
+struct Folder {
+    tabs: Vec<RailTab>,
+    active: usize,
+    /// Terminals opened here so far, for naming the next one.
+    terminals: usize,
+    changes: Option<Entity<ChangesPanel>>,
+    files: Option<Entity<FilesPanel>>,
+    branch: Option<String>,
+    branch_checked: Option<Instant>,
+}
+
+/// What the rail is showing.
+enum RailSelection {
+    Waiting,
+    Tab(RailTab),
+}
+
+/// A tab in the rail's strip: icon, name, a count when there's one, and a
+/// close button that shows on hover (always on the selected tab).
+#[allow(clippy::too_many_arguments)]
+fn rail_tab_chip(
+    id: SharedString,
+    name: IconName,
+    label: SharedString,
+    tooltip: Option<SharedString>,
+    selected: bool,
+    count: usize,
+    on_select: impl Fn(&mut Window, &mut App) + 'static,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let group = SharedString::from(format!("{id}-group"));
+    h_flex()
+        .id(id.clone())
+        .group(group.clone())
+        .h_full()
+        // Tabs give up width as more open, down to their icon and close
+        // button; past that, the strip scrolls.
+        .min_w(px(if selected { 124. } else { 44. }))
+        .max_w(px(200.))
+        .pl_2p5()
+        .pr_1()
+        .gap_1p5()
+        .border_r_1()
+        .border_color(palette::hairline())
+        .text_xs()
+        .cursor_pointer()
+        .when(selected, |tab| {
+            tab.bg(palette::panel())
+                .text_color(palette::text())
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!selected, |tab| {
+            tab.text_color(palette::muted())
+                .hover(|style| style.text_color(palette::text()))
+        })
+        .tooltip({
+            // Narrow tabs show only their icon; the name is always a hover away.
+            let tooltip = tooltip.unwrap_or_else(|| label.clone());
+            move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)
+        })
+        .on_click(move |_, window, cx| on_select(window, cx))
+        .child(div().flex_shrink_0().child(Icon::new(name).size(px(14.))))
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .when(count > 0, |tab| {
+            tab.child(
+                div()
+                    .px(px(5.))
+                    .rounded_full()
+                    .bg(palette::attention().opacity(0.18))
+                    .text_color(palette::attention())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(count.to_string()),
+            )
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-close")))
+                .size(px(18.))
+                .flex_shrink_0()
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(palette::subtle())
+                .hover(|style| style.bg(palette::hover()).text_color(palette::text()))
+                .when(!selected, |close| {
+                    close
+                        .invisible()
+                        .group_hover(group, |style| style.visible())
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_close(window, cx);
+                })
+                .child(Icon::new(IconName::Close).size(px(12.))),
+        )
+        .into_any_element()
+}
+
+/// The project to open at launch: a path argument, or the working directory
+/// when Helm is started from a terminal inside a project.
+fn initial_project() -> Option<PathBuf> {
+    if let Some(arg) = std::env::args().nth(1) {
+        let path = PathBuf::from(arg);
+        if path.is_dir() {
+            return path.canonicalize().ok();
+        }
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let is_root = cwd.parent().is_none();
+    let is_home = dirs::home_dir().is_some_and(|home| home == cwd);
+    (!is_root && !is_home).then_some(cwd)
+}
+
+/// On first run, adds the project folders Helm 1 knew about.
+fn import_legacy_projects(store: &Store) {
+    const DONE: &str = "import.helm1_projects";
+    if store.setting(DONE).ok().flatten().is_some() {
+        return;
+    }
+    // Only a fresh database gets the import.
+    if !store
+        .load_projects()
+        .is_ok_and(|projects| projects.is_empty())
+    {
+        store.set_setting(DONE, "1");
+        return;
+    }
+    let legacy = store.path().with_file_name("state.db");
+    let now = now_ms();
+    for root in helm_store::legacy_project_roots(&legacy) {
+        store.save_project(ProjectRecord {
+            id: ProjectId::new(),
+            name: project_name(&root),
+            root,
+            collapsed: true,
+            created_at: now,
+            last_opened_at: now,
+        });
+    }
+    store.set_setting(DONE, "1");
+    store.flush();
+}
+
+fn project_name(root: &Path) -> String {
+    root.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| root.display().to_string())
+}

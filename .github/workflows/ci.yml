@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # Everything but the desktop app (helm-app), which builds on macOS only
+  # until Phase 6 adds Linux and Windows desktop builds.
+  CORE_CRATES: >-
+    -p helm-core -p helm-acp -p helm-harness -p helm-store -p helm-git
+    -p helm-mcp -p helm-testkit
+
+jobs:
+  # The full app, including GPUI, builds and is tested on macOS.
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked
+      # The development switches (crates/helm-app/src/dev.rs) only build with
+      # this feature, so lint them separately.
+      - run: cargo clippy --workspace --all-targets --locked --features helm-app/dev-tools
+      - run: cargo test --workspace --locked
+
+  # The rest is platform-independent. Linux must pass. Windows is reported
+  # but doesn't block yet: Windows support (named pipes, job objects, paths)
+  # is hardened in Phase 6.
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ startsWith(matrix.os, 'windows') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --locked ${{ env.CORE_CRATES }}
+      - run: cargo test --locked ${{ env.CORE_CRATES }}
