@@ -145,21 +145,21 @@ pub fn find_program(name: &str, path: &str) -> Option<PathBuf> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = path.metadata() else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && can_run(&metadata))
+}
+
+#[cfg(unix)]
+fn can_run(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+/// Windows has no execute bit: the extensions `find_program` tries decide
+/// what runs.
+#[cfg(not(unix))]
+fn can_run(_: &std::fs::Metadata) -> bool {
+    true
 }
 
 #[cfg(test)]
