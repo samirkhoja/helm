@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -183,20 +184,32 @@ pub struct FilePreview {
     /// Where the file is on disk, worked out once (for Reveal and Open).
     absolute: PathBuf,
     lines: Result<Vec<SharedString>, String>,
+    /// A Markdown file, rendered; `None` for any other file.
+    markdown: Option<Entity<TextViewState>>,
+    /// Shows a Markdown file's source instead.
+    show_source: bool,
     /// The 1-based line to show and highlight, from a search hit.
     line: Option<u32>,
     scroll: UniformListScrollHandle,
 }
 
 impl FilePreview {
-    pub fn new(root: PathBuf, path: String, line: Option<u32>) -> Self {
-        let lines = helm_git::read_text_file(&root, &path, MAX_PREVIEW_BYTES)
-            .map(|text| {
-                text.lines()
-                    .map(|line| SharedString::from(line.to_string()))
-                    .collect()
-            })
+    pub fn new(root: PathBuf, path: String, line: Option<u32>, cx: &mut Context<Self>) -> Self {
+        let text = helm_git::read_text_file(&root, &path, MAX_PREVIEW_BYTES)
             .map_err(|error| error.to_string());
+        let lines = text.as_ref().map_err(Clone::clone).map(|text| {
+            text.lines()
+                .map(|line| SharedString::from(line.to_string()))
+                .collect()
+        });
+        // Only the part in view is drawn, so long documents scroll smoothly.
+        let markdown = text.ok().filter(|_| is_markdown(&path)).map(|text| {
+            cx.new(|cx| {
+                TextViewState::markdown(&text, cx)
+                    .scrollable(true)
+                    .selectable(true)
+            })
+        });
         let scroll = UniformListScrollHandle::new();
         if let Some(line) = line.filter(|line| *line > 0) {
             scroll.scroll_to_item(line as usize - 1, ScrollStrategy::Center);
@@ -206,10 +219,18 @@ impl FilePreview {
             path,
             absolute,
             lines,
+            markdown,
+            // A search hit opens on its line, in the source.
+            show_source: line.is_some(),
             line,
             scroll,
         }
     }
+}
+
+fn is_markdown(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.ends_with(".md") || path.ends_with(".markdown")
 }
 
 impl Render for FilePreview {
@@ -250,6 +271,27 @@ impl Render for FilePreview {
                             .child(dir),
                     ),
             )
+            .when(self.markdown.is_some(), |header| {
+                header.child(
+                    Button::new("preview-markdown")
+                        .label(if self.show_source {
+                            "Preview"
+                        } else {
+                            "Source"
+                        })
+                        .ghost()
+                        .small()
+                        .tooltip(if self.show_source {
+                            "Show it rendered"
+                        } else {
+                            "Show the Markdown source"
+                        })
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.show_source = !this.show_source;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Button::new("preview-copy")
                     .icon(Icon::new(IconName::Copy))
@@ -277,7 +319,17 @@ impl Render for FilePreview {
                     .on_click(move |_, _, cx| cx.reveal_path(&absolute)),
             );
 
+        let rendered = self.markdown.as_ref().filter(|_| !self.show_source);
         let body = match &self.lines {
+            Ok(_) if rendered.is_some() => div()
+                .flex_1()
+                .min_h_0()
+                .px_5()
+                .pt_3()
+                .text_sm()
+                .text_color(palette::text())
+                .children(rendered.map(|state| TextView::new(state).size_full()))
+                .into_any_element(),
             Err(error) => div()
                 .p_4()
                 .text_sm()

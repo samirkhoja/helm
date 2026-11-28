@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 
 use super::{Actor, MessageKind, Swarm, SwarmEffect, SwarmKind, SwarmRole, Task, TaskStatus};
+use crate::ConfigChoice;
 
 /// Every tool name, for recognizing Helm's tools in permission requests.
 pub const TOOL_NAMES: &[&str] = &[
@@ -60,15 +61,18 @@ fn lead_tools() -> Vec<ToolDef> {
             name: "worker_spawn",
             description: "Start a worker on a task: an existing one (task) or a new one (title, \
                           detail). It gets its own worktree and branch, takes the task as its \
-                          brief, and works until it completes it. harness picks the agent (see \
-                          harness_list); the default is yours.",
+                          brief, and works until it completes it. harness, model and reasoning \
+                          pick its agent and that agent's model and reasoning level (see \
+                          harness_list); left out, the worker gets the swarm's defaults.",
             input_schema: schema(
                 json!({
                     "task": number("An existing task to work on."),
                     "title": { "type": "string", "description": "Title of a new task, instead of task." },
                     "detail": { "type": "string", "description": "What done looks like, for a new task." },
                     "brief": { "type": "string", "description": "Extra instructions for the worker." },
-                    "harness": { "type": "string", "description": "A harness id from harness_list." }
+                    "harness": { "type": "string", "description": "A harness id from harness_list." },
+                    "model": { "type": "string", "description": "A model id from harness_list, for the worker's harness." },
+                    "reasoning": { "type": "string", "description": "A reasoning level id from harness_list, for the worker's harness." }
                 }),
                 &[],
             ),
@@ -103,7 +107,8 @@ fn lead_tools() -> Vec<ToolDef> {
         ToolDef {
             name: "worker_merge",
             description: "Merge a worker's finished task (in review) into your branch. Depending \
-                          on the swarm's rules, the human approves it first.",
+                          on the swarm's rules, the human approves it first. If the worker is \
+                          still finishing its turn, Helm merges when the turn ends and tells you.",
             input_schema: schema(
                 json!({
                     "worker": worker("The worker's handle."),
@@ -307,15 +312,9 @@ impl Swarm {
             "message_send" => self.message_send(caller, args, now),
             "inbox_read" => Ok((self.inbox_read(caller), Vec::new())),
             "summary_set" => self.summary_set(caller, args, now),
-            "worker_spawn" => {
-                let harness = args
-                    .get("harness")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| self.agent(caller).map(|lead| lead.harness.clone()))
-                    .unwrap_or_default();
-                self.spawn_worker(caller, args, harness, now)
-            }
+            "worker_spawn" => self
+                .worker_agent(caller, args)
+                .and_then(|setup| self.spawn_worker(caller, args, setup, now)),
             "worker_status" => Ok((self.worker_status(), Vec::new())),
             "worker_request_changes" => self.lead_request_changes(caller, args, now),
             "worker_stop" => self.lead_stop(args, now),
@@ -368,6 +367,8 @@ impl Swarm {
                 "handle": agent.handle,
                 "role": agent.role.key(),
                 "harness": agent.harness,
+                "model": agent.model,
+                "reasoning": agent.reasoning,
                 "summary": agent.summary,
                 "current_task": self.board.current_task(&agent.handle).map(|task| task.number),
             })).collect::<Vec<_>>(),
@@ -609,11 +610,88 @@ impl Swarm {
     }
 }
 
+/// A setting a lead can pick for a new worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerSetting {
+    Model,
+    Reasoning,
+}
+
+impl WorkerSetting {
+    /// Its `worker_spawn` argument.
+    pub fn key(self) -> &'static str {
+        match self {
+            WorkerSetting::Model => "model",
+            WorkerSetting::Reasoning => "reasoning",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            WorkerSetting::Model => "model",
+            WorkerSetting::Reasoning => "reasoning level",
+        }
+    }
+}
+
+/// What Helm knows a harness offers for a [`WorkerSetting`].
+#[derive(Clone, Copy, Debug)]
+pub enum Offered<'a> {
+    /// Helm hasn't seen the harness run yet.
+    Unknown,
+    /// It ran, and has no such setting.
+    Nothing,
+    Choices(&'a [ConfigChoice]),
+}
+
+/// Finds the model or reasoning level a lead asked for among the ones a
+/// harness offers, by id or by name, ignoring case. Returns its id, or why
+/// it can't be used.
+pub fn find_choice(
+    setting: WorkerSetting,
+    asked: &str,
+    harness: &str,
+    offered: Offered,
+) -> Result<String, String> {
+    let (asked, noun, key) = (asked.trim(), setting.noun(), setting.key());
+    let choices = match offered {
+        Offered::Unknown => {
+            return Err(format!(
+                "Helm doesn't know which {noun}s {harness} offers yet; it learns them the first \
+                 time the agent runs. Leave {key} out to use its default."
+            ));
+        }
+        Offered::Nothing => {
+            return Err(format!("{harness} has no {noun} setting. Leave {key} out."));
+        }
+        Offered::Choices(choices) => choices,
+    };
+    choices
+        .iter()
+        .find(|choice| choice.value.eq_ignore_ascii_case(asked))
+        .or_else(|| {
+            choices
+                .iter()
+                .find(|choice| choice.name.eq_ignore_ascii_case(asked))
+        })
+        .map(|choice| choice.value.clone())
+        .ok_or_else(|| {
+            let offered: Vec<String> = choices
+                .iter()
+                .map(|choice| format!("{} ({})", choice.value, choice.name))
+                .collect();
+            format!(
+                "{harness} has no {noun} \"{asked}\". It offers: {}.",
+                offered.join(", ")
+            )
+        })
+}
+
 fn required_str(args: &Value, key: &str) -> Result<String, String> {
     optional_str(args, key)?.ok_or_else(|| format!("{key} is required."))
 }
 
-fn optional_str(args: &Value, key: &str) -> Result<Option<String>, String> {
+pub(crate) fn optional_str(args: &Value, key: &str) -> Result<Option<String>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),

@@ -111,6 +111,12 @@ impl Store {
         self.send(Op::ArchiveSwarm(swarm.to_string()));
     }
 
+    /// Deletes a swarm for good: its threads, their histories and its
+    /// messages. Its worktrees and branches are the app's to keep or remove.
+    pub fn delete_swarm(&self, swarm: SwarmId) {
+        self.send(Op::DeleteSwarm(swarm.to_string()));
+    }
+
     /// Blocks until every write sent before this call is committed.
     pub fn flush(&self) {
         let (done, wait) = mpsc::sync_channel(1);

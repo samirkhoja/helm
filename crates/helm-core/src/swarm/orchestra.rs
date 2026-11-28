@@ -17,6 +17,15 @@ use super::{
 };
 use crate::ThreadId;
 
+/// What a new worker runs on: its harness, and the model and reasoning
+/// level it starts on (`None` keeps the agent's own default).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkerSetup {
+    pub harness: String,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+}
+
 /// A merge the lead asked for that waits for the human.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeRequest {
@@ -24,6 +33,27 @@ pub struct MergeRequest {
     pub task: u32,
     pub squash: bool,
     pub requested_at: i64,
+}
+
+/// A merge that waits for its worker's turn to end: the worker called
+/// `task_complete` but is still finishing its reply. See
+/// [`Swarm::merge_after_turn`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingMerge {
+    pub handle: String,
+    pub squash: bool,
+    /// The human approved it; otherwise the lead asked for it.
+    #[serde(default)]
+    pub approved: bool,
+}
+
+/// What to do about a merge whose worker's turn ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AfterTurn {
+    /// Run this merge, then tell the lead how it went.
+    Run(MergeJob),
+    /// Settled without git; the lead is told.
+    Done(Vec<SwarmEffect>),
 }
 
 /// A merge to run now.
@@ -46,6 +76,9 @@ pub enum MergeDecision {
     Accepted(String, Vec<SwarmEffect>),
     /// Recorded for the human to approve.
     AwaitingHuman,
+    /// The worker is still finishing its turn: Helm merges when it ends
+    /// and tells the lead. What to tell the lead now.
+    AfterTurn(String),
 }
 
 /// How a merge the app ran turned out.
@@ -106,15 +139,46 @@ impl Swarm {
         Some(prompt)
     }
 
+    /// What a new worker runs on: the harness, model and reasoning level the
+    /// lead asked for in `args`, else the swarm's worker default, else the
+    /// lead's own harness. A model or reasoning level the lead didn't name is
+    /// the swarm's default when the worker runs on the default harness, else
+    /// the agent's own (`None`).
+    pub fn worker_agent(&self, lead: &str, args: &Value) -> Result<WorkerSetup, String> {
+        let given = |key: &str| -> Result<Option<String>, String> {
+            Ok(super::tools::optional_str(args, key)?
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty()))
+        };
+        let (harness, model, reasoning) = (given("harness")?, given("model")?, given("reasoning")?);
+        let harness = harness
+            .or_else(|| self.settings.worker_harness.clone())
+            .or_else(|| self.agent(lead).map(|lead| lead.harness.clone()))
+            .unwrap_or_default();
+        let on_default = self.settings.worker_harness.as_deref() == Some(harness.as_str());
+        let default = |value: &Option<String>| on_default.then(|| value.clone()).flatten();
+        Ok(WorkerSetup {
+            model: model.or_else(|| default(&self.settings.worker_model)),
+            reasoning: reasoning.or_else(|| default(&self.settings.worker_reasoning)),
+            harness,
+        })
+    }
+
     /// Starts a worker on a task: an existing one (`task`) or a new one
-    /// (`title`). It runs at once if there is a free slot, else it queues.
+    /// (`title`), on `setup` (see [`Swarm::worker_agent`]). It runs at once
+    /// if there is a free slot, else it queues.
     pub fn spawn_worker(
         &mut self,
         lead: &str,
         args: &Value,
-        harness: String,
+        setup: WorkerSetup,
         now: i64,
     ) -> Result<(Value, Vec<SwarmEffect>), String> {
+        let WorkerSetup {
+            harness,
+            model,
+            reasoning,
+        } = setup;
         if self.kind != SwarmKind::Orchestrated {
             return Err("Only an orchestrated swarm's lead can start workers.".into());
         }
@@ -162,6 +226,8 @@ impl Swarm {
             role: SwarmRole::Worker,
             thread: ThreadId::new(),
             harness: harness.clone(),
+            model: model.clone(),
+            reasoning: reasoning.clone(),
             summary: None,
             worktree: None,
             branch: None,
@@ -179,6 +245,8 @@ impl Swarm {
                 "worker": handle,
                 "task": number,
                 "harness": harness,
+                "model": model,
+                "reasoning": reasoning,
                 "state": if phase == AgentPhase::Active { "starting" } else { "queued" },
                 "note": if phase == AgentPhase::Active {
                     "It starts now. Helm tells you when it finishes, stops or fails."
@@ -223,6 +291,8 @@ impl Swarm {
                     "handle": worker.handle,
                     "phase": worker.phase.label().to_lowercase(),
                     "harness": worker.harness,
+                    "model": worker.model,
+                    "reasoning": worker.reasoning,
                     "task": task.map(|task| task.number),
                     "task_status": task.map(|task| task.status.key()),
                     "summary": worker.summary,
@@ -338,10 +408,15 @@ impl Swarm {
     }
 
     /// The lead asks to merge a worker's finished task.
+    /// The lead asks to merge a worker's finished task. `busy` says whether
+    /// the worker is still in its turn; then a merge that would happen now
+    /// waits for the turn to end instead of being refused, so the lead
+    /// doesn't have to ask again.
     pub fn request_merge(
         &mut self,
         handle: &str,
         squash: bool,
+        busy: bool,
         now: i64,
     ) -> Result<MergeDecision, String> {
         let handle = handle.trim().trim_start_matches('@').to_string();
@@ -365,6 +440,15 @@ impl Swarm {
             ))?;
         if self.merges.iter().any(|merge| merge.handle == handle) {
             return Ok(MergeDecision::AwaitingHuman);
+        }
+        let asks_human =
+            worker.branch.is_some() && self.settings.merge_policy == MergePolicy::AskHuman;
+        if busy && !asks_human {
+            self.wait_for_turn(&handle, squash, false, now);
+            return Ok(MergeDecision::AfterTurn(format!(
+                "@{handle} is still finishing its turn. Helm merges its T{task} as soon as the \
+                 turn ends and tells you how it went, so you don't need to ask again."
+            )));
         }
         let Some(branch) = worker.branch.clone() else {
             // No worktrees: the work is already in the shared folder.
@@ -412,6 +496,51 @@ impl Swarm {
         let request = self.merges.iter().find(|merge| merge.handle == handle)?;
         let branch = self.agent(handle)?.branch.clone()?;
         Some(self.job(handle, request.task, branch, request.squash))
+    }
+
+    /// The human approved a merge while its worker is still in its turn: it
+    /// runs when the turn ends. False if nothing waits for approval.
+    pub fn approve_after_turn(&mut self, handle: &str, now: i64) -> bool {
+        let Some(request) = self.merges.iter().find(|merge| merge.handle == handle) else {
+            return false;
+        };
+        let squash = request.squash;
+        self.wait_for_turn(handle, squash, true, now);
+        true
+    }
+
+    fn wait_for_turn(&mut self, handle: &str, squash: bool, approved: bool, now: i64) {
+        self.waiting_merges
+            .retain(|waiting| waiting.handle != handle);
+        self.waiting_merges.push(WaitingMerge {
+            handle: handle.to_string(),
+            squash,
+            approved,
+        });
+        self.updated_at = now;
+    }
+
+    /// `handle`'s turn ended: a merge waiting for it goes ahead. Nothing if
+    /// none waits, or if things changed meanwhile (the lead sent the work
+    /// back, stopped the worker, or the human declined).
+    pub fn merge_after_turn(&mut self, handle: &str, now: i64) -> Option<AfterTurn> {
+        let index = self
+            .waiting_merges
+            .iter()
+            .position(|waiting| waiting.handle == handle)?;
+        let waiting = self.waiting_merges.remove(index);
+        self.updated_at = now;
+        if waiting.approved {
+            return self.approve_merge(handle).map(AfterTurn::Run);
+        }
+        match self.request_merge(handle, waiting.squash, false, now) {
+            Ok(MergeDecision::Now(job)) => Some(AfterTurn::Run(job)),
+            Ok(MergeDecision::Accepted(text, mut effects)) => {
+                effects.extend(self.tell_lead(&text, MessageKind::Note, now));
+                Some(AfterTurn::Done(effects))
+            }
+            Ok(MergeDecision::AwaitingHuman | MergeDecision::AfterTurn(_)) | Err(_) => None,
+        }
     }
 
     /// The human declines a waiting merge; the lead is told.
@@ -658,6 +787,10 @@ impl Swarm {
              for each ready task with worker_spawn. At most {} workers run at once; more queue.\n\
              - Each worker gets its own git worktree and branch from yours, and its task as its \
              brief. Put what it needs to know in the brief.\n\
+             - Workers run on {} unless you pass worker_spawn a harness, model or reasoning \
+             level; harness_list shows each harness with the models and reasoning levels it \
+             offers. A stronger model or more reasoning suits hard tasks; a faster model or less \
+             reasoning suits routine work.\n\
              - Helm tells you when a worker finishes (its task goes to review), stops without \
              finishing, or fails; those messages start your next turn. You don't need to poll.\n\
              - Review finished work with worker_diff. Then worker_merge it into your branch, or \
@@ -666,6 +799,7 @@ impl Swarm {
              - When every task is merged, call swarm_finish with a summary for the human.\n\
              - Write to the human with message_send to \"human\" when you need a decision.",
             self.settings.max_workers,
+            self.worker_default(handle),
             match self.settings.merge_policy {
                 MergePolicy::AskHuman => " The human approves each merge; Helm tells you when it's done.",
                 MergePolicy::LeadMerges => "",
@@ -679,6 +813,20 @@ impl Swarm {
             ));
         }
         text
+    }
+
+    /// What workers run on when the lead doesn't say, for its briefing.
+    fn worker_default(&self, lead: &str) -> String {
+        let setup = self.worker_agent(lead, &json!({})).unwrap_or_default();
+        let model = match &setup.model {
+            Some(model) => format!("model {model}"),
+            None => "its default model".into(),
+        };
+        let reasoning = match &setup.reasoning {
+            Some(reasoning) => format!("reasoning level {reasoning}"),
+            None => "its default reasoning level".into(),
+        };
+        format!("{} with {model} and {reasoning}", setup.harness)
     }
 
     /// The prompt that starts an orchestrated swarm's lead.

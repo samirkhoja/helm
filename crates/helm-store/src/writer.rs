@@ -39,6 +39,7 @@ pub enum Op {
         data: String,
     },
     ArchiveSwarm(String),
+    DeleteSwarm(String),
     SetSetting(String, String),
     Flush(mpsc::SyncSender<()>),
 }
@@ -200,6 +201,13 @@ fn apply_op(
                 "UPDATE threads SET archived_at = ?2 WHERE swarm_id = ?1",
                 params![id, now],
             )?;
+        }
+        Op::DeleteSwarm(id) => {
+            // Its threads first: deleting the swarm alone would only unlink
+            // them (`ON DELETE SET NULL`), leaving them as solo threads.
+            // Their events and the swarm's messages go by cascade.
+            tx.execute("DELETE FROM threads WHERE swarm_id = ?1", params![id])?;
+            tx.execute("DELETE FROM swarms WHERE id = ?1", params![id])?;
         }
         Op::SetSetting(key, value) => {
             tx.execute(

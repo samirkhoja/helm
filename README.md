@@ -18,7 +18,7 @@ JavaScript or HTML. The Go/Wails/React app it replaces is tagged
 
 ## Status
 
-Pre-release (`0.2.0`), under active development.
+Pre-release (`0.2.1`), under active development.
 
 | Phase | Scope | State |
 |---|---|---|
@@ -51,15 +51,20 @@ and branches stay on disk. Open the folder again to add it back.
 
 A swarm is several agents working toward one goal, each in its own thread.
 Start one with **New swarm** (⇧⌘N, or the people icon on a project): write the
-goal and pick a mode. Helm gives each agent its own git worktree and branch
-when the project has a commit.
+goal, pick a mode, and choose each agent, its model and its reasoning level.
+Helm gives each agent its own git worktree and branch when the project has a
+commit.
 
 - **Lead + workers.** A lead agent plans the goal as tasks, then starts a
-  worker for each with `worker_spawn` (on any harness; up to a limit you set,
-  with the rest queued). Each worker branches from the lead's integration
-  branch. When a worker finishes, its task goes to review and the lead is told;
-  it reviews with `worker_diff`, then merges with `worker_merge` or sends the
-  work back with `worker_request_changes`. By default you approve each merge
+  worker for each with `worker_spawn` (up to a limit you set, with the rest
+  queued). Workers run on the lead's agent with its default model and
+  reasoning level, or, if you tick **Choose what workers run on**, on the
+  agent, model and reasoning level you pick there. Either way the lead can
+  pass `worker_spawn` another `harness`, `model` or `reasoning` for a worker;
+  `harness_list` tells it each harness's models and reasoning levels. Each
+  worker branches from the lead's integration branch. When a worker finishes, its task goes to review
+  and the lead is told; it reviews with `worker_diff`, then merges with
+  `worker_merge` or sends the work back with `worker_request_changes`. By default you approve each merge
   from **Waiting on you**. When everything is merged the lead calls
   `swarm_finish`, and you can **Merge into** your branch and **Remove
   worktrees** from the swarm's Agents tab.
@@ -71,11 +76,21 @@ when the project has a commit.
   files; resolve it in the integration worktree and combine again. Then
   **Merge into** your branch.
 
+The model and reasoning pickers list what each agent offered when it last
+started, as a new thread's composer does; Helm starts an agent once to learn
+them if it hasn't run before. The reasoning picker appears only for agents
+that offer a reasoning level (Claude Code's effort, for example). An agent
+left on its defaults starts on whatever it picks itself. The Agents tab shows
+each agent's model and reasoning level.
+
 **Finish** (any swarm) stops its agents and starts nothing new. **Merge into**
 only merges into the branch the swarm started from, and says so if your
 checkout is elsewhere. **Archive** hides a finished swarm and its threads,
 keeping their history; **Remove worktrees** deletes the agents' worktrees and
-keeps their branches.
+keeps their branches. Right-click a swarm in the sidebar to **Archive** or
+**Delete…** it: deleting asks first, stops its agents and removes the swarm
+and its agents' conversations from Helm for good; its worktrees and branches
+stay on disk.
 
 - **Shared task board.** An agent holds one task at a time, and a task is
   claimed by exactly one agent.
@@ -93,7 +108,9 @@ keeps their branches.
   messages agents write to you.
 - **Outcomes come to the lead.** A worker that finishes, stops without
   finishing, or fails sends the lead a message; the lead never polls. Before a
-  merge, Helm commits anything the worker left uncommitted.
+  merge, Helm commits anything the worker left uncommitted. A merge asked for
+  while the worker is still finishing its turn runs when the turn ends, and
+  the lead is told how it went; a swarm's merges run one at a time.
 - **Loop guard.** A swarm pauses itself if two agents keep messaging while no
   task moves, or if Helm starts too many turns on its own. Swarms also come
   back paused after a restart; **Resume** reminds agents of the tasks they hold.
@@ -221,7 +238,8 @@ text wraps, the model picker and the agent's settings move underneath it.
 The rail on the right (⌥⌘B) is a row of tabs you open with **+** and close
 with ×: **Changes** (the folder's diffs), **Files** (its tree), a
 **Terminal** (a login shell in the folder; open as many as you like), single
-files (from Files or the palette's `/` search), **Thread details**, on a Mac
+files (from Files or the palette's `/` search; Markdown files show rendered,
+and **Source** shows the text), **Thread details**, on a Mac
 with Xcode the **Simulator**, and for a swarm, **Agents** and **Tasks**. Each
 project folder and worktree keeps its own tabs, so switching threads brings
 back that folder's tabs and its terminals keep running. Drag the rail's left
@@ -309,8 +327,11 @@ HELM_HARNESS=fake HELM_DEV_PROMPT="edit the greeting" HELM_DEV_ALLOW=1 \
 ```
 
 To watch a swarm of scripted agents work in a scratch repository (a lead with
-two workers; add `HELM_DEV_SWARM_KIND=peers` for peers, and
-`HELM_DEV_APPROVE_MERGES=1` to approve merges as they're asked for):
+two workers; add `HELM_DEV_SWARM_KIND=peers` for peers,
+`HELM_DEV_APPROVE_MERGES=1` to approve merges as they're asked for,
+`FAKE_ACP_OPTIONS=full` for the fake agent to offer a reasoning level, and
+`FAKE_ACP_WORKER_MODEL=smart` or `FAKE_ACP_WORKER_REASONING=low` for the lead
+to start its second worker on them):
 
 ```bash
 HELM_HARNESS=fake FAKE_ACP_WRITE=1 HELM_DEV_SWARM="Add a parser, with docs." \

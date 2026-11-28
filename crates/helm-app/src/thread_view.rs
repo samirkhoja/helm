@@ -240,7 +240,7 @@ impl ThreadView {
             return div().into_any_element();
         };
         let body = match item {
-            Item::User { text, origin, .. } => self.render_user(text, origin, cx),
+            Item::User { text, origin, .. } => self.render_user(index, text, origin, cx),
             Item::Agent { text, .. } => {
                 let state = self.markdown_state(index, &text, cx);
                 div()
@@ -295,6 +295,7 @@ impl ThreadView {
 
     fn render_user(
         &mut self,
+        index: usize,
         text: String,
         origin: TurnOrigin,
         _cx: &mut Context<Self>,
@@ -302,7 +303,7 @@ impl ThreadView {
         match origin {
             TurnOrigin::Messages => {
                 if let Some(messages) = helm_core::swarm::parse_delivery(&text) {
-                    return render_incoming(messages);
+                    return render_incoming(index, messages);
                 }
             }
             TurnOrigin::System => return render_from_helm(text),
@@ -1469,9 +1470,9 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 /// A turn the Mailroom started: the messages it delivered, as a card.
-fn render_incoming(messages: Vec<helm_core::swarm::IncomingMessage>) -> AnyElement {
+fn render_incoming(index: usize, messages: Vec<helm_core::swarm::IncomingMessage>) -> AnyElement {
     use helm_core::swarm::{HELM, HUMAN, MessageKind};
-    let rows = messages.into_iter().map(|message| {
+    let rows = messages.into_iter().enumerate().map(|(n, message)| {
         let from = match message.from.as_str() {
             HUMAN => "You".to_string(),
             HELM => "Helm".to_string(),
@@ -1509,7 +1510,10 @@ fn render_incoming(messages: Vec<helm_core::swarm::IncomingMessage>) -> AnyEleme
                 div()
                     .text_sm()
                     .text_color(palette::text())
-                    .child(message.body),
+                    .child(TextView::markdown(
+                        SharedString::from(format!("incoming-{index}-{n}")),
+                        message.body,
+                    )),
             )
     });
     v_flex()

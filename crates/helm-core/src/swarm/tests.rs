@@ -18,6 +18,8 @@ fn mesh(handles: &[&str]) -> Swarm {
                 role: SwarmRole::Peer,
                 thread: ThreadId::new(),
                 harness: "fake".into(),
+                model: None,
+                reasoning: None,
                 summary: None,
                 worktree: None,
                 branch: None,
@@ -131,6 +133,8 @@ fn racing_claims_have_one_winner() {
                 role: SwarmRole::Peer,
                 thread: ThreadId::new(),
                 harness: "fake".into(),
+                model: None,
+                reasoning: None,
                 summary: None,
                 worktree: None,
                 branch: None,
@@ -601,8 +605,8 @@ mod orchestrated {
 
     use super::call;
     use crate::swarm::{
-        AgentPhase, MergeDecision, MergePolicy, MergeResult, MessageKind, Swarm, SwarmAgent,
-        SwarmEffect, SwarmKind, SwarmRole, SwarmState, TaskStatus, tools_for,
+        AfterTurn, AgentPhase, MergeDecision, MergePolicy, MergeResult, MessageKind, Swarm,
+        SwarmAgent, SwarmEffect, SwarmKind, SwarmRole, SwarmState, TaskStatus, tools_for,
     };
     use crate::{ProjectId, ThreadId};
 
@@ -621,6 +625,8 @@ mod orchestrated {
                 role: SwarmRole::Lead,
                 thread: ThreadId::new(),
                 harness: "claude-acp".into(),
+                model: None,
+                reasoning: None,
                 summary: None,
                 worktree: None,
                 branch: None,
@@ -738,7 +744,7 @@ mod orchestrated {
         );
         give_branch(&mut swarm, "bo");
         assert!(
-            swarm.request_merge("bo", false, 1).is_err(),
+            swarm.request_merge("bo", false, false, 1).is_err(),
             "nothing in review yet"
         );
         call(
@@ -749,7 +755,7 @@ mod orchestrated {
         );
 
         assert_eq!(
-            swarm.request_merge("@bo", false, 2),
+            swarm.request_merge("@bo", false, false, 2),
             Ok(MergeDecision::AwaitingHuman)
         );
         assert_eq!(swarm.pending_merges().len(), 1);
@@ -795,7 +801,7 @@ mod orchestrated {
             "task_complete",
             json!({ "number": 1, "summary": "done" }),
         );
-        let MergeDecision::Now(job) = swarm.request_merge("bo", true, 1).unwrap() else {
+        let MergeDecision::Now(job) = swarm.request_merge("bo", true, false, 1).unwrap() else {
             panic!("the lead merges");
         };
         assert!(job.squash);
@@ -850,12 +856,107 @@ mod orchestrated {
             "task_complete",
             json!({ "number": 1, "summary": "done" }),
         );
-        let Ok(MergeDecision::Accepted(text, effects)) = swarm.request_merge("bo", false, 1) else {
+        let Ok(MergeDecision::Accepted(text, effects)) = swarm.request_merge("bo", false, false, 1)
+        else {
             panic!("accepted without a merge");
         };
         assert!(text.contains("shared folder"));
         assert!(effects.contains(&SwarmEffect::StopWorker("bo".into())));
         assert_eq!(swarm.board.get(1).unwrap().status, TaskStatus::Done);
+    }
+
+    /// A finished worker that is still writing its reply: the lead's merge
+    /// waits for the turn to end instead of being refused.
+    fn finished_but_busy(swarm: &mut Swarm) {
+        call(swarm, "ada", "worker_spawn", json!({ "title": "Lexer" }));
+        call(
+            swarm,
+            "bo",
+            "task_complete",
+            json!({ "number": 1, "summary": "done" }),
+        );
+        swarm.mail.take_for("ada");
+    }
+
+    #[test]
+    fn merges_wait_for_a_busy_worker_without_worktrees() {
+        let mut swarm = led(2);
+        finished_but_busy(&mut swarm);
+        let Ok(MergeDecision::AfterTurn(text)) = swarm.request_merge("bo", false, true, 1) else {
+            panic!("the merge waits for the turn");
+        };
+        assert!(text.contains("as soon as the turn ends"));
+        assert_eq!(swarm.board.get(1).unwrap().status, TaskStatus::Review);
+
+        // The turn ends: the work is accepted and the lead hears about it.
+        let Some(AfterTurn::Done(effects)) = swarm.merge_after_turn("bo", 2) else {
+            panic!("accepted after the turn");
+        };
+        assert_eq!(swarm.board.get(1).unwrap().status, TaskStatus::Done);
+        assert!(effects.contains(&SwarmEffect::StopWorker("bo".into())));
+        assert!(effects.contains(&SwarmEffect::Mail(vec!["ada".into()])));
+        assert!(
+            swarm.mail.pending_for("ada")[0]
+                .body
+                .contains("Accepted @bo's T1")
+        );
+        assert_eq!(swarm.merge_after_turn("bo", 3), None, "only once");
+    }
+
+    #[test]
+    fn a_leads_merge_runs_when_the_workers_turn_ends() {
+        let mut swarm = led(2);
+        swarm.settings.merge_policy = MergePolicy::LeadMerges;
+        finished_but_busy(&mut swarm);
+        give_branch(&mut swarm, "bo");
+        assert!(matches!(
+            swarm.request_merge("@bo", true, true, 1),
+            Ok(MergeDecision::AfterTurn(_))
+        ));
+        let Some(AfterTurn::Run(job)) = swarm.merge_after_turn("bo", 2) else {
+            panic!("the merge runs");
+        };
+        assert_eq!(job.branch, "helm/parser/bo");
+        assert!(job.squash, "the lead's choice is kept");
+    }
+
+    #[test]
+    fn a_waiting_merge_is_dropped_when_the_work_goes_back() {
+        let mut swarm = led(2);
+        swarm.settings.merge_policy = MergePolicy::LeadMerges;
+        finished_but_busy(&mut swarm);
+        give_branch(&mut swarm, "bo");
+        swarm.request_merge("bo", false, true, 1).unwrap();
+        call(
+            &mut swarm,
+            "ada",
+            "worker_request_changes",
+            json!({ "worker": "bo", "feedback": "Add tests." }),
+        );
+        assert_eq!(swarm.merge_after_turn("bo", 2), None);
+    }
+
+    #[test]
+    fn the_human_can_approve_while_the_worker_finishes() {
+        let mut swarm = led(2);
+        finished_but_busy(&mut swarm);
+        give_branch(&mut swarm, "bo");
+        // Asking the human doesn't wait: nothing runs until they approve.
+        assert_eq!(
+            swarm.request_merge("bo", false, true, 1),
+            Ok(MergeDecision::AwaitingHuman)
+        );
+        assert!(swarm.approve_after_turn("bo", 2));
+        let Some(AfterTurn::Run(job)) = swarm.merge_after_turn("bo", 3) else {
+            panic!("the approved merge runs");
+        };
+        assert_eq!(job.handle, "bo");
+
+        // Declined before the turn ended: nothing runs.
+        assert!(swarm.approve_after_turn("bo", 4));
+        swarm.decline_merge("bo", 5);
+        assert_eq!(swarm.merge_after_turn("bo", 6), None);
+        assert!(!swarm.approve_after_turn("bo", 7), "nothing to approve");
     }
 
     #[test]
@@ -903,6 +1004,229 @@ mod orchestrated {
         assert_eq!(swarm.state, SwarmState::Finished);
         let status: Value = swarm.worker_status();
         assert_eq!(status["workers"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn workers_run_on_the_leads_pick_or_the_swarms_default() {
+        let mut swarm = led(8);
+        swarm.settings.worker_harness = Some("claude-acp".into());
+        swarm.settings.worker_model = Some("sonnet".into());
+        swarm.settings.worker_reasoning = Some("high".into());
+        let briefing = swarm.briefing("ada");
+        assert!(
+            briefing.contains(
+                "Workers run on claude-acp with model sonnet and reasoning level high unless"
+            ),
+            "{briefing}"
+        );
+        assert!(briefing.contains("harness_list"));
+        let spawn = |swarm: &mut Swarm, args: Value| {
+            let (ok, reply, _) = call(swarm, "ada", "worker_spawn", args);
+            assert!(ok, "{reply}");
+            let handle = reply["worker"].as_str().unwrap().to_string();
+            let agent = swarm.agent(&handle).unwrap();
+            assert_eq!(reply["model"], json!(agent.model));
+            assert_eq!(reply["reasoning"], json!(agent.reasoning));
+            (
+                agent.harness.clone(),
+                agent.model.clone(),
+                agent.reasoning.clone(),
+            )
+        };
+        let some = |text: &str| Some(text.to_string());
+
+        // Nothing named: the swarm's default harness, model and reasoning.
+        let picked = spawn(&mut swarm, json!({ "title": "Lexer" }));
+        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("high")));
+        // Naming the default harness keeps its defaults.
+        let picked = spawn(
+            &mut swarm,
+            json!({ "title": "Parser", "harness": "claude-acp" }),
+        );
+        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("high")));
+        // The lead's picks win, each on its own.
+        let picked = spawn(&mut swarm, json!({ "title": "Docs", "model": " opus " }));
+        assert_eq!(picked, ("claude-acp".into(), some("opus"), some("high")));
+        let picked = spawn(&mut swarm, json!({ "title": "Lint", "reasoning": "low" }));
+        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("low")));
+        // Another harness starts on its own defaults, unless the lead names
+        // them.
+        let picked = spawn(
+            &mut swarm,
+            json!({ "title": "Tests", "harness": "codex-acp" }),
+        );
+        assert_eq!(picked, ("codex-acp".into(), None, None));
+        let picked = spawn(
+            &mut swarm,
+            json!({ "title": "Bench", "harness": "codex-acp", "model": "gpt-5", "reasoning": "medium" }),
+        );
+        assert_eq!(picked, ("codex-acp".into(), some("gpt-5"), some("medium")));
+        // Empty strings mean "not given".
+        let picked = spawn(
+            &mut swarm,
+            json!({ "title": "Fuzz", "harness": "", "model": "", "reasoning": " " }),
+        );
+        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("high")));
+
+        for (key, bad) in [("model", json!(4)), ("reasoning", json!(true))] {
+            let (ok, error, _) = call(
+                &mut swarm,
+                "ada",
+                "worker_spawn",
+                json!({ "title": "Bad", key: bad }),
+            );
+            assert!(!ok);
+            assert_eq!(error, format!("{key} must be a string."));
+        }
+        assert_eq!(swarm.board.tasks.len(), 7, "a bad call makes no task");
+
+        let status = swarm.worker_status();
+        assert_eq!(status["workers"][2]["model"], "opus");
+        assert_eq!(status["workers"][3]["reasoning"], "low");
+        assert_eq!(status["workers"][4]["model"], Value::Null);
+        assert_eq!(status["workers"][4]["reasoning"], Value::Null);
+        let info = swarm.call_tool("bo", "swarm_info", &json!({}), 1).0.text;
+        assert!(info.contains("\"model\": \"sonnet\""));
+        assert!(info.contains("\"reasoning\": \"high\""));
+    }
+
+    #[test]
+    fn without_a_default_workers_run_on_the_leads_harness() {
+        let mut swarm = led(2);
+        assert!(swarm.briefing("ada").contains(
+            "Workers run on claude-acp with its default model and its default reasoning level"
+        ));
+        let (ok, reply, _) = call(
+            &mut swarm,
+            "ada",
+            "worker_spawn",
+            json!({ "title": "Lexer" }),
+        );
+        assert!(ok);
+        assert_eq!(reply["harness"], "claude-acp");
+        assert_eq!(reply["model"], Value::Null);
+        assert_eq!(reply["reasoning"], Value::Null);
+
+        // A default harness alone leaves the agent's own model and reasoning.
+        swarm.settings.worker_harness = Some("codex-acp".into());
+        let (_, reply, _) = call(
+            &mut swarm,
+            "ada",
+            "worker_spawn",
+            json!({ "title": "Docs" }),
+        );
+        assert_eq!(reply["harness"], "codex-acp");
+        assert_eq!(reply["model"], Value::Null);
+        assert_eq!(reply["reasoning"], Value::Null);
+        assert!(swarm.briefing("ada").contains(
+            "Workers run on codex-acp with its default model and its default reasoning level"
+        ));
+    }
+
+    #[test]
+    fn worker_spawn_takes_a_model_and_reasoning() {
+        let tools = tools_for(SwarmRole::Lead);
+        let spawn = tools
+            .iter()
+            .find(|tool| tool.name == "worker_spawn")
+            .unwrap();
+        for key in ["model", "reasoning"] {
+            assert_eq!(
+                spawn.input_schema["properties"][key]["type"],
+                json!("string")
+            );
+        }
+    }
+
+    #[test]
+    fn choices_match_by_id_or_name() {
+        use crate::ConfigChoice;
+        use crate::swarm::{Offered, WorkerSetting, find_choice};
+
+        let choice = |value: &str, name: &str| ConfigChoice {
+            value: value.into(),
+            name: name.into(),
+            description: None,
+            group: None,
+        };
+        let models = [choice("fast", "Fast"), choice("smart-1", "Smart")];
+        let model =
+            |asked: &str, offered| find_choice(WorkerSetting::Model, asked, "Fake", offered);
+        assert_eq!(
+            model("smart-1", Offered::Choices(&models)).unwrap(),
+            "smart-1"
+        );
+        assert_eq!(model(" FAST ", Offered::Choices(&models)).unwrap(), "fast");
+        assert_eq!(
+            model("smart", Offered::Choices(&models)).unwrap(),
+            "smart-1"
+        );
+        let error = model("turbo", Offered::Choices(&models)).unwrap_err();
+        assert!(error.contains("Fake has no model \"turbo\""), "{error}");
+        assert!(error.contains("fast (Fast), smart-1 (Smart)"), "{error}");
+        let error = model("fast", Offered::Unknown).unwrap_err();
+        assert!(
+            error.contains("doesn't know which models Fake offers"),
+            "{error}"
+        );
+        assert!(error.contains("Leave model out"), "{error}");
+
+        let levels = [choice("low", "Low"), choice("high", "High")];
+        let reasoning =
+            |asked: &str, offered| find_choice(WorkerSetting::Reasoning, asked, "Fake", offered);
+        assert_eq!(
+            reasoning("High", Offered::Choices(&levels)).unwrap(),
+            "high"
+        );
+        let error = reasoning("max", Offered::Choices(&levels)).unwrap_err();
+        assert!(
+            error.contains("Fake has no reasoning level \"max\""),
+            "{error}"
+        );
+        let error = reasoning("high", Offered::Nothing).unwrap_err();
+        assert_eq!(
+            error,
+            "Fake has no reasoning level setting. Leave reasoning out."
+        );
+        let error = reasoning("high", Offered::Unknown).unwrap_err();
+        assert!(
+            error.contains("which reasoning levels Fake offers"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn worker_choices_are_saved_with_the_swarm() {
+        let mut swarm = led(2);
+        swarm.settings.worker_harness = Some("codex-acp".into());
+        swarm.settings.worker_model = Some("gpt-5".into());
+        swarm.settings.worker_reasoning = Some("high".into());
+        call(
+            &mut swarm,
+            "ada",
+            "worker_spawn",
+            json!({ "title": "Lexer", "model": "mini", "reasoning": "low" }),
+        );
+        let back: Swarm = serde_json::from_str(&serde_json::to_string(&swarm).unwrap()).unwrap();
+        assert_eq!(back.settings, swarm.settings);
+        let worker = back.agent("bo").unwrap();
+        assert_eq!(worker.model.as_deref(), Some("mini"));
+        assert_eq!(worker.reasoning.as_deref(), Some("low"));
+
+        // Swarms saved before models and reasoning were chosen still load.
+        let mut old = serde_json::to_value(&swarm).unwrap();
+        for key in ["worker_harness", "worker_model", "worker_reasoning"] {
+            old["settings"].as_object_mut().unwrap().remove(key);
+        }
+        for agent in old["agents"].as_array_mut().unwrap() {
+            agent.as_object_mut().unwrap().remove("model");
+            agent.as_object_mut().unwrap().remove("reasoning");
+        }
+        let old: Swarm = serde_json::from_value(old).unwrap();
+        assert_eq!(old.settings.worker_harness, None);
+        assert_eq!(old.settings.worker_reasoning, None);
+        assert_eq!(old.agent("bo").unwrap().model, None);
+        assert_eq!(old.agent("bo").unwrap().reasoning, None);
     }
 }
 

@@ -12,7 +12,10 @@
 //!   `n` agents (default 3) on the default harness; an empty goal only opens
 //!   the New swarm sheet. `HELM_DEV_SWARM_KIND=peers` makes a mesh swarm;
 //!   otherwise a lead runs up to `n` workers. `HELM_DEV_LEAD_MERGES=1` lets
-//!   the lead merge without asking.
+//!   the lead merge without asking. `HELM_DEV_SWARM_MODEL=<model>` and
+//!   `HELM_DEV_SWARM_REASONING=<level>` start every agent on that model and
+//!   reasoning level, workers included (Helm must already know the harness's
+//!   settings).
 //! - `HELM_DEV_APPROVE_MERGES=1`: approve swarm merges as they're asked for,
 //!   and merge a finished swarm into the project's branch.
 //! - `HELM_DEV_SIGN_IN=login` or `=key:<value>`: when a thread needs sign-in,
@@ -24,6 +27,7 @@
 //!   or `confirm` (ask to delete it). Clicks go through `HELM_DEV_CLICK`.
 //! - `HELM_DEV_RESUME=1`: resume swarms that came back paused.
 //! - `HELM_DEV_ARCHIVE=1`: archive finished swarms at startup.
+//! - `HELM_DEV_DELETE_SWARMS=1`: delete every swarm at startup, without asking.
 //! - `HELM_DEV_WRAP_UP=1`: when a swarm's board is all done, finish it,
 //!   combine a peer swarm's branches, and merge it into the project's branch.
 //! - `HELM_DEV_SETTINGS=1`: open the Agents settings page; any other value
@@ -32,6 +36,8 @@
 //!   (use `HELM_DEV_PALETTE=` for an empty one).
 //! - `HELM_DEV_SNAPSHOT=<dir>` and `HELM_DEV_SNAPSHOT_AT=<ms,ms,…>`: render the
 //!   window offscreen to `<dir>/snapshot-<ms>.png` at those times after launch.
+//! - `HELM_DEV_ABOUT=1`: open the About window at launch; snapshots also
+//!   render it, to `<dir>/about-<ms>.png`.
 //! - `HELM_DEV_CLICK=<x>,<y>@<ms>;…`: move the mouse to window point (x, y),
 //!   in logical pixels, and click there at that time after launch. `<x>,<y>~<ms>`
 //!   only moves the mouse (to show hover states or open a submenu), and
@@ -181,6 +187,15 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
             .collect();
         for id in finished {
             swarms.update(cx, |swarms, cx| swarms.archive(id, cx));
+        }
+    }
+
+    if flag("HELM_DEV_DELETE_SWARMS")
+        && let Some(swarms) = crate::swarms::swarms(cx)
+    {
+        let all: Vec<_> = swarms.read(cx).all().map(|swarm| swarm.id).collect();
+        for id in all {
+            swarms.update(cx, |swarms, cx| swarms.delete(id, cx));
         }
     }
 
@@ -445,6 +460,10 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
         .detach();
     }
 
+    if std::env::var("HELM_DEV_ABOUT").is_ok_and(|value| value == "1") {
+        crate::about::open(cx);
+    }
+
     if let Ok(dir) = std::env::var("HELM_DEV_SNAPSHOT") {
         let dir = PathBuf::from(dir);
         let times: Vec<u64> = std::env::var("HELM_DEV_SNAPSHOT_AT")
@@ -459,20 +478,27 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
                     .timer(Duration::from_millis(at.saturating_sub(elapsed)))
                     .await;
                 elapsed = at;
-                let path = dir.join(format!("snapshot-{at}.png"));
-                // Occluded or offscreen windows are not redrawn by the display
-                // link, so produce a fresh frame before capturing it.
-                let result = window.update(cx, |_, window, cx| {
-                    window.draw(cx).clear(cx);
-                    window.render_to_image()
-                });
-                match result {
-                    Ok(Ok(image)) => match image.save(&path) {
-                        Ok(()) => eprintln!("helm-dev: wrote {}", path.display()),
-                        Err(error) => eprintln!("helm-dev: save {}: {error}", path.display()),
-                    },
-                    Ok(Err(error)) => eprintln!("helm-dev: render failed: {error}"),
-                    Err(error) => eprintln!("helm-dev: window gone: {error}"),
+                let about = cx.update(|cx| crate::about::window(cx));
+                let shots = std::iter::once((window, "snapshot"))
+                    .chain(about.map(|about| (about, "about")));
+                for (window, name) in shots {
+                    let path = dir.join(format!("{name}-{at}.png"));
+                    // Occluded or offscreen windows are not redrawn by the
+                    // display link, so produce a fresh frame before capturing.
+                    let result = window.update(cx, |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        window.render_to_image()
+                    });
+                    match result {
+                        Ok(Ok(image)) => match image.save(&path) {
+                            Ok(()) => eprintln!("helm-dev: wrote {}", path.display()),
+                            Err(error) => {
+                                eprintln!("helm-dev: save {}: {error}", path.display())
+                            }
+                        },
+                        Ok(Err(error)) => eprintln!("helm-dev: render failed: {error}"),
+                        Err(error) => eprintln!("helm-dev: window gone: {error}"),
+                    }
                 }
             }
         })

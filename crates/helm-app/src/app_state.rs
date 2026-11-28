@@ -106,6 +106,17 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// `harness`'s model setting as it last offered it, if it has one.
+    pub fn model_setting(&self, harness: &str) -> Option<&ConfigOption> {
+        helm_core::model_setting(self.agent_settings(harness))
+    }
+
+    /// `harness`'s reasoning-level setting as it last offered it, if it has
+    /// one.
+    pub fn reasoning_setting(&self, harness: &str) -> Option<&ConfigOption> {
+        helm_core::reasoning_setting(self.agent_settings(harness))
+    }
+
     /// Whether Helm is starting `harness` to learn its settings.
     pub fn is_learning(&self, harness: &str) -> bool {
         self.learning.contains(harness)

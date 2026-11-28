@@ -9,16 +9,18 @@
 //! recipient is idle, then (after a short pause to batch what else arrives)
 //! starts a turn whose prompt is a `<helm-messages>` block.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{App, Context, Entity, EventEmitter, Global, Subscription, Task};
 use helm_acp::{McpServerSpec, SessionSetup};
+use helm_core::ConfigOption;
 use helm_core::swarm::{
-    APP_TOOLS, HELM, HUMAN, MergeDecision, MergeJob, MergeRequest, MergeResult, MessageKind,
-    Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState, ToolReply, delivery_prompt,
+    APP_TOOLS, AfterTurn, HELM, HUMAN, MergeDecision, MergeJob, MergeRequest, MergeResult,
+    MessageKind, Offered, Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState,
+    ToolReply, WorkerSetting, delivery_prompt, find_choice,
 };
 use helm_core::{ProjectId, SwarmId, ThreadId, TurnOrigin};
 use helm_mcp::{Backend, Caller, Hub};
@@ -59,14 +61,93 @@ pub struct WorkerWanted {
     pub handle: String,
 }
 
-/// A swarm was archived: the workspace drops its threads from view.
-pub struct SwarmArchived {
+/// A swarm was archived or deleted: the workspace drops its threads from
+/// view.
+pub struct SwarmRemoved {
     pub swarm: SwarmId,
     pub threads: Vec<ThreadId>,
 }
 
 /// The `merging` key for combining a peer swarm's branches.
 const COMBINE: &str = "*combine";
+
+/// `harness_list`: each harness, whether it's ready, and the models it
+/// offered when it last started; and what workers run on by default.
+fn harness_list(swarm: &Swarm, cx: &App) -> String {
+    let state = AppState::global(cx);
+    let harnesses: Vec<Value> = state
+        .harnesses()
+        .iter()
+        .map(|harness| {
+            let ready = match state.availability(&harness.id) {
+                None | Some(helm_harness::Availability::Ready) => "ready",
+                Some(helm_harness::Availability::Installable { .. }) => "downloads on first use",
+                Some(helm_harness::Availability::Missing { .. }) => "not installed",
+            };
+            let mut entry = serde_json::Map::new();
+            entry.insert("id".into(), harness.id.clone().into());
+            entry.insert("name".into(), harness.name.clone().into());
+            entry.insert("status".into(), ready.into());
+            if state.agent_settings(&harness.id).is_empty() {
+                entry.insert(
+                    "note".into(),
+                    "Helm learns its models and reasoning levels the first time it runs; until \
+                     then, leave model and reasoning out and it uses its defaults."
+                        .into(),
+                );
+            }
+            for (setting, list, default) in [
+                (state.model_setting(&harness.id), "models", "default_model"),
+                (
+                    state.reasoning_setting(&harness.id),
+                    "reasoning_levels",
+                    "default_reasoning",
+                ),
+            ] {
+                let Some(setting) = setting else {
+                    continue;
+                };
+                entry.insert(list.into(), choices_json(setting));
+                entry.insert(default.into(), setting.current_value().into());
+            }
+            Value::Object(entry)
+        })
+        .collect();
+    let lead = swarm
+        .lead()
+        .map(|lead| lead.handle.clone())
+        .unwrap_or_default();
+    let defaults = swarm
+        .worker_agent(&lead, &serde_json::json!({}))
+        .map(|setup| {
+            serde_json::json!({
+                "harness": setup.harness,
+                "model": setup.model,
+                "reasoning": setup.reasoning,
+            })
+        })
+        .unwrap_or(Value::Null);
+    serde_json::to_string_pretty(&serde_json::json!({
+        "harnesses": harnesses,
+        "worker_default": defaults,
+    }))
+    .unwrap_or_default()
+}
+
+/// A setting's choices for `harness_list`: id, name, and description.
+fn choices_json(setting: &ConfigOption) -> Value {
+    setting
+        .choices()
+        .iter()
+        .map(|choice| {
+            let mut entry = serde_json::json!({ "id": choice.value, "name": choice.name });
+            if let Some(description) = &choice.description {
+                entry["description"] = Value::String(description.clone());
+            }
+            entry
+        })
+        .collect()
+}
 
 /// The longest diff `worker_diff` returns.
 const MAX_DIFF_BYTES: usize = 64 * 1024;
@@ -144,6 +225,9 @@ pub struct Swarms {
     pub notices: HashMap<SwarmId, String>,
     /// Merges running now, so a double click doesn't merge twice.
     merging: HashSet<(SwarmId, String)>,
+    /// Merges waiting for the one running in their swarm: they share the
+    /// integration worktree, so they run one after another.
+    queued_merges: HashMap<SwarmId, VecDeque<QueuedMerge>>,
     /// Workers whose worktree and thread are being made.
     spawning: HashSet<(SwarmId, String)>,
     /// Git work in flight.
@@ -152,9 +236,13 @@ pub struct Swarms {
     _subscriptions: Vec<Subscription>,
 }
 
+/// A merge to run once its swarm's current one ends; with a reply, the lead
+/// is waiting on its result.
+type QueuedMerge = (MergeJob, Option<async_channel::Sender<ToolReply>>);
+
 impl EventEmitter<SwarmsChanged> for Swarms {}
 impl EventEmitter<WorkerWanted> for Swarms {}
-impl EventEmitter<SwarmArchived> for Swarms {}
+impl EventEmitter<SwarmRemoved> for Swarms {}
 
 impl Swarms {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -194,6 +282,7 @@ impl Swarms {
             deliveries: HashMap::new(),
             notices: HashMap::new(),
             merging: HashSet::new(),
+            queued_merges: HashMap::new(),
             spawning: HashSet::new(),
             _jobs: Vec::new(),
             _requests: requests,
@@ -438,6 +527,7 @@ impl Swarms {
         for handle in self.entries[index].swarm.mail.waiting_handles() {
             self.schedule_delivery(swarm, handle, cx);
         }
+        self.run_waiting_merges(index, cx);
         self.nudge(index, cx);
         cx.emit(SwarmsChanged);
         cx.notify();
@@ -546,10 +636,16 @@ impl Swarms {
             return;
         };
         if self.worker_busy(index, handle, cx) {
-            self.notices.insert(
-                swarm,
-                format!("@{handle} is still working. Approve the merge when it's idle."),
-            );
+            if self.entries[index]
+                .swarm
+                .approve_after_turn(handle, now_ms())
+            {
+                self.notices.insert(
+                    swarm,
+                    format!("@{handle} is still finishing its turn. Helm merges when it ends."),
+                );
+                self.persist(index, cx);
+            }
             cx.notify();
             return;
         }
@@ -653,6 +749,17 @@ impl Swarms {
     /// Hides a swarm and its agents' threads, keeping their history. Its
     /// worktrees and branches are left alone.
     pub fn archive(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+        self.remove(swarm, false, cx);
+    }
+
+    /// Deletes a swarm for good: its agents stop, and the swarm, its
+    /// threads and their histories leave Helm. Its worktrees and branches
+    /// stay on disk.
+    pub fn delete(&mut self, swarm: SwarmId, cx: &mut Context<Self>) {
+        self.remove(swarm, true, cx);
+    }
+
+    fn remove(&mut self, swarm: SwarmId, delete: bool, cx: &mut Context<Self>) {
         let Some(index) = self.index(swarm) else {
             return;
         };
@@ -662,15 +769,28 @@ impl Swarms {
             if let Some(hub) = &self.hub {
                 hub.revoke(id);
             }
-            thread.update(cx, |thread, cx| thread.stop(cx));
+            // Deleting also stops later events and saves from writing the
+            // thread back.
+            thread.update(cx, |thread, cx| {
+                if delete {
+                    thread.delete(cx)
+                } else {
+                    thread.stop(cx)
+                }
+            });
             self.attached.remove(&id);
         }
         self.deliveries.retain(|(id, _), _| *id != swarm);
         self.spawning.retain(|(id, _)| *id != swarm);
         self.merging.retain(|(id, _)| *id != swarm);
+        self.queued_merges.remove(&swarm);
         self.notices.remove(&swarm);
         if let Some(store) = store(cx) {
-            store.archive_swarm(swarm);
+            if delete {
+                store.delete_swarm(swarm);
+            } else {
+                store.archive_swarm(swarm);
+            }
         }
         let threads = entry
             .swarm
@@ -678,7 +798,7 @@ impl Swarms {
             .iter()
             .map(|agent| agent.thread)
             .collect();
-        cx.emit(SwarmArchived { swarm, threads });
+        cx.emit(SwarmRemoved { swarm, threads });
         cx.emit(SwarmsChanged);
         cx.notify();
     }
@@ -772,6 +892,50 @@ impl Swarms {
             .is_some_and(|thread| thread.read(cx).status.is_busy())
     }
 
+    /// Checks the model and reasoning level a lead asked a new worker to run
+    /// on against the ones its harness offers, and puts their ids in
+    /// `arguments`. The swarm itself explains arguments of the wrong type.
+    fn check_choices(
+        &self,
+        index: usize,
+        lead: &str,
+        arguments: &mut Value,
+        cx: &App,
+    ) -> Result<(), String> {
+        let Ok(setup) = self.entries[index].swarm.worker_agent(lead, arguments) else {
+            return Ok(());
+        };
+        let state = AppState::global(cx);
+        let name = state.harness_name(&setup.harness);
+        for setting in [WorkerSetting::Model, WorkerSetting::Reasoning] {
+            // Only what the lead asked for: the swarm's defaults came from
+            // the sheet's own lists.
+            let Some(asked) = arguments
+                .get(setting.key())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|asked| !asked.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let found = match setting {
+                WorkerSetting::Model => state.model_setting(&setup.harness),
+                WorkerSetting::Reasoning => state.reasoning_setting(&setup.harness),
+            };
+            let offered = match found {
+                Some(found) => Offered::Choices(found.choices()),
+                None if state.agent_settings(&setup.harness).is_empty() => Offered::Unknown,
+                None => Offered::Nothing,
+            };
+            let value = find_choice(setting, &asked, &name, offered)?;
+            if let Some(arguments) = arguments.as_object_mut() {
+                arguments.insert(setting.key().into(), Value::String(value));
+            }
+        }
+        Ok(())
+    }
+
     /// Lead tools that need git or the harness list.
     fn app_tool(
         &mut self,
@@ -784,24 +948,7 @@ impl Swarms {
         let answer = |text: String, is_error: bool| ToolReply { is_error, text };
         match tool {
             "harness_list" => {
-                let state = AppState::global(cx);
-                let harnesses: Vec<Value> = state
-                    .harnesses()
-                    .iter()
-                    .map(|harness| {
-                        let ready = match state.availability(&harness.id) {
-                            None | Some(helm_harness::Availability::Ready) => "ready",
-                            Some(helm_harness::Availability::Installable { .. }) => {
-                                "downloads on first use"
-                            }
-                            Some(helm_harness::Availability::Missing { .. }) => "not installed",
-                        };
-                        serde_json::json!({ "id": harness.id, "name": harness.name, "status": ready })
-                    })
-                    .collect();
-                let text =
-                    serde_json::to_string_pretty(&serde_json::json!({ "harnesses": harnesses }))
-                        .unwrap_or_default();
+                let text = harness_list(&self.entries[index].swarm, cx);
                 let _ = reply.try_send(answer(text, false));
             }
             "worker_diff" => {
@@ -855,19 +1002,21 @@ impl Swarms {
                     .get("squash")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if self.worker_busy(index, &handle, cx) {
-                    let _ = reply.try_send(answer(
-                        format!("@{handle} is still working. Merge once its turn ends."),
-                        true,
-                    ));
-                    return;
-                }
-                let decision = self.entries[index]
-                    .swarm
-                    .request_merge(&handle, squash, now_ms());
+                // A worker still finishing its turn is merged when the turn
+                // ends, and the lead is told then.
+                let busy = self.worker_busy(index, &handle, cx);
+                let decision =
+                    self.entries[index]
+                        .swarm
+                        .request_merge(&handle, squash, busy, now_ms());
                 match decision {
                     Err(error) => {
                         let _ = reply.try_send(answer(error, true));
+                    }
+                    Ok(MergeDecision::AfterTurn(text)) => {
+                        let _ = reply.try_send(answer(text, false));
+                        self.persist(index, cx);
+                        cx.notify();
                     }
                     Ok(MergeDecision::AwaitingHuman) => {
                         let _ = reply.try_send(answer(
@@ -907,9 +1056,17 @@ impl Swarms {
         cx: &mut Context<Self>,
     ) {
         let swarm_id = self.entries[index].swarm.id;
-        if !self.merging.insert((swarm_id, job.handle.clone())) {
+        if self.is_merging(swarm_id, &job.handle) {
             return;
         }
+        if self.merging.iter().any(|(swarm, _)| *swarm == swarm_id) {
+            self.queued_merges
+                .entry(swarm_id)
+                .or_default()
+                .push_back((job, reply));
+            return;
+        }
+        self.merging.insert((swarm_id, job.handle.clone()));
         cx.notify();
         let swarm = &self.entries[index].swarm;
         let integration = swarm
@@ -952,6 +1109,14 @@ impl Swarms {
                 }
                 this.persist(index, cx);
                 this.apply_effects(index, effects, cx);
+                // The next merge in this swarm, if one waited.
+                if let Some((job, reply)) = this
+                    .queued_merges
+                    .get_mut(&swarm_id)
+                    .and_then(VecDeque::pop_front)
+                {
+                    this.run_merge(index, job, reply, cx);
+                }
                 cx.emit(SwarmsChanged);
                 cx.notify();
             });
@@ -986,6 +1151,17 @@ impl Swarms {
                     .is_some_and(|agent| agent.role == SwarmRole::Lead);
                 if is_lead && APP_TOOLS.contains(&tool.as_str()) {
                     self.app_tool(index, &tool, &arguments, reply, cx);
+                    return;
+                }
+                let mut arguments = arguments;
+                if is_lead
+                    && tool == "worker_spawn"
+                    && let Err(text) = self.check_choices(index, &caller.handle, &mut arguments, cx)
+                {
+                    let _ = reply.try_send(ToolReply {
+                        is_error: true,
+                        text,
+                    });
                     return;
                 }
                 let (answer, effects) = self.entries[index].swarm.call_tool(
@@ -1198,10 +1374,43 @@ impl Swarms {
                     self.schedule_delivery(swarm, handle, cx);
                 }
             }
+            self.run_waiting_merges(index, cx);
             self.nudge(index, cx);
         }
         cx.emit(SwarmsChanged);
         cx.notify();
+    }
+
+    /// Merges that waited for their worker's turn to end go ahead once the
+    /// worker is free; the lead hears how each went.
+    fn run_waiting_merges(&mut self, index: usize, cx: &mut Context<Self>) {
+        let entry = &self.entries[index];
+        if !entry.swarm.is_running() {
+            return;
+        }
+        let ready: Vec<String> = entry
+            .swarm
+            .waiting_merges
+            .iter()
+            .map(|waiting| waiting.handle.clone())
+            .filter(|handle| {
+                !self.is_merging(entry.swarm.id, handle)
+                    && entry
+                        .thread_for(handle)
+                        .is_none_or(|thread| is_free(thread.read(cx)))
+            })
+            .collect();
+        for handle in ready {
+            let after = self.entries[index]
+                .swarm
+                .merge_after_turn(&handle, now_ms());
+            self.persist(index, cx);
+            match after {
+                Some(AfterTurn::Run(job)) => self.run_merge(index, job, None, cx),
+                Some(AfterTurn::Done(effects)) => self.apply_effects(index, effects, cx),
+                None => {}
+            }
+        }
     }
 
     /// Saves the swarm and any messages that are new or changed.

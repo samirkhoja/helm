@@ -47,6 +47,8 @@ fn setup(handles: &[String]) -> (Hub, Arc<SwarmBackend>, Vec<(Caller, String)>) 
                 role: SwarmRole::Peer,
                 thread: ThreadId::new(),
                 harness: "fake".into(),
+                model: None,
+                reasoning: None,
                 summary: None,
                 worktree: None,
                 branch: None,

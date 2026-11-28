@@ -868,13 +868,37 @@ async fn lead_kickoff(
         json!({ "summary": "Coordinating two workers" }),
     )
     .await?;
-    for number in &tasks {
-        helm_tool(
-            connection,
-            "worker_spawn",
-            json!({ "task": number, "brief": "Keep it small, and commit when you're done." }),
-        )
-        .await?;
+    // FAKE_ACP_WORKER_MODEL=<model> and FAKE_ACP_WORKER_REASONING=<level>:
+    // list the harnesses, then start the last worker on them, or without
+    // them if Helm refuses.
+    let picks: Vec<(&str, String)> = [
+        ("model", "FAKE_ACP_WORKER_MODEL"),
+        ("reasoning", "FAKE_ACP_WORKER_REASONING"),
+    ]
+    .into_iter()
+    .filter_map(|(key, variable)| Some((key, std::env::var(variable).ok()?)))
+    .collect();
+    if !picks.is_empty() {
+        helm_tool(connection, "harness_list", json!({})).await?;
+    }
+    for (index, number) in tasks.iter().enumerate() {
+        let mut arguments =
+            json!({ "task": number, "brief": "Keep it small, and commit when you're done." });
+        if index + 1 == tasks.len() && !picks.is_empty() {
+            for (key, value) in &picks {
+                arguments[*key] = json!(value);
+            }
+            let spawned = helm_tool(connection, "worker_spawn", arguments.clone()).await?;
+            if matches!(spawned, Some((true, _))) {
+                continue;
+            }
+            if let Some(arguments) = arguments.as_object_mut() {
+                for (key, _) in &picks {
+                    arguments.remove(*key);
+                }
+            }
+        }
+        helm_tool(connection, "worker_spawn", arguments).await?;
     }
     say(
         connection,
@@ -919,6 +943,15 @@ async fn worker_task(
     )
     .await?;
     say(connection, &format!("T{number} is ready for review."))?;
+    // FAKE_ACP_LINGER=<ms>: keep the turn going after completing, like an
+    // agent that writes a long wrap-up, so the lead reviews it mid-turn.
+    if let Some(ms) = std::env::var("FAKE_ACP_LINGER")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+    {
+        sleep(ms).await;
+        say(connection, " Wrapping up.")?;
+    }
     Ok(acp::StopReason::EndTurn)
 }
 

@@ -296,7 +296,54 @@ pub struct ConfigOption {
 /// select-type [`ConfigOption`] so the UI has a single picker path.
 pub const LEGACY_MODE_OPTION_ID: &str = "helm.legacy_mode";
 
+/// The first select-type option in `category` among an agent's settings.
+pub fn select_setting<'a>(
+    options: &'a [ConfigOption],
+    category: &ConfigCategory,
+) -> Option<&'a ConfigOption> {
+    options.iter().find(|option| {
+        option.category.as_ref() == Some(category)
+            && matches!(option.kind, ConfigKind::Select { .. })
+    })
+}
+
+/// The model setting among an agent's settings.
+pub fn model_setting(options: &[ConfigOption]) -> Option<&ConfigOption> {
+    select_setting(options, &ConfigCategory::Model)
+}
+
+/// The reasoning-level setting among an agent's settings (ACP's
+/// `thought_level` category, such as "Effort" or "Thinking Level").
+pub fn reasoning_setting(options: &[ConfigOption]) -> Option<&ConfigOption> {
+    select_setting(options, &ConfigCategory::ThoughtLevel)
+}
+
 impl ConfigOption {
+    /// A select option's current value (none for a boolean).
+    pub fn current_value(&self) -> Option<&str> {
+        match &self.kind {
+            ConfigKind::Select { current, .. } => Some(current),
+            ConfigKind::Boolean { .. } => None,
+        }
+    }
+
+    /// A select option's choices (none for a boolean).
+    pub fn choices(&self) -> &[ConfigChoice] {
+        match &self.kind {
+            ConfigKind::Select { choices, .. } => choices,
+            ConfigKind::Boolean { .. } => &[],
+        }
+    }
+
+    /// A choice's name, or the value itself when the option has no such
+    /// choice.
+    pub fn choice_label(&self, value: &str) -> String {
+        self.choices()
+            .iter()
+            .find(|choice| choice.value == value)
+            .map_or_else(|| value.to_string(), |choice| choice.name.clone())
+    }
+
     pub fn current_label(&self) -> String {
         match &self.kind {
             ConfigKind::Select { current, choices } => choices

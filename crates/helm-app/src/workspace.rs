@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar, h_flex, v_flex,
@@ -196,8 +197,8 @@ impl Workspace {
         let archived = cx.subscribe_in(
             &swarms,
             window,
-            |this, _, event: &swarms::SwarmArchived, window, cx| {
-                this.swarm_archived(event.swarm, &event.threads, window, cx)
+            |this, _, event: &swarms::SwarmRemoved, window, cx| {
+                this.swarm_removed(event.swarm, &event.threads, window, cx)
             },
         );
         let workers = cx.subscribe_in(
@@ -550,14 +551,14 @@ impl Workspace {
         };
         let (name, root) = (found.name.clone(), found.root.clone());
         let can_branch = helm_git::Repo::discover(&root).is_some_and(|repo| repo.has_commits());
-        let sheet = cx.new(|cx| SwarmSheet::new(project, name, can_branch, window, cx));
+        let sheet = cx.new(|cx| SwarmSheet::new(project, name, root, can_branch, window, cx));
         self._subscriptions.push(cx.subscribe_in(
             &sheet,
             window,
             |this, _, event: &SwarmSheetEvent, window, cx| match event {
                 SwarmSheetEvent::Cancel => this.close_swarm_sheet(window, cx),
                 SwarmSheetEvent::Start(plan) => {
-                    let plan = plan.clone();
+                    let plan = SwarmPlan::clone(plan);
                     this.close_swarm_sheet(window, cx);
                     this.start_swarm(plan, window, cx);
                 }
@@ -593,13 +594,18 @@ impl Workspace {
         swarm.settings.worktrees = plan.worktrees;
         swarm.settings.max_workers = plan.max_workers;
         swarm.settings.merge_policy = plan.merge_policy;
+        if let Some(workers) = &plan.workers {
+            swarm.settings.worker_harness = Some(workers.harness.id.clone());
+            swarm.settings.worker_model = workers.model.clone();
+            swarm.settings.worker_reasoning = workers.reasoning.clone();
+        }
         let slug = swarms::slug(&swarm.title, swarm.id);
         let folder = plan
             .worktrees
             .then(|| swarms::worktree_folder(&project_name, &slug))
             .flatten();
         let led = plan.kind == SwarmKind::Orchestrated;
-        let count = if led { 1 } else { plan.harnesses.len() };
+        let count = if led { 1 } else { plan.agents.len() };
         let handles: Vec<String> = DEFAULT_HANDLES
             .iter()
             .take(count)
@@ -691,7 +697,8 @@ impl Workspace {
             });
         }
         let mut threads = Vec::new();
-        for (index, (handle, harness)) in handles.iter().zip(&plan.harnesses).enumerate() {
+        for (index, (handle, pick)) in handles.iter().zip(&plan.agents).enumerate() {
+            let harness = &pick.harness;
             let worktree = made.get(index).cloned();
             let folder = worktree
                 .as_ref()
@@ -705,19 +712,27 @@ impl Workspace {
                 role,
                 thread: id,
                 harness: harness.id.clone(),
+                model: pick.model.clone(),
+                reasoning: pick.reasoning.clone(),
                 summary: None,
                 worktree: worktree.as_ref().map(|(path, _)| path.clone()),
                 branch: worktree.map(|(_, branch)| branch),
                 phase: Default::default(),
                 brief: None,
             });
-            thread.update(cx, |thread, _| {
+            thread.update(cx, |thread, cx| {
                 thread.title = Some(format!("@{handle}").into());
                 thread.membership = Some(Membership {
                     swarm: swarm.id,
                     handle: handle.clone(),
                     role,
                 });
+                // Sent ahead of its first prompt (the kickoff, or mail).
+                thread.choose_model_and_reasoning(
+                    pick.model.as_deref(),
+                    pick.reasoning.as_deref(),
+                    cx,
+                );
             });
             threads.push(thread);
         }
@@ -833,6 +848,15 @@ impl Workspace {
                     });
                     thread
                 });
+                // The lead's picks, else the swarm's defaults for workers
+                // (see `Swarm::worker_agent`), sent ahead of its brief.
+                thread.update(cx, |thread, cx| {
+                    thread.choose_model_and_reasoning(
+                        agent.model.as_deref(),
+                        agent.reasoning.as_deref(),
+                        cx,
+                    )
+                });
                 if let Some(error) = error {
                     thread.update(cx, |thread, cx| {
                         thread.notice(
@@ -855,7 +879,8 @@ impl Workspace {
     }
 
     /// Drops an archived swarm's threads from the sidebar and views.
-    fn swarm_archived(
+    /// A swarm was archived or deleted: its threads leave the sidebar.
+    fn swarm_removed(
         &mut self,
         swarm: SwarmId,
         threads: &[ThreadId],
@@ -1660,6 +1685,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = swarm.id;
+        let workspace = cx.entity().downgrade();
         let active = self.active_swarm(cx) == Some(id);
         let total = swarm.counts.total();
         let meta = if total == 0 {
@@ -1751,7 +1777,64 @@ impl Workspace {
                         .text_color(palette::subtle()),
                     ),
             )
+            .context_menu(move |menu, _, _| {
+                let (archive, delete) = (workspace.clone(), workspace.clone());
+                menu.item(
+                    PopupMenuItem::new("Archive")
+                        .icon(Icon::new(IconName::Archive))
+                        .on_click(move |_, _, cx| {
+                            let _ = archive.update(cx, |this, cx| {
+                                this.swarms.update(cx, |swarms, cx| swarms.archive(id, cx))
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Delete…")
+                        .icon(Icon::new(IconName::Trash))
+                        .on_click(move |_, window, cx| {
+                            let _ = delete
+                                .update(cx, |this, cx| this.confirm_delete_swarm(id, window, cx));
+                        }),
+                )
+            })
             .into_any_element()
+    }
+
+    /// Asks before deleting a swarm for good.
+    fn confirm_delete_swarm(
+        &mut self,
+        swarm: SwarmId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self
+            .swarms
+            .read(cx)
+            .get(swarm)
+            .map(|swarm| swarm.title.clone())
+        else {
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Delete the swarm “{title}”?"),
+            Some(
+                "Its agents stop, and the swarm and its agents' conversations are removed \
+                 from Helm for good. Its worktrees and branches stay on disk. This can't be \
+                 undone.",
+            ),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |this, cx| {
+                    this.swarms
+                        .update(cx, |swarms, cx| swarms.delete(swarm, cx))
+                });
+            }
+        })
+        .detach();
     }
 
     fn render_thread_row(
@@ -2648,11 +2731,13 @@ impl Workspace {
                             .child(icon(IconName::MessagesSquare).text_color(palette::accent())),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .line_clamp(6)
-                            .child(message.body.clone()),
+                        div().flex_1().min_w_0().child(
+                            TextView::markdown(
+                                SharedString::from(format!("inbox-{swarm}-{seq}")),
+                                message.body.clone(),
+                            )
+                            .max_lines(6),
+                        ),
                     ),
             )
             .child(
@@ -3041,7 +3126,7 @@ impl Workspace {
             // Already open, and no line to go to: just show it.
             (Some(index), None) => self.folder(&root, cx).tabs[index].clone(),
             _ => {
-                let view = cx.new(|_| FilePreview::new(root.clone(), path.clone(), line));
+                let view = cx.new(|cx| FilePreview::new(root.clone(), path.clone(), line, cx));
                 let tab = RailTab::File { path, view };
                 if let Some(index) = open {
                     self.folder(&root, cx).tabs[index] = tab.clone();
@@ -3133,6 +3218,7 @@ impl Workspace {
                         self.toggle_settings(&OpenSettings, window, cx)
                     }
                 }
+                PaletteAction::About => crate::about::open(cx),
                 PaletteAction::OpenProject => self.open_project(&OpenProject, window, cx),
                 PaletteAction::ToggleSidebar => {
                     self.sidebar_open = !self.sidebar_open;
@@ -3195,12 +3281,20 @@ impl Workspace {
         let can_branch = root
             .and_then(|root| helm_git::Repo::discover(&root))
             .is_some_and(|repo| repo.has_commits());
+        // HELM_DEV_SWARM_MODEL and HELM_DEV_SWARM_REASONING pick every
+        // agent's model and reasoning level, workers' included.
+        let pick = crate::swarm_view::AgentPick {
+            harness,
+            model: std::env::var("HELM_DEV_SWARM_MODEL").ok(),
+            reasoning: std::env::var("HELM_DEV_SWARM_REASONING").ok(),
+        };
         self.start_swarm(
             SwarmPlan {
                 project,
                 kind,
                 goal,
-                harnesses: vec![harness; agents.clamp(1, crate::swarm_view::MAX_AGENTS)],
+                agents: vec![pick.clone(); agents.clamp(1, crate::swarm_view::MAX_AGENTS)],
+                workers: (kind == SwarmKind::Orchestrated).then_some(pick),
                 worktrees: can_branch,
                 max_workers: agents.clamp(1, crate::swarm_view::MAX_AGENTS) as u32,
                 merge_policy: if std::env::var("HELM_DEV_LEAD_MERGES")
