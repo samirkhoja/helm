@@ -35,6 +35,8 @@
 //!   (use `HELM_DEV_PALETTE=` for an empty one).
 //! - `HELM_DEV_SNAPSHOT=<dir>` and `HELM_DEV_SNAPSHOT_AT=<ms,ms,…>`: render the
 //!   window offscreen to `<dir>/snapshot-<ms>.png` at those times after launch.
+//! - `HELM_DEV_ABOUT=1`: open the About window at launch; snapshots also
+//!   render it, to `<dir>/about-<ms>.png`.
 //! - `HELM_DEV_CLICK=<x>,<y>@<ms>;…`: move the mouse to window point (x, y),
 //!   in logical pixels, and click there at that time after launch. `<x>,<y>~<ms>`
 //!   only moves the mouse (to show hover states or open a submenu), and
@@ -448,6 +450,10 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
         .detach();
     }
 
+    if std::env::var("HELM_DEV_ABOUT").is_ok_and(|value| value == "1") {
+        crate::about::open(cx);
+    }
+
     if let Ok(dir) = std::env::var("HELM_DEV_SNAPSHOT") {
         let dir = PathBuf::from(dir);
         let times: Vec<u64> = std::env::var("HELM_DEV_SNAPSHOT_AT")
@@ -462,20 +468,27 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
                     .timer(Duration::from_millis(at.saturating_sub(elapsed)))
                     .await;
                 elapsed = at;
-                let path = dir.join(format!("snapshot-{at}.png"));
-                // Occluded or offscreen windows are not redrawn by the display
-                // link, so produce a fresh frame before capturing it.
-                let result = window.update(cx, |_, window, cx| {
-                    window.draw(cx).clear(cx);
-                    window.render_to_image()
-                });
-                match result {
-                    Ok(Ok(image)) => match image.save(&path) {
-                        Ok(()) => eprintln!("helm-dev: wrote {}", path.display()),
-                        Err(error) => eprintln!("helm-dev: save {}: {error}", path.display()),
-                    },
-                    Ok(Err(error)) => eprintln!("helm-dev: render failed: {error}"),
-                    Err(error) => eprintln!("helm-dev: window gone: {error}"),
+                let about = cx.update(|cx| crate::about::window(cx));
+                let shots = std::iter::once((window, "snapshot"))
+                    .chain(about.map(|about| (about, "about")));
+                for (window, name) in shots {
+                    let path = dir.join(format!("{name}-{at}.png"));
+                    // Occluded or offscreen windows are not redrawn by the
+                    // display link, so produce a fresh frame before capturing.
+                    let result = window.update(cx, |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        window.render_to_image()
+                    });
+                    match result {
+                        Ok(Ok(image)) => match image.save(&path) {
+                            Ok(()) => eprintln!("helm-dev: wrote {}", path.display()),
+                            Err(error) => {
+                                eprintln!("helm-dev: save {}: {error}", path.display())
+                            }
+                        },
+                        Ok(Err(error)) => eprintln!("helm-dev: render failed: {error}"),
+                        Err(error) => eprintln!("helm-dev: window gone: {error}"),
+                    }
                 }
             }
         })

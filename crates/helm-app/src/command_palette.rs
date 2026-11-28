@@ -31,6 +31,7 @@ pub enum PaletteAction {
     ShowChanges,
     ShowFiles,
     StopTurn,
+    About,
 }
 
 const ACTIONS: &[(PaletteAction, &str, IconName)] = &[
@@ -67,6 +68,7 @@ const ACTIONS: &[(PaletteAction, &str, IconName)] = &[
         "Stop the running turn",
         IconName::CircleStop,
     ),
+    (PaletteAction::About, "About Helm", IconName::Info),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

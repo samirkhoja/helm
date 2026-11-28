@@ -3,6 +3,7 @@
 // GPUI's derive macros expand to `gpui::…` paths; point them at the kit.
 extern crate gpui_kit as gpui;
 
+mod about;
 mod actions;
 mod app_state;
 mod assets;
