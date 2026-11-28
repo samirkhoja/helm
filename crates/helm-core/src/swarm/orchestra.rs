@@ -17,6 +17,15 @@ use super::{
 };
 use crate::ThreadId;
 
+/// What a new worker runs on: its harness, and the model and reasoning
+/// level it starts on (`None` keeps the agent's own default).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkerSetup {
+    pub harness: String,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+}
+
 /// A merge the lead asked for that waits for the human.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeRequest {
@@ -106,44 +115,46 @@ impl Swarm {
         Some(prompt)
     }
 
-    /// The harness and model a new worker runs on: what the lead asked for
-    /// in `args`, else the swarm's worker default, else the lead's own
-    /// harness. A model the lead didn't name is the default model when the
-    /// worker runs on the default harness, else the agent's own (`None`).
-    pub fn worker_agent(
-        &self,
-        lead: &str,
-        args: &Value,
-    ) -> Result<(String, Option<String>), String> {
+    /// What a new worker runs on: the harness, model and reasoning level the
+    /// lead asked for in `args`, else the swarm's worker default, else the
+    /// lead's own harness. A model or reasoning level the lead didn't name is
+    /// the swarm's default when the worker runs on the default harness, else
+    /// the agent's own (`None`).
+    pub fn worker_agent(&self, lead: &str, args: &Value) -> Result<WorkerSetup, String> {
         let given = |key: &str| -> Result<Option<String>, String> {
             Ok(super::tools::optional_str(args, key)?
                 .map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty()))
         };
-        let (harness, model) = (given("harness")?, given("model")?);
+        let (harness, model, reasoning) = (given("harness")?, given("model")?, given("reasoning")?);
         let harness = harness
             .or_else(|| self.settings.worker_harness.clone())
             .or_else(|| self.agent(lead).map(|lead| lead.harness.clone()))
             .unwrap_or_default();
-        let model = model.or_else(|| {
-            (self.settings.worker_harness.as_deref() == Some(harness.as_str()))
-                .then(|| self.settings.worker_model.clone())
-                .flatten()
-        });
-        Ok((harness, model))
+        let on_default = self.settings.worker_harness.as_deref() == Some(harness.as_str());
+        let default = |value: &Option<String>| on_default.then(|| value.clone()).flatten();
+        Ok(WorkerSetup {
+            model: model.or_else(|| default(&self.settings.worker_model)),
+            reasoning: reasoning.or_else(|| default(&self.settings.worker_reasoning)),
+            harness,
+        })
     }
 
     /// Starts a worker on a task: an existing one (`task`) or a new one
-    /// (`title`), on `harness` and `model` (see [`Swarm::worker_agent`]). It
-    /// runs at once if there is a free slot, else it queues.
+    /// (`title`), on `setup` (see [`Swarm::worker_agent`]). It runs at once
+    /// if there is a free slot, else it queues.
     pub fn spawn_worker(
         &mut self,
         lead: &str,
         args: &Value,
-        harness: String,
-        model: Option<String>,
+        setup: WorkerSetup,
         now: i64,
     ) -> Result<(Value, Vec<SwarmEffect>), String> {
+        let WorkerSetup {
+            harness,
+            model,
+            reasoning,
+        } = setup;
         if self.kind != SwarmKind::Orchestrated {
             return Err("Only an orchestrated swarm's lead can start workers.".into());
         }
@@ -192,6 +203,7 @@ impl Swarm {
             thread: ThreadId::new(),
             harness: harness.clone(),
             model: model.clone(),
+            reasoning: reasoning.clone(),
             summary: None,
             worktree: None,
             branch: None,
@@ -210,6 +222,7 @@ impl Swarm {
                 "task": number,
                 "harness": harness,
                 "model": model,
+                "reasoning": reasoning,
                 "state": if phase == AgentPhase::Active { "starting" } else { "queued" },
                 "note": if phase == AgentPhase::Active {
                     "It starts now. Helm tells you when it finishes, stops or fails."
@@ -255,6 +268,7 @@ impl Swarm {
                     "phase": worker.phase.label().to_lowercase(),
                     "harness": worker.harness,
                     "model": worker.model,
+                    "reasoning": worker.reasoning,
                     "task": task.map(|task| task.number),
                     "task_status": task.map(|task| task.status.key()),
                     "summary": worker.summary,
@@ -690,9 +704,10 @@ impl Swarm {
              for each ready task with worker_spawn. At most {} workers run at once; more queue.\n\
              - Each worker gets its own git worktree and branch from yours, and its task as its \
              brief. Put what it needs to know in the brief.\n\
-             - Workers run on {} unless you pass worker_spawn a harness or a model; harness_list \
-             shows each harness and the models it offers. A stronger model suits hard tasks, a \
-             faster one routine work.\n\
+             - Workers run on {} unless you pass worker_spawn a harness, model or reasoning \
+             level; harness_list shows each harness with the models and reasoning levels it \
+             offers. A stronger model or more reasoning suits hard tasks; a faster model or less \
+             reasoning suits routine work.\n\
              - Helm tells you when a worker finishes (its task goes to review), stops without \
              finishing, or fails; those messages start your next turn. You don't need to poll.\n\
              - Review finished work with worker_diff. Then worker_merge it into your branch, or \
@@ -719,18 +734,16 @@ impl Swarm {
 
     /// What workers run on when the lead doesn't say, for its briefing.
     fn worker_default(&self, lead: &str) -> String {
-        let harness = self
-            .settings
-            .worker_harness
-            .clone()
-            .or_else(|| self.agent(lead).map(|lead| lead.harness.clone()))
-            .unwrap_or_default();
-        match self.settings.worker_model.as_deref() {
-            Some(model) if self.settings.worker_harness.is_some() => {
-                format!("{harness} with model {model}")
-            }
-            _ => format!("{harness} with its default model"),
-        }
+        let setup = self.worker_agent(lead, &json!({})).unwrap_or_default();
+        let model = match &setup.model {
+            Some(model) => format!("model {model}"),
+            None => "its default model".into(),
+        };
+        let reasoning = match &setup.reasoning {
+            Some(reasoning) => format!("reasoning level {reasoning}"),
+            None => "its default reasoning level".into(),
+        };
+        format!("{} with {model} and {reasoning}", setup.harness)
     }
 
     /// The prompt that starts an orchestrated swarm's lead.

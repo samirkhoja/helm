@@ -19,6 +19,7 @@ fn mesh(handles: &[&str]) -> Swarm {
                 thread: ThreadId::new(),
                 harness: "fake".into(),
                 model: None,
+                reasoning: None,
                 summary: None,
                 worktree: None,
                 branch: None,
@@ -133,6 +134,7 @@ fn racing_claims_have_one_winner() {
                 thread: ThreadId::new(),
                 harness: "fake".into(),
                 model: None,
+                reasoning: None,
                 summary: None,
                 worktree: None,
                 branch: None,
@@ -624,6 +626,7 @@ mod orchestrated {
                 thread: ThreadId::new(),
                 harness: "claude-acp".into(),
                 model: None,
+                reasoning: None,
                 summary: None,
                 worktree: None,
                 branch: None,
@@ -913,8 +916,14 @@ mod orchestrated {
         let mut swarm = led(8);
         swarm.settings.worker_harness = Some("claude-acp".into());
         swarm.settings.worker_model = Some("sonnet".into());
+        swarm.settings.worker_reasoning = Some("high".into());
         let briefing = swarm.briefing("ada");
-        assert!(briefing.contains("Workers run on claude-acp with model sonnet"));
+        assert!(
+            briefing.contains(
+                "Workers run on claude-acp with model sonnet and reasoning level high unless"
+            ),
+            "{briefing}"
+        );
         assert!(briefing.contains("harness_list"));
         let spawn = |swarm: &mut Swarm, args: Value| {
             let (ok, reply, _) = call(swarm, "ada", "worker_spawn", args);
@@ -922,65 +931,76 @@ mod orchestrated {
             let handle = reply["worker"].as_str().unwrap().to_string();
             let agent = swarm.agent(&handle).unwrap();
             assert_eq!(reply["model"], json!(agent.model));
-            (agent.harness.clone(), agent.model.clone())
+            assert_eq!(reply["reasoning"], json!(agent.reasoning));
+            (
+                agent.harness.clone(),
+                agent.model.clone(),
+                agent.reasoning.clone(),
+            )
         };
+        let some = |text: &str| Some(text.to_string());
 
-        // Nothing named: the swarm's default harness and model.
+        // Nothing named: the swarm's default harness, model and reasoning.
         let picked = spawn(&mut swarm, json!({ "title": "Lexer" }));
-        assert_eq!(picked, ("claude-acp".into(), Some("sonnet".into())));
-        // Naming the default harness keeps its default model.
+        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("high")));
+        // Naming the default harness keeps its defaults.
         let picked = spawn(
             &mut swarm,
             json!({ "title": "Parser", "harness": "claude-acp" }),
         );
-        assert_eq!(picked, ("claude-acp".into(), Some("sonnet".into())));
-        // The lead's model wins.
+        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("high")));
+        // The lead's picks win, each on its own.
         let picked = spawn(&mut swarm, json!({ "title": "Docs", "model": " opus " }));
-        assert_eq!(picked, ("claude-acp".into(), Some("opus".into())));
-        // Another harness starts on its own default model, unless the lead
-        // names one.
+        assert_eq!(picked, ("claude-acp".into(), some("opus"), some("high")));
+        let picked = spawn(&mut swarm, json!({ "title": "Lint", "reasoning": "low" }));
+        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("low")));
+        // Another harness starts on its own defaults, unless the lead names
+        // them.
         let picked = spawn(
             &mut swarm,
             json!({ "title": "Tests", "harness": "codex-acp" }),
         );
-        assert_eq!(picked, ("codex-acp".into(), None));
+        assert_eq!(picked, ("codex-acp".into(), None, None));
         let picked = spawn(
             &mut swarm,
-            json!({ "title": "Bench", "harness": "codex-acp", "model": "gpt-5" }),
+            json!({ "title": "Bench", "harness": "codex-acp", "model": "gpt-5", "reasoning": "medium" }),
         );
-        assert_eq!(picked, ("codex-acp".into(), Some("gpt-5".into())));
+        assert_eq!(picked, ("codex-acp".into(), some("gpt-5"), some("medium")));
         // Empty strings mean "not given".
         let picked = spawn(
             &mut swarm,
-            json!({ "title": "Fuzz", "harness": "", "model": "" }),
+            json!({ "title": "Fuzz", "harness": "", "model": "", "reasoning": " " }),
         );
-        assert_eq!(picked, ("claude-acp".into(), Some("sonnet".into())));
+        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("high")));
 
-        let (ok, error, _) = call(
-            &mut swarm,
-            "ada",
-            "worker_spawn",
-            json!({ "title": "Bad", "model": 4 }),
-        );
-        assert!(!ok);
-        assert_eq!(error, "model must be a string.");
-        assert_eq!(swarm.board.tasks.len(), 6, "a bad call makes no task");
+        for (key, bad) in [("model", json!(4)), ("reasoning", json!(true))] {
+            let (ok, error, _) = call(
+                &mut swarm,
+                "ada",
+                "worker_spawn",
+                json!({ "title": "Bad", key: bad }),
+            );
+            assert!(!ok);
+            assert_eq!(error, format!("{key} must be a string."));
+        }
+        assert_eq!(swarm.board.tasks.len(), 7, "a bad call makes no task");
 
         let status = swarm.worker_status();
         assert_eq!(status["workers"][2]["model"], "opus");
-        assert_eq!(status["workers"][3]["model"], Value::Null);
+        assert_eq!(status["workers"][3]["reasoning"], "low");
+        assert_eq!(status["workers"][4]["model"], Value::Null);
+        assert_eq!(status["workers"][4]["reasoning"], Value::Null);
         let info = swarm.call_tool("bo", "swarm_info", &json!({}), 1).0.text;
         assert!(info.contains("\"model\": \"sonnet\""));
+        assert!(info.contains("\"reasoning\": \"high\""));
     }
 
     #[test]
     fn without_a_default_workers_run_on_the_leads_harness() {
         let mut swarm = led(2);
-        assert!(
-            swarm
-                .briefing("ada")
-                .contains("Workers run on claude-acp with its default model")
-        );
+        assert!(swarm.briefing("ada").contains(
+            "Workers run on claude-acp with its default model and its default reasoning level"
+        ));
         let (ok, reply, _) = call(
             &mut swarm,
             "ada",
@@ -990,8 +1010,9 @@ mod orchestrated {
         assert!(ok);
         assert_eq!(reply["harness"], "claude-acp");
         assert_eq!(reply["model"], Value::Null);
+        assert_eq!(reply["reasoning"], Value::Null);
 
-        // A default harness without a model leaves the agent's own.
+        // A default harness alone leaves the agent's own model and reasoning.
         swarm.settings.worker_harness = Some("codex-acp".into());
         let (_, reply, _) = call(
             &mut swarm,
@@ -1001,30 +1022,31 @@ mod orchestrated {
         );
         assert_eq!(reply["harness"], "codex-acp");
         assert_eq!(reply["model"], Value::Null);
-        assert!(
-            swarm
-                .briefing("ada")
-                .contains("Workers run on codex-acp with its default model")
-        );
+        assert_eq!(reply["reasoning"], Value::Null);
+        assert!(swarm.briefing("ada").contains(
+            "Workers run on codex-acp with its default model and its default reasoning level"
+        ));
     }
 
     #[test]
-    fn worker_spawn_takes_a_model() {
+    fn worker_spawn_takes_a_model_and_reasoning() {
         let tools = tools_for(SwarmRole::Lead);
         let spawn = tools
             .iter()
             .find(|tool| tool.name == "worker_spawn")
             .unwrap();
-        assert_eq!(
-            spawn.input_schema["properties"]["model"]["type"],
-            json!("string")
-        );
+        for key in ["model", "reasoning"] {
+            assert_eq!(
+                spawn.input_schema["properties"][key]["type"],
+                json!("string")
+            );
+        }
     }
 
     #[test]
-    fn models_match_by_id_or_name() {
+    fn choices_match_by_id_or_name() {
         use crate::ConfigChoice;
-        use crate::swarm::find_model;
+        use crate::swarm::{Offered, WorkerSetting, find_choice};
 
         let choice = |value: &str, name: &str| ConfigChoice {
             value: value.into(),
@@ -1033,42 +1055,83 @@ mod orchestrated {
             group: None,
         };
         let models = [choice("fast", "Fast"), choice("smart-1", "Smart")];
-        assert_eq!(find_model("smart-1", "Fake", &models).unwrap(), "smart-1");
-        assert_eq!(find_model(" FAST ", "Fake", &models).unwrap(), "fast");
-        assert_eq!(find_model("smart", "Fake", &models).unwrap(), "smart-1");
-        let error = find_model("turbo", "Fake", &models).unwrap_err();
+        let model =
+            |asked: &str, offered| find_choice(WorkerSetting::Model, asked, "Fake", offered);
+        assert_eq!(
+            model("smart-1", Offered::Choices(&models)).unwrap(),
+            "smart-1"
+        );
+        assert_eq!(model(" FAST ", Offered::Choices(&models)).unwrap(), "fast");
+        assert_eq!(
+            model("smart", Offered::Choices(&models)).unwrap(),
+            "smart-1"
+        );
+        let error = model("turbo", Offered::Choices(&models)).unwrap_err();
         assert!(error.contains("Fake has no model \"turbo\""), "{error}");
         assert!(error.contains("fast (Fast), smart-1 (Smart)"), "{error}");
-        let error = find_model("fast", "Fake", &[]).unwrap_err();
-        assert!(error.contains("doesn't know which models Fake offers"));
+        let error = model("fast", Offered::Unknown).unwrap_err();
+        assert!(
+            error.contains("doesn't know which models Fake offers"),
+            "{error}"
+        );
+        assert!(error.contains("Leave model out"), "{error}");
+
+        let levels = [choice("low", "Low"), choice("high", "High")];
+        let reasoning =
+            |asked: &str, offered| find_choice(WorkerSetting::Reasoning, asked, "Fake", offered);
+        assert_eq!(
+            reasoning("High", Offered::Choices(&levels)).unwrap(),
+            "high"
+        );
+        let error = reasoning("max", Offered::Choices(&levels)).unwrap_err();
+        assert!(
+            error.contains("Fake has no reasoning level \"max\""),
+            "{error}"
+        );
+        let error = reasoning("high", Offered::Nothing).unwrap_err();
+        assert_eq!(
+            error,
+            "Fake has no reasoning level setting. Leave reasoning out."
+        );
+        let error = reasoning("high", Offered::Unknown).unwrap_err();
+        assert!(
+            error.contains("which reasoning levels Fake offers"),
+            "{error}"
+        );
     }
 
     #[test]
-    fn model_choices_are_saved_with_the_swarm() {
+    fn worker_choices_are_saved_with_the_swarm() {
         let mut swarm = led(2);
         swarm.settings.worker_harness = Some("codex-acp".into());
         swarm.settings.worker_model = Some("gpt-5".into());
+        swarm.settings.worker_reasoning = Some("high".into());
         call(
             &mut swarm,
             "ada",
             "worker_spawn",
-            json!({ "title": "Lexer", "model": "mini" }),
+            json!({ "title": "Lexer", "model": "mini", "reasoning": "low" }),
         );
         let back: Swarm = serde_json::from_str(&serde_json::to_string(&swarm).unwrap()).unwrap();
         assert_eq!(back.settings, swarm.settings);
-        assert_eq!(back.agent("bo").unwrap().model.as_deref(), Some("mini"));
+        let worker = back.agent("bo").unwrap();
+        assert_eq!(worker.model.as_deref(), Some("mini"));
+        assert_eq!(worker.reasoning.as_deref(), Some("low"));
 
-        // Swarms saved before models were chosen still load.
+        // Swarms saved before models and reasoning were chosen still load.
         let mut old = serde_json::to_value(&swarm).unwrap();
-        for key in ["worker_harness", "worker_model"] {
+        for key in ["worker_harness", "worker_model", "worker_reasoning"] {
             old["settings"].as_object_mut().unwrap().remove(key);
         }
         for agent in old["agents"].as_array_mut().unwrap() {
             agent.as_object_mut().unwrap().remove("model");
+            agent.as_object_mut().unwrap().remove("reasoning");
         }
         let old: Swarm = serde_json::from_value(old).unwrap();
         assert_eq!(old.settings.worker_harness, None);
+        assert_eq!(old.settings.worker_reasoning, None);
         assert_eq!(old.agent("bo").unwrap().model, None);
+        assert_eq!(old.agent("bo").unwrap().reasoning, None);
     }
 }
 

@@ -61,9 +61,9 @@ fn lead_tools() -> Vec<ToolDef> {
             name: "worker_spawn",
             description: "Start a worker on a task: an existing one (task) or a new one (title, \
                           detail). It gets its own worktree and branch, takes the task as its \
-                          brief, and works until it completes it. harness and model pick its \
-                          agent and that agent's model (see harness_list); left out, the \
-                          worker gets the swarm's defaults.",
+                          brief, and works until it completes it. harness, model and reasoning \
+                          pick its agent and that agent's model and reasoning level (see \
+                          harness_list); left out, the worker gets the swarm's defaults.",
             input_schema: schema(
                 json!({
                     "task": number("An existing task to work on."),
@@ -71,7 +71,8 @@ fn lead_tools() -> Vec<ToolDef> {
                     "detail": { "type": "string", "description": "What done looks like, for a new task." },
                     "brief": { "type": "string", "description": "Extra instructions for the worker." },
                     "harness": { "type": "string", "description": "A harness id from harness_list." },
-                    "model": { "type": "string", "description": "A model id from harness_list, for the worker's harness." }
+                    "model": { "type": "string", "description": "A model id from harness_list, for the worker's harness." },
+                    "reasoning": { "type": "string", "description": "A reasoning level id from harness_list, for the worker's harness." }
                 }),
                 &[],
             ),
@@ -312,7 +313,7 @@ impl Swarm {
             "summary_set" => self.summary_set(caller, args, now),
             "worker_spawn" => self
                 .worker_agent(caller, args)
-                .and_then(|(harness, model)| self.spawn_worker(caller, args, harness, model, now)),
+                .and_then(|setup| self.spawn_worker(caller, args, setup, now)),
             "worker_status" => Ok((self.worker_status(), Vec::new())),
             "worker_request_changes" => self.lead_request_changes(caller, args, now),
             "worker_stop" => self.lead_stop(args, now),
@@ -366,6 +367,7 @@ impl Swarm {
                 "role": agent.role.key(),
                 "harness": agent.harness,
                 "model": agent.model,
+                "reasoning": agent.reasoning,
                 "summary": agent.summary,
                 "current_task": self.board.current_task(&agent.handle).map(|task| task.number),
             })).collect::<Vec<_>>(),
@@ -607,32 +609,78 @@ impl Swarm {
     }
 }
 
-/// Finds the model a lead asked for among the ones a harness offers, by id
-/// or by name, ignoring case. Returns its id, or why it can't be used.
-pub fn find_model(asked: &str, harness: &str, models: &[ConfigChoice]) -> Result<String, String> {
-    let asked = asked.trim();
-    if models.is_empty() {
-        return Err(format!(
-            "Helm doesn't know which models {harness} offers yet; it learns them the first time \
-             the agent runs. Leave model out to use its default."
-        ));
+/// A setting a lead can pick for a new worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerSetting {
+    Model,
+    Reasoning,
+}
+
+impl WorkerSetting {
+    /// Its `worker_spawn` argument.
+    pub fn key(self) -> &'static str {
+        match self {
+            WorkerSetting::Model => "model",
+            WorkerSetting::Reasoning => "reasoning",
+        }
     }
-    models
+
+    fn noun(self) -> &'static str {
+        match self {
+            WorkerSetting::Model => "model",
+            WorkerSetting::Reasoning => "reasoning level",
+        }
+    }
+}
+
+/// What Helm knows a harness offers for a [`WorkerSetting`].
+#[derive(Clone, Copy, Debug)]
+pub enum Offered<'a> {
+    /// Helm hasn't seen the harness run yet.
+    Unknown,
+    /// It ran, and has no such setting.
+    Nothing,
+    Choices(&'a [ConfigChoice]),
+}
+
+/// Finds the model or reasoning level a lead asked for among the ones a
+/// harness offers, by id or by name, ignoring case. Returns its id, or why
+/// it can't be used.
+pub fn find_choice(
+    setting: WorkerSetting,
+    asked: &str,
+    harness: &str,
+    offered: Offered,
+) -> Result<String, String> {
+    let (asked, noun, key) = (asked.trim(), setting.noun(), setting.key());
+    let choices = match offered {
+        Offered::Unknown => {
+            return Err(format!(
+                "Helm doesn't know which {noun}s {harness} offers yet; it learns them the first \
+                 time the agent runs. Leave {key} out to use its default."
+            ));
+        }
+        Offered::Nothing => {
+            return Err(format!("{harness} has no {noun} setting. Leave {key} out."));
+        }
+        Offered::Choices(choices) => choices,
+    };
+    choices
         .iter()
         .find(|choice| choice.value.eq_ignore_ascii_case(asked))
         .or_else(|| {
-            models
+            choices
                 .iter()
                 .find(|choice| choice.name.eq_ignore_ascii_case(asked))
         })
         .map(|choice| choice.value.clone())
         .ok_or_else(|| {
-            let offered: Vec<String> = models
+            let offered: Vec<String> = choices
                 .iter()
                 .map(|choice| format!("{} ({})", choice.value, choice.name))
                 .collect();
             format!(
-                "{harness} has no model \"{asked}\". It offers: {}.",
+                "{harness} has no {noun} \"{asked}\". It offers: {}.",
                 offered.join(", ")
             )
         })

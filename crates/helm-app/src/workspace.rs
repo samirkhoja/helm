@@ -596,6 +596,7 @@ impl Workspace {
         if let Some(workers) = &plan.workers {
             swarm.settings.worker_harness = Some(workers.harness.id.clone());
             swarm.settings.worker_model = workers.model.clone();
+            swarm.settings.worker_reasoning = workers.reasoning.clone();
         }
         let slug = swarms::slug(&swarm.title, swarm.id);
         let folder = plan
@@ -711,6 +712,7 @@ impl Workspace {
                 thread: id,
                 harness: harness.id.clone(),
                 model: pick.model.clone(),
+                reasoning: pick.reasoning.clone(),
                 summary: None,
                 worktree: worktree.as_ref().map(|(path, _)| path.clone()),
                 branch: worktree.map(|(_, branch)| branch),
@@ -725,9 +727,11 @@ impl Workspace {
                     role,
                 });
                 // Sent ahead of its first prompt (the kickoff, or mail).
-                if let Some(model) = &pick.model {
-                    thread.choose_model(model, cx);
-                }
+                thread.choose_model_and_reasoning(
+                    pick.model.as_deref(),
+                    pick.reasoning.as_deref(),
+                    cx,
+                );
             });
             threads.push(thread);
         }
@@ -843,11 +847,15 @@ impl Workspace {
                     });
                     thread
                 });
-                // The lead's pick, else the swarm's default for workers
+                // The lead's picks, else the swarm's defaults for workers
                 // (see `Swarm::worker_agent`), sent ahead of its brief.
-                if let Some(model) = &agent.model {
-                    thread.update(cx, |thread, cx| thread.choose_model(model, cx));
-                }
+                thread.update(cx, |thread, cx| {
+                    thread.choose_model_and_reasoning(
+                        agent.model.as_deref(),
+                        agent.reasoning.as_deref(),
+                        cx,
+                    )
+                });
                 if let Some(error) = error {
                     thread.update(cx, |thread, cx| {
                         thread.notice(
@@ -3210,10 +3218,12 @@ impl Workspace {
         let can_branch = root
             .and_then(|root| helm_git::Repo::discover(&root))
             .is_some_and(|repo| repo.has_commits());
-        // HELM_DEV_SWARM_MODEL picks every agent's model, workers' included.
+        // HELM_DEV_SWARM_MODEL and HELM_DEV_SWARM_REASONING pick every
+        // agent's model and reasoning level, workers' included.
         let pick = crate::swarm_view::AgentPick {
             harness,
             model: std::env::var("HELM_DEV_SWARM_MODEL").ok(),
+            reasoning: std::env::var("HELM_DEV_SWARM_REASONING").ok(),
         };
         self.start_swarm(
             SwarmPlan {
