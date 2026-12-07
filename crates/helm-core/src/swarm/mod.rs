@@ -116,14 +116,15 @@ pub struct SwarmSettings {
     pub max_workers: u32,
     /// Who merges workers' branches.
     pub merge_policy: MergePolicy,
-    /// The harness workers run on when the lead doesn't pick one; `None`
-    /// means the lead's own.
+    /// The harness every worker runs on, when the human chose it; the lead
+    /// can't pick another. `None` lets the lead pick for each worker (the
+    /// lead's own harness when it doesn't).
     pub worker_harness: Option<String>,
-    /// The model workers on `worker_harness` start on when the lead doesn't
-    /// pick one; `None` means the agent's own default.
+    /// The model every worker on `worker_harness` starts on; `None` means
+    /// the agent's own default.
     pub worker_model: Option<String>,
-    /// The reasoning level workers on `worker_harness` start on when the
-    /// lead doesn't pick one; `None` means the agent's own default.
+    /// The reasoning level every worker on `worker_harness` starts on;
+    /// `None` means the agent's own default.
     pub worker_reasoning: Option<String>,
 }
 

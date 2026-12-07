@@ -1,6 +1,7 @@
 //! The thread view: transcript, plan, and composer for one `ThreadModel`.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,7 +23,7 @@ use crate::app_state::AppState;
 use crate::items::{self, display_path, icon};
 use crate::login_terminal::login_label;
 use crate::theme::palette;
-use crate::thread::{ThreadModel, ThreadModelEvent};
+use crate::thread::{ThreadModel, ThreadModelEvent, ThreadStatus};
 
 /// A cached Markdown document and how much of the item's text it has seen.
 struct MarkdownCache {
@@ -44,6 +45,16 @@ pub struct ThreadView {
     markdown: HashMap<usize, MarkdownCache>,
     /// Items whose default expansion the user toggled.
     toggled: HashSet<usize>,
+    /// Groups of tool calls the user opened, by their first item.
+    open_groups: HashSet<usize>,
+    /// The groups of tool calls as last drawn, to find rows that join or
+    /// leave one.
+    groups: Vec<Range<usize>>,
+    /// Shown under the last row while the agent is at work.
+    working: Entity<Working>,
+    /// Whether the last row was drawn with it, to measure that row again
+    /// when it comes or goes.
+    working_shown: bool,
     /// The sign-in card's API key field, once opened.
     api_key: Entity<InputState>,
     entering_key: bool,
@@ -60,6 +71,10 @@ impl ThreadView {
                 .submit_on_enter(true)
         });
         let api_key = items::api_key_input(window, cx);
+        let working = cx.new(|_| Working {
+            thread: thread.clone(),
+        });
+        let working_shown = Working::shows(thread.read(cx));
 
         let subscriptions = vec![
             cx.subscribe_in(&composer, window, Self::on_composer_event),
@@ -67,7 +82,7 @@ impl ThreadView {
                 &thread,
                 |this, _, event: &ThreadModelEvent, cx| match event {
                     ThreadModelEvent::Transcript => this.sync_transcript(cx),
-                    ThreadModelEvent::Status => cx.notify(),
+                    ThreadModelEvent::Status => this.sync_working(cx),
                     ThreadModelEvent::LoginRequested(_) => {}
                 },
             ),
@@ -82,6 +97,10 @@ impl ThreadView {
             placeholder: String::new(),
             markdown: HashMap::new(),
             toggled: HashSet::new(),
+            open_groups: HashSet::new(),
+            groups: Vec::new(),
+            working,
+            working_shown,
             api_key,
             entering_key: false,
             _subscriptions: subscriptions,
@@ -146,6 +165,36 @@ impl ThreadView {
         self.thread.update(cx, |thread, cx| thread.cancel(cx));
     }
 
+    /// Shows or hides the working indicator under the last row as the
+    /// agent starts and stops working.
+    fn sync_working(&mut self, cx: &mut Context<Self>) {
+        let thread = self.thread.read(cx);
+        let working = Working::shows(thread);
+        let len = thread.transcript.len();
+        if working != self.working_shown {
+            self.working_shown = working;
+            if len > 0 {
+                self.scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(len - 1..len, cx)
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// The working indicator, under the row at `index` when that's the last
+    /// one and the agent is at work.
+    fn working_under(&self, index: usize, cx: &App) -> Option<AnyElement> {
+        let last = index + 1 == self.thread.read(cx).transcript.len();
+        (last && self.working_shown).then(|| {
+            div()
+                .pt_2()
+                .pb_2()
+                .child(self.working.clone())
+                .into_any_element()
+        })
+    }
+
     /// Brings the virtual list and cached Markdown in line with the transcript.
     fn sync_transcript(&mut self, cx: &mut Context<Self>) {
         let len = self.thread.read(cx).transcript.len();
@@ -153,8 +202,16 @@ impl ThreadView {
         // cached Markdown belongs to items that are gone.
         if len < self.scroller.read(cx).item_count() {
             self.markdown.clear();
+            self.open_groups.clear();
+            self.groups.clear();
         }
         let thread = self.thread.read(cx);
+        // Rows that joined or left a group change height, wherever they are
+        // (a call can turn out to edit a file after more calls came in). A
+        // group that only grew at its end needs nothing: new rows are
+        // measured as they come.
+        let groups = thread.transcript.tool_groups();
+        let regrouped = regrouped_rows(&self.groups, &groups);
         let mut grown: Vec<(usize, String)> = Vec::new();
         for (&index, cache) in &self.markdown {
             if let Some(text) = item_markdown(thread.transcript.item(index))
@@ -175,12 +232,19 @@ impl ThreadView {
             }
         }
 
+        self.groups = groups;
         self.scroller.update(cx, |scroller, cx| {
             let count = scroller.item_count();
             if len > count {
                 scroller.append(len - count, cx);
             } else if len < count {
                 scroller.reset(len, cx);
+            }
+            for rows in regrouped {
+                let rows = rows.start.min(len)..rows.end.min(len);
+                if !rows.is_empty() {
+                    scroller.remeasure_items(rows, cx);
+                }
             }
             // Cards change height when tools update or permissions resolve.
             let start = count.saturating_sub(4);
@@ -193,7 +257,9 @@ impl ThreadView {
                 }
             }
         });
-        cx.notify();
+        // A turn that opened or ended brings the working indicator or takes
+        // it away.
+        self.sync_working(cx);
     }
 
     fn markdown_state(
@@ -230,6 +296,19 @@ impl ThreadView {
         cx.notify();
     }
 
+    fn toggle_group(&mut self, start: usize, cx: &mut Context<Self>) {
+        // The group as it is now: calls may have joined since it was drawn.
+        let Some(group) = self.thread.read(cx).transcript.tool_group(start) else {
+            return;
+        };
+        if !self.open_groups.remove(&group.start) {
+            self.open_groups.insert(group.start);
+        }
+        self.scroller
+            .update(cx, |scroller, cx| scroller.remeasure_items(group, cx));
+        cx.notify();
+    }
+
     fn render_item(
         &mut self,
         index: usize,
@@ -239,6 +318,26 @@ impl ThreadView {
         let Some(item) = self.thread.read(cx).transcript.item(index).cloned() else {
             return div().into_any_element();
         };
+        // A run of tool calls shows as one row until it's opened.
+        let group = self.thread.read(cx).transcript.tool_group(index);
+        let open = group
+            .as_ref()
+            .is_some_and(|group| self.open_groups.contains(&group.start));
+        if let Some(group) = &group
+            && index != group.start
+            && !open
+        {
+            // Hidden in its group, unless the indicator goes under it.
+            return match self.working_under(index, cx) {
+                Some(working) => h_flex()
+                    .w_full()
+                    .justify_center()
+                    .px_6()
+                    .child(div().w_full().max_w(px(780.)).child(working))
+                    .into_any_element(),
+                None => div().into_any_element(),
+            };
+        }
         let body = match item {
             Item::User { text, origin, .. } => self.render_user(index, text, origin, cx),
             Item::Agent { text, .. } => {
@@ -251,7 +350,21 @@ impl ThreadView {
                     .into_any_element()
             }
             Item::Thought { text, done, .. } => self.render_thought(index, text, done, cx),
-            Item::Tool(call) => self.render_tool(index, call, window, cx),
+            Item::Tool(call) => {
+                let row = self.render_tool(index, call, window, cx);
+                match group.clone() {
+                    Some(group) if index == group.start => {
+                        let header = self.render_tool_group(group, open, cx);
+                        v_flex()
+                            .w_full()
+                            .child(header)
+                            .when(open, |el| el.child(in_group(row)))
+                            .into_any_element()
+                    }
+                    Some(_) => in_group(row),
+                    None => row,
+                }
+            }
             Item::Permission { request, outcome } => self.render_permission(request, outcome, cx),
             Item::TurnEnd {
                 stop_reason,
@@ -283,13 +396,27 @@ impl ThreadView {
                     .into_any_element()
             }
         };
+        // An open group's rows touch, so the line down their side is
+        // unbroken.
+        let (top, bottom) = match &group {
+            Some(group) if open => (index == group.start, index + 1 == group.end),
+            _ => (true, true),
+        };
+        let working = self.working_under(index, cx);
         // Keep the transcript at a readable measure, centered in wide windows.
         h_flex()
             .w_full()
             .justify_center()
             .px_6()
-            .py_1()
-            .child(div().w_full().max_w(px(780.)).child(body))
+            .when(top, |row| row.pt_1())
+            .when(bottom, |row| row.pb_1())
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(780.))
+                    .child(body)
+                    .children(working),
+            )
             .into_any_element()
     }
 
@@ -529,6 +656,102 @@ impl ThreadView {
                         .children(body),
                 )
             })
+            .into_any_element()
+    }
+
+    /// The row a group of tool calls shows as: what they did, whether any
+    /// failed, and while they run, the one under way.
+    fn render_tool_group(
+        &mut self,
+        group: Range<usize>,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let thread = self.thread.read(cx);
+        let root = thread.root.clone();
+        let calls: Vec<&ToolCall> = group
+            .clone()
+            .filter_map(|index| match thread.transcript.item(index) {
+                Some(Item::Tool(call)) => Some(call),
+                _ => None,
+            })
+            .collect();
+        let summary = items::tool_group_summary(calls.iter().map(|call| call.kind));
+        let failed = calls
+            .iter()
+            .filter(|call| call.status == ToolStatus::Failed)
+            .count();
+        let running = calls
+            .iter()
+            .rev()
+            .find(|call| matches!(call.status, ToolStatus::InProgress | ToolStatus::Pending));
+        let under_way = running.filter(|_| !open).map(|call| {
+            call.locations
+                .first()
+                .map(|location| display_path(&location.path, &root))
+                .unwrap_or_else(|| call.title.clone())
+        });
+        // The icon of the kind of call it made most.
+        let kind = calls
+            .iter()
+            .map(|call| call.kind)
+            .max_by_key(|kind| calls.iter().filter(|call| call.kind == *kind).count())
+            .unwrap_or_default();
+        let status_icon = if running.is_some() {
+            Spinner::new().with_size(px(14.)).into_any_element()
+        } else {
+            icon(items::tool_icon(kind))
+                .with_size(px(14.))
+                .text_color(palette::subtle())
+                .into_any_element()
+        };
+        h_flex()
+            .id(SharedString::from(format!("tool-group-{}", group.start)))
+            .w_full()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(palette::hover()))
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_group(group.start, cx)),
+            )
+            .child(status_icon)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(palette::muted())
+                    .child(summary),
+            )
+            .when(failed > 0, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(palette::danger())
+                        .child(format!("{failed} failed")),
+                )
+            })
+            .children(under_way.map(|label| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(palette::subtle())
+                    .child(label)
+            }))
+            .child(div().flex_1())
+            .child(
+                icon(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .with_size(px(14.))
+                .text_color(palette::subtle()),
+            )
             .into_any_element()
     }
 
@@ -1305,6 +1528,76 @@ impl Render for ThreadView {
     }
 }
 
+/// What the agent is doing while it works: starting up, then thinking,
+/// with how long the turn has taken. A view of its own, so its spinner
+/// redraws only it (and its clock with it).
+struct Working {
+    thread: Entity<ThreadModel>,
+}
+
+impl Working {
+    /// Whether the thread's agent is at work on a turn (and not waiting on
+    /// the human). An agent still starting after its prompt was stopped
+    /// isn't.
+    fn shows(thread: &ThreadModel) -> bool {
+        matches!(
+            thread.status,
+            ThreadStatus::Starting | ThreadStatus::Running
+        ) && thread.transcript.open_turn().is_some()
+    }
+}
+
+impl Render for Working {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let thread = self.thread.read(cx);
+        let (word, elapsed) = match thread.status {
+            ThreadStatus::Starting => (format!("Starting {}…", thread.harness.name), None),
+            _ => (
+                "Thinking…".to_string(),
+                thread.turn_elapsed().map(items::duration_label),
+            ),
+        };
+        h_flex()
+            .gap_2()
+            .text_sm()
+            .child(Spinner::new().with_size(px(14.)).color(palette::running()))
+            .child(div().text_color(palette::muted()).child(word))
+            .children(elapsed.map(|elapsed| div().text_color(palette::subtle()).child(elapsed)))
+    }
+}
+
+/// The rows whose group changed between two groupings of a transcript, so
+/// they need measuring again: groups that formed, shrank or went away. A
+/// group that only grew at its end needs nothing, since new rows are
+/// measured as they come.
+fn regrouped_rows(old: &[Range<usize>], new: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    for group in new {
+        match old.iter().find(|before| before.start == group.start) {
+            Some(before) if before.end <= group.end => {}
+            Some(before) => rows.push(group.start..before.end),
+            None => rows.push(group.clone()),
+        }
+    }
+    for before in old {
+        if !new.iter().any(|group| group.start == before.start) {
+            rows.push(before.clone());
+        }
+    }
+    rows
+}
+
+/// A tool call's row inside an open group, set in under the group's row.
+fn in_group(row: AnyElement) -> AnyElement {
+    div()
+        .ml(px(9.))
+        .pl_2()
+        .border_l_1()
+        .border_color(palette::hairline())
+        .child(row)
+        .into_any_element()
+}
+
 fn render_turn_end(
     index: usize,
     stop_reason: StopReason,
@@ -1560,4 +1853,25 @@ fn render_from_helm(text: String) -> AnyElement {
         )
         .child(div().text_sm().text_color(palette::muted()).child(text))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: the GPUI glob import brings its own `test` macro.
+    use super::regrouped_rows;
+
+    #[test]
+    // Lists of row ranges, which may hold just one.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn rows_that_join_or_leave_a_group_are_measured_again() {
+        // Growing at the end needs nothing.
+        assert!(regrouped_rows(&[2..5], &[2..7]).is_empty());
+        // A new group, from a call that stood alone.
+        assert_eq!(regrouped_rows(&[], &[2..4]), vec![2..4]);
+        // A call in the middle turns out to edit a file: the group shrinks
+        // and the rest regroup after it.
+        assert_eq!(regrouped_rows(&[2..9], &[2..5, 6..9]), vec![2..9, 6..9]);
+        // A group that went away.
+        assert_eq!(regrouped_rows(&[2..4], &[]), vec![2..4]);
+    }
 }

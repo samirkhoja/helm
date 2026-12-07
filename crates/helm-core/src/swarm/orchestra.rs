@@ -139,12 +139,23 @@ impl Swarm {
         Some(prompt)
     }
 
-    /// What a new worker runs on: the harness, model and reasoning level the
-    /// lead asked for in `args`, else the swarm's worker default, else the
-    /// lead's own harness. A model or reasoning level the lead didn't name is
-    /// the swarm's default when the worker runs on the default harness, else
-    /// the agent's own (`None`).
+    /// Whether the human chose what workers run on, so the lead can't.
+    pub fn workers_fixed(&self) -> bool {
+        self.settings.worker_harness.is_some()
+    }
+
+    /// What a new worker runs on: what the human chose for every worker,
+    /// if they did. Otherwise the harness, model and reasoning level the
+    /// lead asked for in `args`; without a harness, the lead's own, and
+    /// without a model or reasoning level, the agent's own (`None`).
     pub fn worker_agent(&self, lead: &str, args: &Value) -> Result<WorkerSetup, String> {
+        if let Some(harness) = &self.settings.worker_harness {
+            return Ok(WorkerSetup {
+                harness: harness.clone(),
+                model: self.settings.worker_model.clone(),
+                reasoning: self.settings.worker_reasoning.clone(),
+            });
+        }
         let given = |key: &str| -> Result<Option<String>, String> {
             Ok(super::tools::optional_str(args, key)?
                 .map(|text| text.trim().to_string())
@@ -152,15 +163,12 @@ impl Swarm {
         };
         let (harness, model, reasoning) = (given("harness")?, given("model")?, given("reasoning")?);
         let harness = harness
-            .or_else(|| self.settings.worker_harness.clone())
             .or_else(|| self.agent(lead).map(|lead| lead.harness.clone()))
             .unwrap_or_default();
-        let on_default = self.settings.worker_harness.as_deref() == Some(harness.as_str());
-        let default = |value: &Option<String>| on_default.then(|| value.clone()).flatten();
         Ok(WorkerSetup {
-            model: model.or_else(|| default(&self.settings.worker_model)),
-            reasoning: reasoning.or_else(|| default(&self.settings.worker_reasoning)),
             harness,
+            model,
+            reasoning,
         })
     }
 
@@ -240,6 +248,22 @@ impl Swarm {
         if phase == AgentPhase::Active {
             effects.push(SwarmEffect::StartWorker(handle.clone()));
         }
+        let mut note = if phase == AgentPhase::Active {
+            "It starts now. Helm tells you when it finishes, stops or fails.".to_string()
+        } else {
+            "All worker slots are busy; it starts when one frees up.".to_string()
+        };
+        let picked = ["harness", "model", "reasoning"].iter().any(|key| {
+            args.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        });
+        if self.workers_fixed() && picked {
+            note.push_str(
+                " The human chose what every worker runs on, so the harness, model and \
+                 reasoning you passed don't apply.",
+            );
+        }
         Ok((
             json!({
                 "worker": handle,
@@ -248,11 +272,7 @@ impl Swarm {
                 "model": model,
                 "reasoning": reasoning,
                 "state": if phase == AgentPhase::Active { "starting" } else { "queued" },
-                "note": if phase == AgentPhase::Active {
-                    "It starts now. Helm tells you when it finishes, stops or fails."
-                } else {
-                    "All worker slots are busy; it starts when one frees up."
-                },
+                "note": note,
             }),
             effects,
         ))
@@ -787,10 +807,7 @@ impl Swarm {
              for each ready task with worker_spawn. At most {} workers run at once; more queue.\n\
              - Each worker gets its own git worktree and branch from yours, and its task as its \
              brief. Put what it needs to know in the brief.\n\
-             - Workers run on {} unless you pass worker_spawn a harness, model or reasoning \
-             level; harness_list shows each harness with the models and reasoning levels it \
-             offers. A stronger model or more reasoning suits hard tasks; a faster model or less \
-             reasoning suits routine work.\n\
+             {}\n\
              - Helm tells you when a worker finishes (its task goes to review), stops without \
              finishing, or fails; those messages start your next turn. You don't need to poll.\n\
              - Review finished work with worker_diff. Then worker_merge it into your branch, or \
@@ -799,7 +816,7 @@ impl Swarm {
              - When every task is merged, call swarm_finish with a summary for the human.\n\
              - Write to the human with message_send to \"human\" when you need a decision.",
             self.settings.max_workers,
-            self.worker_default(handle),
+            self.workers_line(handle),
             match self.settings.merge_policy {
                 MergePolicy::AskHuman => " The human approves each merge; Helm tells you when it's done.",
                 MergePolicy::LeadMerges => "",
@@ -813,6 +830,24 @@ impl Swarm {
             ));
         }
         text
+    }
+
+    /// The briefing's line on what workers run on, and who decides.
+    fn workers_line(&self, lead: &str) -> String {
+        let setup = self.worker_default(lead);
+        if self.workers_fixed() {
+            format!(
+                "- Every worker runs on {setup}, as the human chose. Leave worker_spawn's \
+                 harness, model and reasoning out."
+            )
+        } else {
+            format!(
+                "- Workers run on {setup} unless you pass worker_spawn a harness, model or \
+                 reasoning level; harness_list shows each harness with the models and reasoning \
+                 levels it offers. A stronger model or more reasoning suits hard tasks; a faster \
+                 model or less reasoning suits routine work."
+            )
+        }
     }
 
     /// What workers run on when the lead doesn't say, for its briefing.

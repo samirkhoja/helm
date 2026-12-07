@@ -30,6 +30,42 @@ pub fn tool_icon(kind: ToolKind) -> IconName {
     }
 }
 
+/// What a group of tool calls did, in a few words, such as "Read 12
+/// files, ran 2 commands": one phrase per kind of work, in the order each
+/// first came up.
+pub fn tool_group_summary(kinds: impl IntoIterator<Item = ToolKind>) -> String {
+    let mut counts: Vec<(&'static str, &'static str, &'static str, usize)> = Vec::new();
+    for kind in kinds {
+        let (verb, one, many) = match kind {
+            ToolKind::Read => ("read", "file", "files"),
+            ToolKind::Search => ("ran", "search", "searches"),
+            ToolKind::Execute => ("ran", "command", "commands"),
+            ToolKind::Fetch => ("fetched", "page", "pages"),
+            ToolKind::Edit | ToolKind::Delete | ToolKind::Move => ("changed", "file", "files"),
+            ToolKind::Think | ToolKind::SwitchMode | ToolKind::Other => ("used", "tool", "tools"),
+        };
+        match counts
+            .iter_mut()
+            .find(|(done, _, noun, _)| (*done, *noun) == (verb, many))
+        {
+            Some((.., count)) => *count += 1,
+            None => counts.push((verb, one, many, 1)),
+        }
+    }
+    let summary = counts
+        .iter()
+        .map(|(verb, one, many, count)| {
+            format!("{verb} {count} {}", if *count == 1 { one } else { many })
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut chars = summary.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 pub fn tool_status_chip(status: ToolStatus) -> impl IntoElement {
     let (label, color) = match status {
         ToolStatus::Pending => ("Pending", palette::subtle()),
@@ -459,24 +495,6 @@ pub fn patch_block(patch: &str, cx: &App) -> impl IntoElement + use<> {
         })
 }
 
-/// A spinner that is a view of its own, so its animation redraws only
-/// itself rather than the (large) view it sits in.
-pub struct BusySpinner {
-    color: Hsla,
-}
-
-impl BusySpinner {
-    pub fn new(color: Hsla) -> Self {
-        Self { color }
-    }
-}
-
-impl Render for BusySpinner {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Spinner::new().small().color(self.color)
-    }
-}
-
 /// An agent's name for pickers, saying when it isn't ready to run.
 pub fn harness_label(harness: &helm_harness::Harness, cx: &App) -> String {
     use helm_harness::Availability;
@@ -526,8 +544,23 @@ pub fn rail_scroll(id: &'static str, content: impl IntoElement) -> Stateful<Div>
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the GPUI glob import brings its own `test` macro.
-    use super::{compact_tokens, duration_label, relative_time, usage_label};
+    use super::{compact_tokens, duration_label, relative_time, tool_group_summary, usage_label};
+    use helm_core::ToolKind;
     use std::time::Duration;
+
+    #[test]
+    fn tool_groups_say_what_they_did() {
+        use ToolKind::*;
+        assert_eq!(tool_group_summary([Read, Read]), "Read 2 files");
+        assert_eq!(
+            tool_group_summary([Read, Execute, Read, Search, Execute, Other]),
+            "Read 2 files, ran 2 commands, ran 1 search, used 1 tool"
+        );
+        assert_eq!(
+            tool_group_summary([Fetch, Think]),
+            "Fetched 1 page, used 1 tool"
+        );
+    }
 
     #[test]
     fn relative_times() {

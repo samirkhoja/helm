@@ -1006,67 +1006,119 @@ mod orchestrated {
         assert_eq!(status["workers"].as_array().unwrap().len(), 2);
     }
 
-    #[test]
-    fn workers_run_on_the_leads_pick_or_the_swarms_default() {
-        let mut swarm = led(8);
-        swarm.settings.worker_harness = Some("claude-acp".into());
-        swarm.settings.worker_model = Some("sonnet".into());
-        swarm.settings.worker_reasoning = Some("high".into());
-        let briefing = swarm.briefing("ada");
-        assert!(
-            briefing.contains(
-                "Workers run on claude-acp with model sonnet and reasoning level high unless"
-            ),
-            "{briefing}"
-        );
-        assert!(briefing.contains("harness_list"));
-        let spawn = |swarm: &mut Swarm, args: Value| {
-            let (ok, reply, _) = call(swarm, "ada", "worker_spawn", args);
-            assert!(ok, "{reply}");
-            let handle = reply["worker"].as_str().unwrap().to_string();
-            let agent = swarm.agent(&handle).unwrap();
-            assert_eq!(reply["model"], json!(agent.model));
-            assert_eq!(reply["reasoning"], json!(agent.reasoning));
+    /// Starts a worker as the lead; returns its harness, model and reasoning
+    /// level, checked against the reply, and the reply's note.
+    fn spawn_as_lead(
+        swarm: &mut Swarm,
+        args: Value,
+    ) -> ((String, Option<String>, Option<String>), String) {
+        let (ok, reply, _) = call(swarm, "ada", "worker_spawn", args);
+        assert!(ok, "{reply}");
+        let handle = reply["worker"].as_str().unwrap().to_string();
+        let agent = swarm.agent(&handle).unwrap();
+        assert_eq!(reply["harness"], json!(agent.harness));
+        assert_eq!(reply["model"], json!(agent.model));
+        assert_eq!(reply["reasoning"], json!(agent.reasoning));
+        (
             (
                 agent.harness.clone(),
                 agent.model.clone(),
                 agent.reasoning.clone(),
+            ),
+            reply["note"].as_str().unwrap_or_default().to_string(),
+        )
+    }
+
+    #[test]
+    fn what_the_human_chose_for_workers_is_what_every_worker_runs_on() {
+        let mut swarm = led(8);
+        swarm.settings.worker_harness = Some("claude-acp".into());
+        swarm.settings.worker_model = Some("sonnet".into());
+        swarm.settings.worker_reasoning = Some("high".into());
+        assert!(swarm.workers_fixed());
+        let briefing = swarm.briefing("ada");
+        assert!(
+            briefing.contains(
+                "Every worker runs on claude-acp with model sonnet and reasoning level high, \
+                 as the human chose."
+            ),
+            "{briefing}"
+        );
+        assert!(!briefing.contains("A stronger model"), "{briefing}");
+        let chosen = || {
+            (
+                "claude-acp".to_string(),
+                Some("sonnet".to_string()),
+                Some("high".to_string()),
             )
         };
+
+        let (picked, note) = spawn_as_lead(&mut swarm, json!({ "title": "Lexer" }));
+        assert_eq!(picked, chosen());
+        assert!(!note.contains("don't apply"), "{note}");
+        // Whatever the lead asks for, each on its own or together.
+        for args in [
+            json!({ "title": "Docs", "model": "opus" }),
+            json!({ "title": "Lint", "reasoning": "low" }),
+            json!({ "title": "Bench", "harness": "codex-acp", "model": "gpt-5", "reasoning": "medium" }),
+        ] {
+            let (picked, note) = spawn_as_lead(&mut swarm, args);
+            assert_eq!(picked, chosen());
+            assert!(note.contains("don't apply"), "{note}");
+        }
+        let status = swarm.worker_status();
+        for worker in status["workers"].as_array().unwrap() {
+            assert_eq!(worker["model"], "sonnet");
+            assert_eq!(worker["reasoning"], "high");
+        }
+
+        // The agent's own defaults, when the human chose only the agent.
+        swarm.settings.worker_model = None;
+        swarm.settings.worker_reasoning = None;
+        assert!(swarm.briefing("ada").contains(
+            "Every worker runs on claude-acp with its default model and its default reasoning \
+             level, as the human chose."
+        ));
+        let (picked, _) = spawn_as_lead(&mut swarm, json!({ "title": "Fuzz", "model": "opus" }));
+        assert_eq!(picked, ("claude-acp".into(), None, None));
+    }
+
+    #[test]
+    fn without_the_humans_choice_the_lead_picks_what_each_worker_runs_on() {
+        let mut swarm = led(8);
+        assert!(!swarm.workers_fixed());
+        let briefing = swarm.briefing("ada");
+        assert!(
+            briefing.contains(
+                "Workers run on claude-acp with its default model and its default reasoning \
+                 level unless you pass worker_spawn"
+            ),
+            "{briefing}"
+        );
+        assert!(briefing.contains("harness_list"));
         let some = |text: &str| Some(text.to_string());
 
-        // Nothing named: the swarm's default harness, model and reasoning.
-        let picked = spawn(&mut swarm, json!({ "title": "Lexer" }));
-        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("high")));
-        // Naming the default harness keeps its defaults.
-        let picked = spawn(
-            &mut swarm,
-            json!({ "title": "Parser", "harness": "claude-acp" }),
-        );
-        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("high")));
-        // The lead's picks win, each on its own.
-        let picked = spawn(&mut swarm, json!({ "title": "Docs", "model": " opus " }));
-        assert_eq!(picked, ("claude-acp".into(), some("opus"), some("high")));
-        let picked = spawn(&mut swarm, json!({ "title": "Lint", "reasoning": "low" }));
-        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("low")));
-        // Another harness starts on its own defaults, unless the lead names
-        // them.
-        let picked = spawn(
-            &mut swarm,
-            json!({ "title": "Tests", "harness": "codex-acp" }),
-        );
-        assert_eq!(picked, ("codex-acp".into(), None, None));
-        let picked = spawn(
+        // Nothing named: the lead's harness on its defaults.
+        let (picked, _) = spawn_as_lead(&mut swarm, json!({ "title": "Lexer" }));
+        assert_eq!(picked, ("claude-acp".into(), None, None));
+        // The lead's picks, each on its own or together.
+        let (picked, note) =
+            spawn_as_lead(&mut swarm, json!({ "title": "Docs", "model": " opus " }));
+        assert_eq!(picked, ("claude-acp".into(), some("opus"), None));
+        assert!(!note.contains("don't apply"), "{note}");
+        let (picked, _) = spawn_as_lead(&mut swarm, json!({ "title": "Lint", "reasoning": "low" }));
+        assert_eq!(picked, ("claude-acp".into(), None, some("low")));
+        let (picked, _) = spawn_as_lead(
             &mut swarm,
             json!({ "title": "Bench", "harness": "codex-acp", "model": "gpt-5", "reasoning": "medium" }),
         );
         assert_eq!(picked, ("codex-acp".into(), some("gpt-5"), some("medium")));
         // Empty strings mean "not given".
-        let picked = spawn(
+        let (picked, _) = spawn_as_lead(
             &mut swarm,
             json!({ "title": "Fuzz", "harness": "", "model": "", "reasoning": " " }),
         );
-        assert_eq!(picked, ("claude-acp".into(), some("sonnet"), some("high")));
+        assert_eq!(picked, ("claude-acp".into(), None, None));
 
         for (key, bad) in [("model", json!(4)), ("reasoning", json!(true))] {
             let (ok, error, _) = call(
@@ -1078,49 +1130,15 @@ mod orchestrated {
             assert!(!ok);
             assert_eq!(error, format!("{key} must be a string."));
         }
-        assert_eq!(swarm.board.tasks.len(), 7, "a bad call makes no task");
+        assert_eq!(swarm.board.tasks.len(), 5, "a bad call makes no task");
 
         let status = swarm.worker_status();
-        assert_eq!(status["workers"][2]["model"], "opus");
-        assert_eq!(status["workers"][3]["reasoning"], "low");
-        assert_eq!(status["workers"][4]["model"], Value::Null);
-        assert_eq!(status["workers"][4]["reasoning"], Value::Null);
-        let info = swarm.call_tool("bo", "swarm_info", &json!({}), 1).0.text;
-        assert!(info.contains("\"model\": \"sonnet\""));
-        assert!(info.contains("\"reasoning\": \"high\""));
-    }
-
-    #[test]
-    fn without_a_default_workers_run_on_the_leads_harness() {
-        let mut swarm = led(2);
-        assert!(swarm.briefing("ada").contains(
-            "Workers run on claude-acp with its default model and its default reasoning level"
-        ));
-        let (ok, reply, _) = call(
-            &mut swarm,
-            "ada",
-            "worker_spawn",
-            json!({ "title": "Lexer" }),
-        );
-        assert!(ok);
-        assert_eq!(reply["harness"], "claude-acp");
-        assert_eq!(reply["model"], Value::Null);
-        assert_eq!(reply["reasoning"], Value::Null);
-
-        // A default harness alone leaves the agent's own model and reasoning.
-        swarm.settings.worker_harness = Some("codex-acp".into());
-        let (_, reply, _) = call(
-            &mut swarm,
-            "ada",
-            "worker_spawn",
-            json!({ "title": "Docs" }),
-        );
-        assert_eq!(reply["harness"], "codex-acp");
-        assert_eq!(reply["model"], Value::Null);
-        assert_eq!(reply["reasoning"], Value::Null);
-        assert!(swarm.briefing("ada").contains(
-            "Workers run on codex-acp with its default model and its default reasoning level"
-        ));
+        assert_eq!(status["workers"][1]["model"], "opus");
+        assert_eq!(status["workers"][2]["reasoning"], "low");
+        assert_eq!(status["workers"][3]["harness"], "codex-acp");
+        let opus = status["workers"][1]["handle"].as_str().unwrap().to_string();
+        let info = swarm.call_tool(&opus, "swarm_info", &json!({}), 1).0.text;
+        assert!(info.contains("\"model\": \"opus\""), "{info}");
     }
 
     #[test]
@@ -1209,9 +1227,10 @@ mod orchestrated {
         );
         let back: Swarm = serde_json::from_str(&serde_json::to_string(&swarm).unwrap()).unwrap();
         assert_eq!(back.settings, swarm.settings);
+        // What the human chose, not what the lead asked for.
         let worker = back.agent("bo").unwrap();
-        assert_eq!(worker.model.as_deref(), Some("mini"));
-        assert_eq!(worker.reasoning.as_deref(), Some("low"));
+        assert_eq!(worker.model.as_deref(), Some("gpt-5"));
+        assert_eq!(worker.reasoning.as_deref(), Some("high"));
 
         // Swarms saved before models and reasoning were chosen still load.
         let mut old = serde_json::to_value(&swarm).unwrap();

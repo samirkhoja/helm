@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use helm_acp::{
     AgentCommand, AgentLaunch, AgentOutput, McpServerSpec, SessionOrigin, SessionSetup, SignOut,
-    sign_out, start,
+    learn_models, sign_out, start,
 };
 use helm_core::{ConfigKind, StopReason, ThreadEvent, Transcript};
 
@@ -225,6 +225,49 @@ fn config_option_changes_round_trip() {
         panic!("select option");
     };
     assert_eq!(current, "smart");
+
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn learns_each_models_reasoning_levels_and_returns_to_the_first() {
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_OPTIONS", "full")]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    let offered = ready(&outputs).config;
+
+    let learned = futures::executor::block_on(learn_models(&handle, &outputs, &offered));
+    let levels = |model: &str| -> Vec<String> {
+        let options = helm_core::settings_for_model(&offered, &learned, model).expect(model);
+        helm_core::reasoning_setting(&options)
+            .expect("an effort setting")
+            .choices()
+            .iter()
+            .map(|choice| choice.value.clone())
+            .collect()
+    };
+    assert_eq!(levels("fast"), ["low", "medium", "high"]);
+    assert_eq!(levels("smart"), ["low", "medium", "high", "max"]);
+
+    // The session is back on the model it started on.
+    handle.send(AgentCommand::SetConfig {
+        option_id: "effort".into(),
+        value: "low".into(),
+    });
+    let mut transcript = Transcript::new();
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |_| {},
+        |event| matches!(event, ThreadEvent::ConfigOptions { .. }),
+    ));
+    let model = helm_core::model_setting(&transcript.config).expect("a model setting");
+    assert_eq!(model.current_value(), Some("fast"));
 
     handle.shutdown();
     driver.join().unwrap();

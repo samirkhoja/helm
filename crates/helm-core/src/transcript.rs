@@ -1,10 +1,12 @@
 //! Folds [`ThreadEvent`]s into the ordered items a thread renders.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use crate::{
     ConfigKind, ConfigOption, NoticeSeverity, PermissionOutcome, PermissionRequest, PlanEntry,
-    SlashCommand, StopReason, ThreadEvent, ToolCall, ToolStatus, TurnOrigin, TurnUsage, Usage,
+    SlashCommand, StopReason, ThreadEvent, ToolCall, ToolKind, ToolStatus, TurnOrigin, TurnUsage,
+    Usage,
 };
 
 /// One renderable entry in a thread.
@@ -180,14 +182,11 @@ impl Transcript {
                 })
             }
             ThreadEvent::AgentMessageChunk { message_id, text } => {
-                if let Some(Item::Agent {
-                    message_id: last_id,
-                    text: existing,
-                }) = self.items.last_mut()
-                    && same_message(last_id, message_id)
-                {
-                    existing.push_str(text);
-                    return self.updated_last();
+                if let Some(index) = self.reply_to_continue(message_id, text) {
+                    if let Some(Item::Agent { text: existing, .. }) = self.items.get_mut(index) {
+                        existing.push_str(text);
+                    }
+                    return Change::Updated { index };
                 }
                 self.close_thoughts();
                 self.push(Item::Agent {
@@ -347,6 +346,69 @@ impl Transcript {
         }
     }
 
+    /// Every group of tool calls (see [`Self::tool_group`]), in order.
+    pub fn tool_groups(&self) -> Vec<Range<usize>> {
+        let mut groups = Vec::new();
+        let mut index = 0;
+        while index < self.items.len() {
+            match self.tool_group(index) {
+                Some(group) => {
+                    index = group.end;
+                    groups.push(group);
+                }
+                None => index += 1,
+            }
+        }
+        groups
+    }
+
+    /// The run of tool calls `index` is in, when it's two or more calls in
+    /// a row that look around (read, search, run commands…) and so show as
+    /// one group. Calls that change files stand alone, with their diffs.
+    pub fn tool_group(&self, index: usize) -> Option<Range<usize>> {
+        let grouped = |index: usize| matches!(self.items.get(index), Some(Item::Tool(call)) if groups_with_others(call));
+        if !grouped(index) {
+            return None;
+        }
+        let mut start = index;
+        while start > 0 && grouped(start - 1) {
+            start -= 1;
+        }
+        let mut end = index + 1;
+        while grouped(end) {
+            end += 1;
+        }
+        (end - start >= 2).then_some(start..end)
+    }
+
+    /// The reply a message chunk carries on, if any: the last item when
+    /// it's that reply. Agents can also keep streaming a reply while tool
+    /// calls (their subagents', say) and permission requests arrive; past
+    /// those, it's the same reply when the ids match or, without ids, when
+    /// it stopped mid-sentence.
+    fn reply_to_continue(&self, message_id: &Option<String>, text: &str) -> Option<usize> {
+        let mut passed = false;
+        for (index, item) in self.items.iter().enumerate().rev() {
+            match item {
+                Item::Agent {
+                    message_id: last_id,
+                    text: last,
+                } => {
+                    let same = match (passed, last_id, message_id) {
+                        (false, _, _) => same_message(last_id, message_id),
+                        (true, Some(a), Some(b)) => a == b,
+                        (true, None, None) => continues_sentence(last, text),
+                        (true, _, _) => false,
+                    };
+                    return same.then_some(index);
+                }
+                Item::Tool(_) | Item::Permission { .. } => passed = true,
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn push(&mut self, item: Item) -> Change {
         self.items.push(item);
         Change::Inserted {
@@ -390,6 +452,39 @@ impl Transcript {
                 call.status = ToolStatus::Cancelled;
             }
         }
+    }
+}
+
+/// Whether a tool call joins the calls around it in one group: everything
+/// but changes to files, which keep their diffs in view.
+fn groups_with_others(call: &ToolCall) -> bool {
+    !matches!(
+        call.kind,
+        ToolKind::Edit | ToolKind::Delete | ToolKind::Move
+    ) && !call
+        .content
+        .iter()
+        .any(|content| matches!(content, crate::ToolContent::Diff { .. }))
+}
+
+/// Whether `next` carries on a reply that so far reads `text`: it stopped
+/// mid-sentence, and `next` doesn't start a new sentence glued onto it.
+fn continues_sentence(text: &str, next: &str) -> bool {
+    let trimmed = text.trim_end();
+    if text.ends_with('\n') || trimmed.ends_with("```") {
+        return false;
+    }
+    match trimmed.chars().last() {
+        None | Some('.' | '!' | '?' | ':' | '…') => return false,
+        Some(_) => {}
+    }
+    // Chunks carry the space before a word, so a capital straight after the
+    // last word starts a new reply ("Checking the tests" then "All pass"),
+    // as does a new line.
+    let glued = !text.ends_with(char::is_whitespace);
+    match next.chars().next() {
+        None | Some('\n') => false,
+        Some(first) => !(glued && first.is_uppercase()),
     }
 }
 
@@ -480,7 +575,7 @@ mod tests {
     #[test]
     fn tool_calls_upsert_and_split_messages() {
         let mut t = Transcript::new();
-        t.apply(&agent("before"));
+        t.apply(&agent("Let me read it."));
         t.apply(&ThreadEvent::ToolCall(ToolCall {
             id: "t1".into(),
             title: "Read file".into(),
@@ -503,7 +598,10 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         // Text after a tool call is a new agent message.
-        assert_eq!(t.apply(&agent("after")), Change::Inserted { index: 2 });
+        assert_eq!(
+            t.apply(&agent("It has one line.")),
+            Change::Inserted { index: 2 }
+        );
     }
 
     #[test]
@@ -664,6 +762,133 @@ mod tests {
             }))
         ));
         assert!(matches!(t.item(2), Some(Item::Thought { done: true, .. })));
+    }
+
+    fn read(id: &str) -> ThreadEvent {
+        ThreadEvent::ToolCall(ToolCall {
+            id: id.into(),
+            title: "Running view_file".into(),
+            kind: ToolKind::Read,
+            status: ToolStatus::InProgress,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_reply_streams_on_past_its_subagents_tool_calls() {
+        // Antigravity streams its reply while its subagents read files.
+        let mut t = Transcript::new();
+        t.apply(&prompt(1, "review it"));
+        t.apply(&agent("I'"));
+        t.apply(&read("p:1"));
+        t.apply(&read("p:2"));
+        assert_eq!(
+            t.apply(&agent("ve verified the build")),
+            Change::Updated { index: 1 }
+        );
+        t.apply(&read("p:3"));
+        t.apply(&permission(7));
+        assert_eq!(
+            t.apply(&agent(" and the tests.")),
+            Change::Updated { index: 1 }
+        );
+        assert_eq!(
+            t.last_agent_text(),
+            Some("I've verified the build and the tests.")
+        );
+        assert_eq!(t.len(), 6);
+    }
+
+    #[test]
+    fn a_reply_after_tool_calls_starts_anew() {
+        let mut t = Transcript::new();
+        // A finished sentence, or one that ended without punctuation and a
+        // new one glued on.
+        for (turn, (before, after)) in [
+            ("Let me read the config.", "It sets"),
+            ("Let me look at these:", "the first"),
+            ("Running the tests", "All pass."),
+            ("Done\n", "next"),
+            ("Checking the tests", "\n\nThey pass."),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            t.apply(&prompt(turn as u32 + 1, "check"));
+            let index = t.len();
+            t.apply(&agent(before));
+            t.apply(&read(&format!("read-{index}")));
+            assert_eq!(
+                t.apply(&agent(after)),
+                Change::Inserted { index: index + 2 }
+            );
+        }
+        // A thought in between is a new step too.
+        t.apply(&prompt(9, "again"));
+        t.apply(&agent("Reading"));
+        t.apply(&thought("hmm"));
+        assert!(matches!(t.apply(&agent(" more")), Change::Inserted { .. }));
+        // Ids decide when the agent sends them.
+        let id = |text: &str, id: &str| ThreadEvent::AgentMessageChunk {
+            message_id: Some(id.into()),
+            text: text.into(),
+        };
+        t.apply(&id("Checking the", "a"));
+        t.apply(&read("x"));
+        assert!(matches!(
+            t.apply(&id(" tests", "b")),
+            Change::Inserted { .. }
+        ));
+        let index = t.len() - 1;
+        t.apply(&read("y"));
+        assert_eq!(t.apply(&id(" and lints", "b")), Change::Updated { index });
+    }
+
+    #[test]
+    fn tool_calls_that_look_around_group_together() {
+        let mut t = Transcript::new();
+        t.apply(&prompt(1, "go"));
+        t.apply(&read("a"));
+        assert_eq!(t.tool_group(1), None, "one call stands alone");
+        t.apply(&read("b"));
+        t.apply(&ThreadEvent::ToolCall(ToolCall {
+            id: "c".into(),
+            title: "rg -n foo".into(),
+            kind: ToolKind::Execute,
+            ..Default::default()
+        }));
+        assert_eq!(t.tool_group(1), Some(1..4));
+        assert_eq!(t.tool_group(3), Some(1..4));
+        // An edit stands alone and ends the group.
+        t.apply(&ThreadEvent::ToolCall(ToolCall {
+            id: "d".into(),
+            title: "Edit".into(),
+            kind: ToolKind::Edit,
+            ..Default::default()
+        }));
+        assert_eq!(t.tool_group(4), None);
+        t.apply(&read("e"));
+        t.apply(&agent("Found it."));
+        t.apply(&read("f"));
+        assert_eq!(t.tool_group(5), None);
+        assert_eq!(t.tool_group(0), None);
+        // A call that turns out to change a file leaves its group, diff and
+        // all, and the calls around it regroup.
+        t.apply(&read("g"));
+        t.apply(&read("h"));
+        t.apply(&read("i"));
+        assert_eq!(t.tool_groups(), vec![1..4, 7..11]);
+        t.apply(&ThreadEvent::ToolCallUpdate(ToolCallPatch {
+            id: "g".into(),
+            content: Some(vec![ToolContent::Diff {
+                path: "a.txt".into(),
+                old_text: None,
+                new_text: "hi".into(),
+            }]),
+            ..Default::default()
+        }));
+        assert_eq!(t.tool_group(8), None);
+        assert_eq!(t.tool_groups(), vec![1..4, 9..11]);
     }
 
     #[test]

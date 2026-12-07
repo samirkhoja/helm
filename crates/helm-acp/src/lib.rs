@@ -7,6 +7,7 @@
 //! crate independent of any UI framework or async runtime.
 
 mod connection;
+mod learn;
 mod normalize;
 mod process;
 
@@ -15,5 +16,6 @@ pub use connection::{
     PendingPermission, SessionOrigin, SessionReady, SessionSetup, SignOut, provider_variable,
     sign_out, start,
 };
+pub use learn::{MAX_LEARNED_MODELS, learn_models};
 pub use normalize::normalize_update;
 pub use process::AgentLaunch;

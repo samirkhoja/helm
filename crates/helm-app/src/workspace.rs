@@ -177,8 +177,6 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     _clock: Task<()>,
     _subscriptions: Vec<Subscription>,
-    /// The title bar's spinner (its own view, so it doesn't redraw the window).
-    busy_spinner: Entity<items::BusySpinner>,
 }
 
 impl Workspace {
@@ -219,7 +217,6 @@ impl Workspace {
             waiting_tab: false,
             waiting_selected: false,
             palette: None,
-            busy_spinner: cx.new(|_| items::BusySpinner::new(palette::running())),
             settings: None,
             login: None,
             swarms,
@@ -1508,32 +1505,19 @@ impl Workspace {
                 )
         });
 
-        // A word for states worth seeing at a glance; quiet otherwise.
+        // A word for states that need the human; quiet otherwise. The
+        // thread itself shows when its agent is at work.
         let status = thread.and_then(|thread| {
-            let status = thread.status.clone();
-            let busy = status.is_busy();
-            let look = items::thread_status_look(&status, false)?;
-            let label = match thread.turn_elapsed() {
-                Some(elapsed) if busy => {
-                    format!("{} · {}", look.word, items::duration_label(elapsed))
-                }
-                _ => look.word.to_string(),
-            };
+            let look =
+                items::thread_status_look(&thread.status, false).filter(|look| !look.spinner)?;
             Some(
                 h_flex()
                     .flex_shrink_0()
                     .gap_1p5()
                     .text_xs()
                     .text_color(look.color)
-                    .child(if look.spinner {
-                        self.busy_spinner.clone().into_any_element()
-                    } else {
-                        icon(look.icon)
-                            .with_size(px(14.))
-                            .text_color(look.color)
-                            .into_any_element()
-                    })
-                    .child(label),
+                    .child(icon(look.icon).with_size(px(14.)).text_color(look.color))
+                    .child(look.word),
             )
         });
         let swarm_agent = thread.and_then(|thread| {
@@ -3282,19 +3266,21 @@ impl Workspace {
             .and_then(|root| helm_git::Repo::discover(&root))
             .is_some_and(|repo| repo.has_commits());
         // HELM_DEV_SWARM_MODEL and HELM_DEV_SWARM_REASONING pick every
-        // agent's model and reasoning level, workers' included.
+        // agent's model and reasoning level, workers' included; without
+        // them, the lead picks what workers run on.
         let pick = crate::swarm_view::AgentPick {
             harness,
             model: std::env::var("HELM_DEV_SWARM_MODEL").ok(),
             reasoning: std::env::var("HELM_DEV_SWARM_REASONING").ok(),
         };
+        let fixed = pick.model.is_some() || pick.reasoning.is_some();
         self.start_swarm(
             SwarmPlan {
                 project,
                 kind,
                 goal,
                 agents: vec![pick.clone(); agents.clamp(1, crate::swarm_view::MAX_AGENTS)],
-                workers: (kind == SwarmKind::Orchestrated).then_some(pick),
+                workers: (kind == SwarmKind::Orchestrated && fixed).then_some(pick),
                 worktrees: can_branch,
                 max_workers: agents.clamp(1, crate::swarm_view::MAX_AGENTS) as u32,
                 merge_policy: if std::env::var("HELM_DEV_LEAD_MERGES")

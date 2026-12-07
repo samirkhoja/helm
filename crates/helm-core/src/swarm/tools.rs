@@ -63,7 +63,8 @@ fn lead_tools() -> Vec<ToolDef> {
                           detail). It gets its own worktree and branch, takes the task as its \
                           brief, and works until it completes it. harness, model and reasoning \
                           pick its agent and that agent's model and reasoning level (see \
-                          harness_list); left out, the worker gets the swarm's defaults.",
+                          harness_list), unless the human chose what every worker runs on; \
+                          left out, it runs on your agent's defaults.",
             input_schema: schema(
                 json!({
                     "task": number("An existing task to work on."),
@@ -72,7 +73,7 @@ fn lead_tools() -> Vec<ToolDef> {
                     "brief": { "type": "string", "description": "Extra instructions for the worker." },
                     "harness": { "type": "string", "description": "A harness id from harness_list." },
                     "model": { "type": "string", "description": "A model id from harness_list, for the worker's harness." },
-                    "reasoning": { "type": "string", "description": "A reasoning level id from harness_list, for the worker's harness." }
+                    "reasoning": { "type": "string", "description": "A reasoning level id from harness_list, for the worker's harness and model." }
                 }),
                 &[],
             ),
@@ -136,7 +137,9 @@ fn lead_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "harness_list",
-            description: "The agent harnesses workers can run on, and whether each is ready.",
+            description: "The agent harnesses workers can run on, whether each is ready, and \
+                          their models and reasoning levels. A model's own reasoning_levels, \
+                          when listed, are the ones it offers.",
             input_schema: schema(json!({}), &[]),
         },
     ]
