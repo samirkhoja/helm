@@ -335,6 +335,24 @@ impl ConfigOption {
         }
     }
 
+    /// Whether a select option offers `value`.
+    pub fn offers(&self, value: &str) -> bool {
+        self.choices().iter().any(|choice| choice.value == value)
+    }
+
+    /// Makes `value` a select option's current value, if it offers it.
+    pub fn select(&mut self, value: &str) -> bool {
+        match &mut self.kind {
+            ConfigKind::Select { current, choices }
+                if choices.iter().any(|choice| choice.value == value) =>
+            {
+                *current = value.to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A choice's name, or the value itself when the option has no such
     /// choice.
     pub fn choice_label(&self, value: &str) -> String {
@@ -360,6 +378,72 @@ impl ConfigOption {
             }
         }
     }
+}
+
+/// The settings an agent offered with each of its models chosen, by model
+/// id, without the model setting itself. Reasoning levels, in particular,
+/// can differ from one model to the next.
+pub type ModelSettings = std::collections::BTreeMap<String, Vec<ConfigOption>>;
+
+/// Keeps `options`, an agent's settings with one of its models chosen, as
+/// that model's in `learned`. Returns whether that changed anything.
+pub fn learn_model_settings(learned: &mut ModelSettings, options: &[ConfigOption]) -> bool {
+    let Some(setting) = model_setting(options) else {
+        return false;
+    };
+    let Some(model) = setting.current_value() else {
+        return false;
+    };
+    let rest: Vec<ConfigOption> = options
+        .iter()
+        .filter(|option| option.id != setting.id)
+        .cloned()
+        .collect();
+    if learned.get(model) == Some(&rest) {
+        return false;
+    }
+    learned.insert(model.to_string(), rest);
+    true
+}
+
+/// An agent's settings with `model` chosen, as it offered them: the model
+/// setting from `offered` (what a new session offers), and the rest from
+/// `learned`. None when Helm hasn't seen the agent with that model.
+pub fn settings_for_model(
+    offered: &[ConfigOption],
+    learned: &ModelSettings,
+    model: &str,
+) -> Option<Vec<ConfigOption>> {
+    let mut setting = model_setting(offered)?.clone();
+    let rest = learned.get(model)?;
+    if !setting.select(model) {
+        return None;
+    }
+    Some(
+        std::iter::once(setting)
+            .chain(rest.iter().cloned())
+            .collect(),
+    )
+}
+
+/// Applies the choices made before an agent runs (`chosen`, as option id
+/// and value) to `options` where they're still offered, and returns those.
+/// A choice another model doesn't offer, such as a reasoning level, is
+/// dropped, so the agent uses its own default.
+pub fn keep_choices(
+    options: &mut [ConfigOption],
+    chosen: &[(String, String)],
+) -> Vec<(String, String)> {
+    chosen
+        .iter()
+        .filter(|(id, value)| {
+            options
+                .iter_mut()
+                .find(|option| &option.id == id)
+                .is_some_and(|option| option.select(value))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Tokens one turn used, as the agent reports them.
@@ -482,5 +566,104 @@ impl StopReason {
             StopReason::Error => "Failed",
             StopReason::Other(other) => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn select(id: &str, category: ConfigCategory, current: &str, values: &[&str]) -> ConfigOption {
+        ConfigOption {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            category: Some(category),
+            kind: ConfigKind::Select {
+                current: current.into(),
+                choices: values
+                    .iter()
+                    .map(|value| ConfigChoice {
+                        value: value.to_string(),
+                        name: value.to_uppercase(),
+                        description: None,
+                        group: None,
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// Antigravity's settings: Flash thinks up to High, Neon up to Extra High.
+    fn settings(model: &str, level: &str, levels: &[&str]) -> Vec<ConfigOption> {
+        vec![
+            select("model", ConfigCategory::Model, model, &["flash", "neon"]),
+            select(
+                "mode",
+                ConfigCategory::Mode,
+                "default",
+                &["default", "yolo"],
+            ),
+            select(
+                "thinking_level",
+                ConfigCategory::ThoughtLevel,
+                level,
+                levels,
+            ),
+        ]
+    }
+
+    #[test]
+    fn each_model_keeps_its_own_reasoning_levels() {
+        let flash = settings("flash", "high", &["low", "medium", "high"]);
+        let neon = settings("neon", "high", &["low", "medium", "high", "extra_high"]);
+        let mut learned = ModelSettings::new();
+        assert!(learn_model_settings(&mut learned, &flash));
+        assert!(learn_model_settings(&mut learned, &neon));
+        assert!(!learn_model_settings(&mut learned, &neon), "nothing new");
+        // The model setting itself isn't kept per model.
+        assert!(learned["neon"].iter().all(|option| option.id != "model"));
+
+        let chosen = settings_for_model(&flash, &learned, "neon").unwrap();
+        assert_eq!(
+            model_setting(&chosen).unwrap().current_value(),
+            Some("neon")
+        );
+        let levels: Vec<&str> = reasoning_setting(&chosen)
+            .unwrap()
+            .choices()
+            .iter()
+            .map(|choice| choice.value.as_str())
+            .collect();
+        assert_eq!(levels, ["low", "medium", "high", "extra_high"]);
+
+        // A model Helm hasn't seen, or one the agent doesn't offer.
+        let mut only_flash = ModelSettings::new();
+        learn_model_settings(&mut only_flash, &flash);
+        assert_eq!(settings_for_model(&flash, &only_flash, "neon"), None);
+        assert_eq!(settings_for_model(&flash, &learned, "argon"), None);
+    }
+
+    #[test]
+    fn choices_carry_over_where_the_new_model_offers_them() {
+        let mut neon = settings("neon", "high", &["low", "medium", "high", "extra_high"]);
+        let chosen = vec![
+            ("mode".to_string(), "yolo".to_string()),
+            ("thinking_level".to_string(), "extra_high".to_string()),
+        ];
+        assert_eq!(keep_choices(&mut neon, &chosen), chosen);
+        assert_eq!(
+            reasoning_setting(&neon).unwrap().current_value(),
+            Some("extra_high")
+        );
+
+        // Flash has no Extra High: that choice goes, and Flash's default shows.
+        let mut flash = settings("flash", "high", &["low", "medium", "high"]);
+        assert_eq!(keep_choices(&mut flash, &chosen), chosen[..1]);
+        assert_eq!(
+            reasoning_setting(&flash).unwrap().current_value(),
+            Some("high")
+        );
+        assert_eq!(flash[1].current_value(), Some("yolo"));
     }
 }

@@ -65,8 +65,8 @@ pub struct SwarmPlan {
     pub goal: String,
     /// The lead (orchestrated), or each peer (mesh).
     pub agents: Vec<AgentPick>,
-    /// What workers run on unless the lead picks otherwise (orchestrated,
-    /// when the human chose). `None`: the lead's harness, on its defaults.
+    /// What every worker runs on, when the human chose (orchestrated). `None`:
+    /// the lead picks for each worker.
     pub workers: Option<AgentPick>,
     pub worktrees: bool,
     pub max_workers: u32,
@@ -177,9 +177,20 @@ impl SwarmSheet {
     }
 
     fn set_choice(&mut self, slot: Slot, choice: Choice, value: String, cx: &mut Context<Self>) {
+        let state = AppState::global(cx);
         if let Some(pick) = self.pick_mut(slot) {
             match choice {
-                Choice::Model => pick.model = Some(value),
+                Choice::Model => {
+                    // A reasoning level the new model doesn't offer goes back
+                    // to that model's default.
+                    let levels = state.reasoning_for_model(&pick.harness.id, Some(&value));
+                    if let Some(reasoning) = &pick.reasoning
+                        && !levels.is_some_and(|levels| levels.offers(reasoning))
+                    {
+                        pick.reasoning = None;
+                    }
+                    pick.model = Some(value);
+                }
                 Choice::Reasoning => pick.reasoning = Some(value),
             }
         }
@@ -187,7 +198,7 @@ impl SwarmSheet {
     }
 
     /// Shows or hides the Workers row. It starts from the lead's agent on
-    /// its defaults, which is what workers get without it.
+    /// its defaults.
     fn choose_workers(&mut self, on: bool, cx: &mut Context<Self>) {
         self.workers = on.then(|| AgentPick::new(self.agents[0].harness.clone()));
         cx.notify();
@@ -456,10 +467,10 @@ impl SwarmSheet {
                     .text_xs()
                     .text_color(palette::subtle())
                     .child(if on {
-                        "Workers use these unless the lead picks others for a task."
+                        "Every worker uses these; the lead can't pick others."
                     } else {
-                        "Otherwise they run on the lead's agent with its default model and \
-                         reasoning, unless the lead picks others for a task."
+                        "Otherwise the lead picks an agent, model and reasoning level for each \
+                         task, or uses its own agent's defaults."
                     }),
             )
             .into_any_element()
@@ -561,8 +572,9 @@ impl SwarmSheet {
     }
 
     /// The model or reasoning-level picker for one agent: the choices its
-    /// harness offered when it last started, like the new-thread composer's.
-    /// There's no reasoning picker for a harness without that setting.
+    /// harness offers, like the new-thread composer's. Reasoning levels are
+    /// the chosen model's. There's no reasoning picker for a harness without
+    /// that setting.
     fn render_choice(
         &self,
         slot: Slot,
@@ -576,12 +588,12 @@ impl SwarmSheet {
         let (id, setting, picked) = match choice {
             Choice::Model => (
                 SharedString::from(format!("agent-model-{key}")),
-                state.model_setting(&harness.id),
+                state.model_setting(&harness.id).cloned(),
                 &pick.model,
             ),
             Choice::Reasoning => (
                 SharedString::from(format!("agent-reasoning-{key}")),
-                state.reasoning_setting(&harness.id),
+                state.reasoning_for_model(&harness.id, pick.model.as_deref()),
                 &pick.reasoning,
             ),
         };
@@ -1195,10 +1207,9 @@ impl SwarmPanel {
                         .map(|setting| setting.current_label())
                         .or_else(|| {
                             let chosen = chosen.as_ref()?;
-                            let known = helm_core::select_setting(
-                                state.agent_settings(&agent.harness),
-                                &category,
-                            );
+                            let settings =
+                                state.settings_for_model(&agent.harness, agent.model.as_deref());
+                            let known = helm_core::select_setting(&settings, &category);
                             Some(known.map_or_else(
                                 || chosen.clone(),
                                 |setting| setting.choice_label(chosen),

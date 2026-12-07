@@ -1,6 +1,7 @@
 //! Process-wide state: the agent environment, the harness catalog and the
 //! user's harness choices, and the store.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,7 +11,7 @@ use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui_kit::{App, AsyncApp, Global, Task};
 use helm_acp::{AgentLaunch, AgentOutput, SessionReady, SessionSetup, SignOut};
-use helm_core::ConfigOption;
+use helm_core::{ConfigOption, ModelSettings};
 use helm_harness::{
     Availability, Catalog, Environment, FetchOutcome, Harness, HarnessPrefs, RegistryCache,
     RegistryEntry, load_overrides, overrides_path, resolve_login_shell_env,
@@ -23,6 +24,8 @@ const XCODE_TOOLS_KEY: &str = "tools.xcode";
 const PREFS_KEY: &str = "harnesses";
 /// The setting that holds each agent's last offered settings.
 const AGENT_SETTINGS_KEY: &str = "agent-settings";
+/// The setting that holds what each agent offers with each of its models.
+const MODEL_SETTINGS_KEY: &str = "agent-model-settings";
 /// The setting that lists the agents that can sign out.
 const SIGN_OUT_KEY: &str = "agent-sign-out";
 /// How long Helm waits for an agent it starts only to learn its settings,
@@ -58,8 +61,15 @@ pub struct AppState {
     /// it last started, so a new thread can show them before its agent runs.
     /// Saved between runs.
     agent_settings: HashMap<String, Vec<ConfigOption>>,
+    /// What each agent offered with each of its models, by model, without
+    /// the model setting: reasoning levels can differ between models. Saved
+    /// between runs.
+    model_settings: HashMap<String, ModelSettings>,
     /// Agents being started once, only to learn their settings.
     learning: HashSet<String>,
+    /// Agents whose settings Helm refreshed, or tried to, in this run: it
+    /// does that once per run, so new models and changed defaults show up.
+    refreshed: HashSet<String>,
     /// Agents that said they can sign the user out. Saved between runs.
     can_sign_out: HashSet<String>,
     /// Whether agents in Xcode projects get Xcode's tools.
@@ -117,9 +127,78 @@ impl AppState {
         helm_core::reasoning_setting(self.agent_settings(harness))
     }
 
+    /// What `harness` offers with `model` chosen (its default model when
+    /// `None`), as Helm learned it; what a new session offers when Helm
+    /// hasn't seen that model.
+    pub fn settings_for_model(
+        &self,
+        harness: &str,
+        model: Option<&str>,
+    ) -> Cow<'_, [ConfigOption]> {
+        model
+            .and_then(|model| self.learned_settings(harness, model))
+            .map_or(Cow::Borrowed(self.agent_settings(harness)), Cow::Owned)
+    }
+
+    /// What `harness` offers with `model` chosen, if Helm has learned it.
+    pub fn learned_settings(&self, harness: &str, model: &str) -> Option<Vec<ConfigOption>> {
+        let learned = self.model_settings.get(harness)?;
+        helm_core::settings_for_model(self.agent_settings(harness), learned, model)
+    }
+
+    /// `harness`'s reasoning-level setting with `model` chosen (see
+    /// [`Self::settings_for_model`]).
+    pub fn reasoning_for_model(&self, harness: &str, model: Option<&str>) -> Option<ConfigOption> {
+        helm_core::reasoning_setting(&self.settings_for_model(harness, model)).cloned()
+    }
+
     /// Whether Helm is starting `harness` to learn its settings.
     pub fn is_learning(&self, harness: &str) -> bool {
         self.learning.contains(harness)
+    }
+
+    /// Whether Helm should start `harness` to learn its settings: it
+    /// hasn't seen them (it tries again until it has), or it hasn't
+    /// refreshed them in this run.
+    fn needs_learning(&self, harness: &str) -> bool {
+        self.agent_settings(harness).is_empty() || !self.refreshed.contains(harness)
+    }
+
+    /// Keeps what `harness` offered with each of its models, forgetting
+    /// models it no longer offers.
+    fn remember_models(&mut self, harness: &str, learned: ModelSettings) {
+        let offered: Vec<String> = helm_core::model_setting(self.agent_settings(harness))
+            .map(|setting| {
+                setting
+                    .choices()
+                    .iter()
+                    .map(|choice| choice.value.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let known = self.model_settings.entry(harness.to_string()).or_default();
+        let before = known.clone();
+        known.retain(|model, _| offered.contains(model));
+        known.extend(learned);
+        if *known != before {
+            self.save_model_settings();
+        }
+    }
+
+    /// Keeps `options`, which `harness` offered with one of its models
+    /// chosen, as that model's.
+    pub fn remember_model_settings(&mut self, harness: &str, options: &[ConfigOption]) {
+        let known = self.model_settings.entry(harness.to_string()).or_default();
+        if helm_core::learn_model_settings(known, options) {
+            self.save_model_settings();
+        }
+    }
+
+    fn save_model_settings(&self) {
+        if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.model_settings))
+        {
+            store.set_setting(MODEL_SETTINGS_KEY, &json);
+        }
     }
 
     /// Keeps what a new session of `harness` offered, for the next new thread.
@@ -402,7 +481,9 @@ pub fn init(cx: &mut App) {
         installs: HashMap::new(),
         install_errors: HashMap::new(),
         agent_settings: HashMap::new(),
+        model_settings: HashMap::new(),
         learning: HashSet::new(),
+        refreshed: HashSet::new(),
         can_sign_out: HashSet::new(),
         xcode_tools: true,
     };
@@ -414,6 +495,12 @@ pub fn init(cx: &mut App) {
             .is_none_or(|value| value != "off");
         state.agent_settings = store
             .setting(AGENT_SETTINGS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        state.model_settings = store
+            .setting(MODEL_SETTINGS_KEY)
             .ok()
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
@@ -676,23 +763,26 @@ pub fn with_api_keys(mut launch: AgentLaunch, keys: &[(String, String)]) -> Agen
     launch
 }
 
-/// Starts `harness` once in `root`, only to learn the settings it offers,
-/// when Helm hasn't seen them yet; a new thread shows them before its own
-/// agent starts with the first message. Nothing is installed for it, and
-/// an agent that needs sign-in is left alone until then.
+/// Starts `harness` in `root`, only to learn the settings it offers with
+/// each of its models, when Helm hasn't seen them yet or not in this run; a
+/// new thread shows them before its own agent starts with the first
+/// message. Nothing is installed for it, and an agent that needs sign-in is
+/// left alone until then.
 pub fn learn_settings(harness: &Harness, root: &Path, cx: &mut App) {
     let state = cx.global_mut::<AppState>();
-    if !state.agent_settings(&harness.id).is_empty() || !state.learning.insert(harness.id.clone()) {
+    if !state.needs_learning(&harness.id) || !state.learning.insert(harness.id.clone()) {
         return;
     }
+    state.refreshed.insert(harness.id.clone());
     let (harness, root) = (harness.clone(), root.to_path_buf());
     cx.spawn(async move |cx| {
-        let ready = first_session(&harness, &root, cx).await;
+        let learned = first_session(&harness, &root, cx).await;
         cx.update(|cx| {
             let state = cx.global_mut::<AppState>();
             state.learning.remove(&harness.id);
-            if let Some(ready) = &ready {
+            if let Some((ready, models)) = learned {
                 state.remember_settings(&harness.id, &ready.config);
+                state.remember_models(&harness.id, models);
                 state.note_sign_out(&harness.id, ready.agent.can_sign_out);
             }
             cx.refresh_windows();
@@ -702,8 +792,13 @@ pub fn learn_settings(harness: &Harness, root: &Path, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Starts `harness` until its first session opens, and reports that.
-async fn first_session(harness: &Harness, root: &Path, cx: &mut AsyncApp) -> Option<SessionReady> {
+/// Starts `harness` until its first session opens, and reports that and
+/// what it offers with each of its models.
+async fn first_session(
+    harness: &Harness,
+    root: &Path,
+    cx: &mut AsyncApp,
+) -> Option<(SessionReady, ModelSettings)> {
     let env = environment(cx).await;
     let launch = agent_launch(harness, &env, root).ok()?;
     let keys = cx.update(|cx| api_keys(&harness.id, cx)).await;
@@ -729,7 +824,8 @@ async fn first_session(harness: &Harness, root: &Path, cx: &mut AsyncApp) -> Opt
     while let Ok(output) = outputs.recv().await {
         match output {
             AgentOutput::Ready(ready) => {
-                session = Some(ready);
+                let models = helm_acp::learn_models(&handle, &outputs, &ready.config).await;
+                session = Some((ready, models));
                 break;
             }
             AgentOutput::Events(_) | AgentOutput::SignedIn => {}

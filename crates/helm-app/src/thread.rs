@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, AsyncApp, Context, EventEmitter, SharedString, Task};
+use gpui_kit::{App, AsyncApp, Context, EventEmitter, SharedString, Subscription, Task};
 use helm_acp::{
     AgentCommand, AgentHandle, AgentOutput, AuthChoice, McpServerSpec, PendingPermission,
     SessionOrigin, SessionSetup,
@@ -125,6 +125,9 @@ pub struct ThreadModel {
     retry_prompt: Option<(String, TurnOrigin)>,
     /// Settings chosen while no agent was running, sent once one starts.
     pending_config: Vec<(String, String)>,
+    /// Waits for Helm to finish learning the agent's models, when one was
+    /// chosen before then, to show what that model offers.
+    learning_watch: Option<Subscription>,
     /// The agent and version being downloaded before this thread can start.
     installing: Option<String>,
     created_at: i64,
@@ -132,6 +135,9 @@ pub struct ThreadModel {
     /// Requests waiting for the human, with when they arrived.
     permissions: HashMap<u64, (PendingPermission, Instant)>,
     queued: VecDeque<(String, TurnOrigin)>,
+    /// The turn the first queued prompt already shows as: it went into the
+    /// transcript when it was sent, while the agent was still starting.
+    shown: Option<u32>,
     next_turn: u32,
     turn_started: Option<Instant>,
     _load_task: Option<Task<()>>,
@@ -170,11 +176,13 @@ impl ThreadModel {
             auth_methods: Vec::new(),
             retry_prompt: None,
             pending_config: Vec::new(),
+            learning_watch: None,
             installing: None,
             created_at: now_ms(),
             handle: None,
             permissions: HashMap::new(),
             queued: VecDeque::new(),
+            shown: None,
             next_turn: 1,
             turn_started: None,
             _load_task: None,
@@ -208,11 +216,13 @@ impl ThreadModel {
             auth_methods: Vec::new(),
             retry_prompt: None,
             pending_config: Vec::new(),
+            learning_watch: None,
             installing: None,
             created_at: record.created_at,
             handle: None,
             permissions: HashMap::new(),
             queued: VecDeque::new(),
+            shown: None,
             next_turn: record.next_turn,
             turn_started: None,
             _load_task: None,
@@ -331,8 +341,10 @@ impl ThreadModel {
         }
     }
 
+    /// Prompts waiting for a turn, not counting one the transcript already
+    /// shows.
     pub fn queued_count(&self) -> usize {
-        self.queued.len()
+        self.queued.len() - usize::from(self.shown.is_some())
     }
 
     pub fn turn_elapsed(&self) -> Option<Duration> {
@@ -390,10 +402,11 @@ impl ThreadModel {
                 || AppState::global(cx).is_learning(&self.harness.id))
     }
 
-    /// Before the agent runs, learns what settings it offers if Helm
-    /// doesn't know yet, so they can be chosen before the first prompt.
+    /// Before the agent runs, learns what settings it offers with each of
+    /// its models if Helm doesn't know yet, so they can be chosen before the
+    /// first prompt.
     pub fn learn_settings(&self, cx: &mut Context<Self>) {
-        if self.handle.is_none() && self.config(cx).is_empty() {
+        if self.handle.is_none() {
             app_state::learn_settings(&self.harness, &self.root, cx);
         }
     }
@@ -422,6 +435,7 @@ impl ThreadModel {
         self.reset_agent(harness);
         self.transcript = Transcript::new();
         self.queued.clear();
+        self.shown = None;
         self.retry_prompt = None;
         self.status = ThreadStatus::Draft;
         self.learn_settings(cx);
@@ -447,7 +461,7 @@ impl ThreadModel {
         // A reopened thread whose history is still loading has some: a thread
         // is saved from its first message. The summary itself is written when
         // the next message goes out, by which time the history is in.
-        let has_history = !self.loaded || self.transcript.first_prompt().is_some();
+        let has_history = !self.loaded || self.has_history(self.shown);
         self.handoff = has_history.then(|| {
             if switched {
                 Handoff::From(previous.clone())
@@ -476,7 +490,13 @@ impl ThreadModel {
         self.apply(events, cx);
         self.status = ThreadStatus::Dormant;
         self.save(cx);
-        self.learn_settings(cx);
+        // A message that already shows (it was sent as the old agent
+        // started) goes to the new agent now.
+        if self.shown.is_some() {
+            self.start(cx);
+        } else {
+            self.learn_settings(cx);
+        }
         cx.emit(ThreadModelEvent::Status);
         cx.notify();
     }
@@ -494,6 +514,7 @@ impl ThreadModel {
         self.acp_session_id = None;
         self.agent_name = None;
         self.pending_config.clear();
+        self.learning_watch = None;
         self.installing = None;
         self.auth_methods.clear();
     }
@@ -563,6 +584,7 @@ impl ThreadModel {
             cx.notify();
             return;
         }
+        self.show_next_prompt(cx);
         match self.status {
             ThreadStatus::Draft
             | ThreadStatus::Dormant
@@ -577,13 +599,66 @@ impl ThreadModel {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        let unsent = self.drop_unsent(StopReason::Cancelled);
         self.queued.clear();
+        self.apply(unsent.into_iter().collect(), cx);
         if let Some(handle) = &self.handle
             && self.status.is_busy()
         {
             handle.cancel();
         }
+        cx.emit(ThreadModelEvent::Status);
         cx.notify();
+    }
+
+    /// Shows the prompt that goes next as soon as it's sent, when the agent
+    /// isn't up to take it yet, rather than once the agent has started. Only
+    /// that one: a prompt queued behind a turn shows when that turn ends.
+    fn show_next_prompt(&mut self, cx: &mut Context<Self>) {
+        let starting = matches!(
+            self.status,
+            ThreadStatus::Draft
+                | ThreadStatus::Dormant
+                | ThreadStatus::Exited
+                | ThreadStatus::Failed
+                | ThreadStatus::Starting
+        );
+        if !starting
+            || self.shown.is_some()
+            || self.retry_prompt.is_some()
+            || self.queued.len() != 1
+        {
+            return;
+        }
+        let Some((text, origin)) = self.queued.front().cloned() else {
+            return;
+        };
+        let turn = self.next_turn;
+        self.next_turn += 1;
+        self.shown = Some(turn);
+        self.apply(vec![ThreadEvent::UserPrompt { turn, text, origin }], cx);
+    }
+
+    /// The prompt the transcript shows won't go to the agent after all (it
+    /// was stopped, or failed to start): it leaves the queue, and its turn
+    /// ends for `stop_reason`.
+    fn drop_unsent(&mut self, stop_reason: StopReason) -> Option<ThreadEvent> {
+        let turn = self.shown.take()?;
+        self.queued.pop_front();
+        Some(ThreadEvent::TurnEnded {
+            turn,
+            stop_reason,
+            error: None,
+        })
+    }
+
+    /// Whether the thread has a conversation before the prompt for `turn`
+    /// (which may already show).
+    fn has_history(&self, turn: Option<u32>) -> bool {
+        self.transcript
+            .items()
+            .iter()
+            .any(|item| matches!(item, Item::User { turn: other, .. } if Some(*other) != turn))
     }
 
     pub fn set_config(&mut self, option_id: String, value: String, cx: &mut Context<Self>) {
@@ -605,11 +680,68 @@ impl ThreadModel {
             self.apply(vec![ThreadEvent::ConfigOptions { options }], cx);
         }
         self.pending_config.retain(|(id, _)| id != &option_id);
-        self.pending_config.push((option_id.clone(), value.clone()));
+        let model = helm_core::model_setting(&self.transcript.config)
+            .is_some_and(|setting| setting.id == option_id);
+        if !model {
+            self.pending_config.push((option_id.clone(), value.clone()));
+            self.apply(
+                vec![ThreadEvent::ConfigValueChanged { option_id, value }],
+                cx,
+            );
+            return;
+        }
+        // The model goes first: what else the agent offers, such as its
+        // reasoning levels, can depend on it.
+        self.pending_config
+            .insert(0, (option_id.clone(), value.clone()));
+        self.learning_watch = None;
+        if self.show_model_settings(&value, cx) {
+            return;
+        }
         self.apply(
             vec![ThreadEvent::ConfigValueChanged { option_id, value }],
             cx,
         );
+        // Helm may be learning the agent's models right now.
+        if AppState::global(cx).is_learning(&self.harness.id) {
+            self.learning_watch =
+                Some(cx.observe_global::<AppState>(|this, cx| this.after_learning(cx)));
+        }
+    }
+
+    /// Before the agent runs: shows what it offers with `model` chosen, such
+    /// as that model's reasoning levels, keeping the choices made so far
+    /// that it still offers. False when Helm hasn't learned that model.
+    fn show_model_settings(&mut self, model: &str, cx: &mut Context<Self>) -> bool {
+        let Some(mut options) = AppState::global(cx).learned_settings(&self.harness.id, model)
+        else {
+            return false;
+        };
+        self.pending_config = helm_core::keep_choices(&mut options, &self.pending_config);
+        self.apply(vec![ThreadEvent::ConfigOptions { options }], cx);
+        true
+    }
+
+    /// Once Helm has learned the agent's models, shows what the model chosen
+    /// meanwhile offers.
+    fn after_learning(&mut self, cx: &mut Context<Self>) {
+        if AppState::global(cx).is_learning(&self.harness.id) {
+            return;
+        }
+        self.learning_watch = None;
+        let Some(setting) = helm_core::model_setting(&self.transcript.config) else {
+            return;
+        };
+        let chosen = self
+            .pending_config
+            .iter()
+            .find(|(id, _)| *id == setting.id)
+            .map(|(_, model)| model.clone());
+        if let Some(model) = chosen
+            && self.handle.is_none()
+        {
+            self.show_model_settings(&model, cx);
+        }
     }
 
     /// Sets the agent's setting in `category` (its model, or its reasoning
@@ -646,9 +778,28 @@ impl ThreadModel {
         if let Some(model) = model {
             self.choose_setting(ConfigCategory::Model, model, cx);
         }
-        if let Some(reasoning) = reasoning {
-            self.choose_setting(ConfigCategory::ThoughtLevel, reasoning, cx);
+        let Some(reasoning) = reasoning else {
+            return;
+        };
+        // A level the model doesn't offer (its levels changed since the swarm
+        // began, say): it then runs on that model's own default.
+        let learned = model.is_some_and(|model| {
+            AppState::global(cx)
+                .learned_settings(&self.harness.id, model)
+                .is_some()
+        });
+        let offered = helm_core::reasoning_setting(self.config(cx))
+            .is_some_and(|setting| setting.offers(reasoning));
+        if learned && !offered {
+            tracing::info!(
+                harness = %self.harness.id,
+                ?model,
+                reasoning,
+                "that model doesn't offer this reasoning level; it starts on its default"
+            );
+            return;
         }
+        self.choose_setting(ConfigCategory::ThoughtLevel, reasoning, cx);
     }
 
     pub fn respond_permission(
@@ -730,6 +881,7 @@ impl ThreadModel {
     /// Stops the agent and removes the thread and its history for good.
     pub fn delete(&mut self, cx: &mut Context<Self>) {
         self.queued.clear();
+        self.shown = None;
         self.stop_agent();
         // Late events or saves would bring the row back.
         self.deleted = true;
@@ -742,7 +894,9 @@ impl ThreadModel {
 
     /// Stops the agent for good (a finished or stopped swarm worker).
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        let unsent = self.drop_unsent(StopReason::Cancelled);
         self.queued.clear();
+        self.apply(unsent.into_iter().collect(), cx);
         self.stop_agent();
         self.turn_started = None;
         self.set_status(ThreadStatus::Exited, cx);
@@ -930,6 +1084,7 @@ impl ThreadModel {
                     // is what the next new thread with this agent shows.
                     if ready.origin == SessionOrigin::New {
                         state.remember_settings(&self.harness.id, &ready.config);
+                        state.remember_model_settings(&self.harness.id, &ready.config);
                     }
                     self.acp_session_id = Some(ready.session_id.clone());
                     // A new session that couldn't take the briefing as a
@@ -1054,6 +1209,10 @@ impl ThreadModel {
                 ),
             });
         }
+        // The agent stopped before it took the prompt that already shows.
+        if matches!(self.status, ThreadStatus::Failed | ThreadStatus::Exited) {
+            events.extend(self.drop_unsent(StopReason::Error));
+        }
         self.apply(events, cx);
 
         if turn_ended {
@@ -1135,18 +1294,21 @@ impl ThreadModel {
         let Some((text, origin)) = self.queued.pop_front() else {
             return;
         };
+        // It may already show, if it was sent while the agent started.
+        let shown = self.shown.take();
+        let turn = shown.unwrap_or_else(|| {
+            self.next_turn += 1;
+            self.next_turn - 1
+        });
         // The transcript shows the prompt; the agent may also get context.
-        let handoff = self
-            .handoff
-            .take()
-            .filter(|_| self.transcript.first_prompt().is_some());
+        let handoff = self.handoff.take().filter(|_| self.has_history(Some(turn)));
         let mut for_agent = match handoff {
             Some(handoff) => {
                 let from = match &handoff {
                     Handoff::From(agent) => Some(agent.as_str()),
                     Handoff::LostSession => None,
                 };
-                format!("{}{text}", handoff_context(&self.transcript, from))
+                format!("{}{text}", handoff_context(&self.transcript, from, turn))
             }
             None => text.clone(),
         };
@@ -1156,9 +1318,9 @@ impl ThreadModel {
             for_agent =
                 format!("<helm-swarm-briefing>\n{preamble}\n</helm-swarm-briefing>\n\n{for_agent}");
         }
-        let turn = self.next_turn;
-        self.next_turn += 1;
-        self.apply(vec![ThreadEvent::UserPrompt { turn, text, origin }], cx);
+        if shown.is_none() {
+            self.apply(vec![ThreadEvent::UserPrompt { turn, text, origin }], cx);
+        }
         if handle.prompt(turn, for_agent) {
             self.turn_started = Some(Instant::now());
             self.set_status(ThreadStatus::Running, cx);
@@ -1176,14 +1338,13 @@ impl ThreadModel {
     }
 
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        let mut events = vec![ThreadEvent::Notice {
+            severity: NoticeSeverity::Error,
+            text: message,
+        }];
+        events.extend(self.drop_unsent(StopReason::Error));
         self.queued.clear();
-        self.apply(
-            vec![ThreadEvent::Notice {
-                severity: NoticeSeverity::Error,
-                text: message,
-            }],
-            cx,
-        );
+        self.apply(events, cx);
         self.set_status(ThreadStatus::Failed, cx);
     }
 
@@ -1209,6 +1370,7 @@ impl ThreadModel {
         }
         self.loaded = true;
         if !self.queued.is_empty() && self.status == ThreadStatus::Dormant {
+            self.show_next_prompt(cx);
             self.start(cx);
         }
         cx.emit(ThreadModelEvent::Transcript);
@@ -1329,11 +1491,13 @@ const HANDOFF_ITEM_LIMIT: usize = 1200;
 
 /// A summary of the thread for an agent that can't see its history: one
 /// whose session was lost, or one taking over from `from` after a switch.
-fn handoff_context(transcript: &Transcript, from: Option<&str>) -> String {
+fn handoff_context(transcript: &Transcript, from: Option<&str>, turn: u32) -> String {
     let lines: Vec<String> = transcript
         .items()
         .iter()
         .filter_map(|item| match item {
+            // The prompt for `turn` follows the summary, so it isn't in it.
+            Item::User { turn: prompt, .. } if *prompt == turn => None,
             Item::User { text, .. } => Some(format!("User: {}", clip(text, HANDOFF_ITEM_LIMIT))),
             Item::Agent { text, .. } => {
                 Some(format!("Assistant: {}", clip(text, HANDOFF_ITEM_LIMIT)))
@@ -1449,7 +1613,7 @@ mod tests {
     use helm_core::{ThreadEvent, Transcript, TurnOrigin};
 
     #[test]
-    fn handoff_summarizes_the_recent_conversation() {
+    fn handoff_summarizes_the_conversation_before_the_prompt_it_goes_with() {
         let mut transcript = Transcript::new();
         transcript.apply(&ThreadEvent::UserPrompt {
             turn: 1,
@@ -1460,10 +1624,17 @@ mod tests {
             message_id: None,
             text: "Fixed it in auth.rs".into(),
         });
-        let context = handoff_context(&transcript, None);
+        // The next prompt already shows; it follows the summary.
+        transcript.apply(&ThreadEvent::UserPrompt {
+            turn: 2,
+            text: "Now add a test for it".into(),
+            origin: TurnOrigin::User,
+        });
+        let context = handoff_context(&transcript, None, 2);
         assert!(context.starts_with("<helm-context>"));
         assert!(context.contains("User: Fix the login bug"));
         assert!(context.contains("Assistant: Fixed it in auth.rs"));
+        assert!(!context.contains("Now add a test"));
     }
 
     #[test]
@@ -1488,7 +1659,7 @@ mod tests {
                 },
             ],
         });
-        let context = handoff_context(&transcript, Some("Claude Code"));
+        let context = handoff_context(&transcript, Some("Claude Code"), 2);
         assert!(context.contains("taking over this conversation from Claude Code"));
         assert!(context.contains("git diff"));
         assert!(context.contains("[x] Add the theme switch"));
@@ -1506,7 +1677,7 @@ mod tests {
                 origin: TurnOrigin::User,
             });
         }
-        let context = handoff_context(&transcript, None);
+        let context = handoff_context(&transcript, None, 200);
         assert!(context.len() < super::HANDOFF_BUDGET + 400);
         assert!(context.contains("message 199"));
         assert!(!context.contains("message 0 "));

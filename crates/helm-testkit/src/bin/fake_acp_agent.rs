@@ -215,6 +215,14 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                     return responder
                         .respond_with_error(agent_client_protocol::Error::auth_required());
                 }
+                // FAKE_ACP_SLOW_START=<ms>: a session takes that long to open,
+                // as a real agent's can.
+                if let Some(ms) = std::env::var("FAKE_ACP_SLOW_START")
+                    .ok()
+                    .and_then(|ms| ms.parse().ok())
+                {
+                    sleep(ms).await;
+                }
                 remember(
                     &request.cwd,
                     &request.mcp_servers,
@@ -313,8 +321,9 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
 }
 
 /// `FAKE_ACP_OPTIONS=full`: also offer effort, mode and fast-mode settings,
-/// like Claude Code does. Their values live here for the session.
-fn extra_options() -> Vec<acp::SessionConfigOption> {
+/// like Claude Code does. Their values live here for the session. The smart
+/// model thinks harder: it adds a Max effort, which the fast one lacks.
+fn extra_options(model: &str) -> Vec<acp::SessionConfigOption> {
     if std::env::var("FAKE_ACP_OPTIONS").as_deref() != Ok("full") {
         return Vec::new();
     }
@@ -338,12 +347,28 @@ fn extra_options() -> Vec<acp::SessionConfigOption> {
                 .collect::<Vec<_>>(),
         )
     };
+    let mut efforts = vec![("low", "Low"), ("medium", "Medium"), ("high", "High")];
+    if model == "smart" {
+        efforts.push(("max", "Max"));
+    }
+    // A model without the chosen effort starts on its default.
+    let effort = current("effort", "high");
+    let effort = if efforts.iter().any(|(value, _)| *value == effort) {
+        effort
+    } else {
+        "high".to_string()
+    };
     vec![
-        select(
+        acp::SessionConfigOption::select(
             "effort",
             "Effort",
-            "high",
-            &[("low", "Low"), ("medium", "Medium"), ("high", "High")],
+            effort,
+            efforts
+                .iter()
+                .map(|(value, label)| {
+                    acp::SessionConfigSelectOption::new(value.to_string(), label.to_string())
+                })
+                .collect::<Vec<_>>(),
         )
         .category(acp::SessionConfigOptionCategory::ThoughtLevel),
         select(
@@ -363,7 +388,7 @@ static SETTINGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<
 /// The model option first, then any others.
 fn options(model: &str) -> Vec<acp::SessionConfigOption> {
     let mut options = vec![model_option(model)];
-    options.extend(extra_options());
+    options.extend(extra_options(model));
     options
 }
 
@@ -473,6 +498,10 @@ async fn respond_to_prompt(
     if text.contains(helm_testkit::keywords::DELIVERY) {
         say(connection, "Noted.")?;
         return Ok(acp::StopReason::EndTurn);
+    }
+
+    if text.contains(helm_testkit::keywords::REVIEW) {
+        return review(connection).await;
     }
 
     if text.contains(helm_testkit::keywords::PLAIN) {
@@ -621,6 +650,58 @@ async fn helm_tool(
         )),
     )?;
     Ok(outcome)
+}
+
+/// Streams a reply while subagents read files, as Google Antigravity does:
+/// the reply's text and their tool calls arrive interleaved.
+async fn review(
+    connection: &ConnectionTo<Client>,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let files = [
+        "src/main.rs",
+        "src/store.rs",
+        "src/views/drawer.rs",
+        "src/runtime/strategy.rs",
+        "src/cli.rs",
+        "src/socket.rs",
+    ];
+    let reply = [
+        "I'",
+        "ve verified the build and the checks",
+        " across the crates, and started review passes covering",
+        " storage, the runtime and the views. Waiting",
+        " for them to finish before summing up.",
+    ];
+    let read = |index: usize, status: acp::ToolCallStatus| {
+        acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+            format!("subagent:{index}"),
+            acp::ToolCallUpdateFields::new()
+                .title("Running view_file".to_string())
+                .kind(acp::ToolKind::Read)
+                .status(status)
+                .locations(vec![acp::ToolCallLocation::new(PathBuf::from(
+                    files[index % files.len()],
+                ))]),
+        ))
+    };
+    for (step, chunk) in reply.iter().enumerate() {
+        say(connection, chunk)?;
+        for index in step * 3..step * 3 + 3 {
+            update(connection, read(index, acp::ToolCallStatus::InProgress))?;
+            sleep(20).await;
+            update(connection, read(index, acp::ToolCallStatus::Completed))?;
+        }
+    }
+    update(
+        connection,
+        acp::SessionUpdate::ToolCall(
+            acp::ToolCall::new("grep-1", "rg -n \"fn main\" src")
+                .kind(acp::ToolKind::Execute)
+                .status(acp::ToolCallStatus::Completed),
+        ),
+    )?;
+    say(connection, "All passes are done. Nothing blocks a release.")?;
+    Ok(acp::StopReason::EndTurn)
 }
 
 /// Asks the client for permission; returns whether it was allowed.

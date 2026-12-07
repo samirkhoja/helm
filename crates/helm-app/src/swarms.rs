@@ -16,12 +16,12 @@ use std::time::Duration;
 
 use gpui_kit::{App, Context, Entity, EventEmitter, Global, Subscription, Task};
 use helm_acp::{McpServerSpec, SessionSetup};
-use helm_core::ConfigOption;
 use helm_core::swarm::{
     APP_TOOLS, AfterTurn, HELM, HUMAN, MergeDecision, MergeJob, MergeRequest, MergeResult,
     MessageKind, Offered, Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState,
     ToolReply, WorkerSetting, delivery_prompt, find_choice,
 };
+use helm_core::{ConfigChoice, ConfigOption, reasoning_setting};
 use helm_core::{ProjectId, SwarmId, ThreadId, TurnOrigin};
 use helm_mcp::{Backend, Caller, Hub};
 use helm_store::{Store, now_ms};
@@ -96,19 +96,52 @@ fn harness_list(swarm: &Swarm, cx: &App) -> String {
                         .into(),
                 );
             }
-            for (setting, list, default) in [
-                (state.model_setting(&harness.id), "models", "default_model"),
-                (
-                    state.reasoning_setting(&harness.id),
-                    "reasoning_levels",
-                    "default_reasoning",
-                ),
-            ] {
-                let Some(setting) = setting else {
-                    continue;
-                };
-                entry.insert(list.into(), choices_json(setting));
-                entry.insert(default.into(), setting.current_value().into());
+            // Every reasoning level the harness offers, with names; each
+            // model lists its own, where Helm knows them.
+            let mut levels: Vec<ConfigChoice> = Vec::new();
+            let mut add_levels = |setting: &ConfigOption| {
+                for choice in setting.choices() {
+                    if !levels.iter().any(|known| known.value == choice.value) {
+                        levels.push(choice.clone());
+                    }
+                }
+            };
+            let default_reasoning = state.reasoning_setting(&harness.id);
+            if let Some(setting) = default_reasoning {
+                add_levels(setting);
+            }
+            if let Some(models) = state.model_setting(&harness.id) {
+                let list: Vec<Value> = models
+                    .choices()
+                    .iter()
+                    .map(|choice| {
+                        let mut entry = choice_json(choice);
+                        let learned = state.learned_settings(&harness.id, &choice.value);
+                        if let Some(reasoning) = learned.as_deref().and_then(reasoning_setting) {
+                            add_levels(reasoning);
+                            let ids: Vec<&str> = reasoning
+                                .choices()
+                                .iter()
+                                .map(|level| level.value.as_str())
+                                .collect();
+                            entry["reasoning_levels"] = serde_json::json!(ids);
+                            entry["default_reasoning"] = reasoning.current_value().into();
+                        }
+                        entry
+                    })
+                    .collect();
+                entry.insert("models".into(), list.into());
+                entry.insert("default_model".into(), models.current_value().into());
+            }
+            if !levels.is_empty() {
+                let list: Vec<Value> = levels.iter().map(choice_json).collect();
+                entry.insert("reasoning_levels".into(), list.into());
+                entry.insert(
+                    "default_reasoning".into(),
+                    default_reasoning
+                        .and_then(ConfigOption::current_value)
+                        .into(),
+                );
             }
             Value::Object(entry)
         })
@@ -120,11 +153,17 @@ fn harness_list(swarm: &Swarm, cx: &App) -> String {
     let defaults = swarm
         .worker_agent(&lead, &serde_json::json!({}))
         .map(|setup| {
-            serde_json::json!({
+            let mut defaults = serde_json::json!({
                 "harness": setup.harness,
                 "model": setup.model,
                 "reasoning": setup.reasoning,
-            })
+            });
+            if swarm.workers_fixed() {
+                defaults["note"] = "The human chose this for every worker; worker_spawn's \
+                                    harness, model and reasoning don't apply."
+                    .into();
+            }
+            defaults
         })
         .unwrap_or(Value::Null);
     serde_json::to_string_pretty(&serde_json::json!({
@@ -134,19 +173,14 @@ fn harness_list(swarm: &Swarm, cx: &App) -> String {
     .unwrap_or_default()
 }
 
-/// A setting's choices for `harness_list`: id, name, and description.
-fn choices_json(setting: &ConfigOption) -> Value {
-    setting
-        .choices()
-        .iter()
-        .map(|choice| {
-            let mut entry = serde_json::json!({ "id": choice.value, "name": choice.name });
-            if let Some(description) = &choice.description {
-                entry["description"] = Value::String(description.clone());
-            }
-            entry
-        })
-        .collect()
+/// A model or reasoning level for `harness_list`: id, name, and
+/// description.
+fn choice_json(choice: &ConfigChoice) -> Value {
+    let mut entry = serde_json::json!({ "id": choice.value, "name": choice.name });
+    if let Some(description) = &choice.description {
+        entry["description"] = Value::String(description.clone());
+    }
+    entry
 }
 
 /// The longest diff `worker_diff` returns.
@@ -902,11 +936,19 @@ impl Swarms {
         arguments: &mut Value,
         cx: &App,
     ) -> Result<(), String> {
-        let Ok(setup) = self.entries[index].swarm.worker_agent(lead, arguments) else {
+        let swarm = &self.entries[index].swarm;
+        // What the human chose for every worker applies whatever the lead
+        // asked, so there's nothing of the lead's to check.
+        if swarm.workers_fixed() {
+            return Ok(());
+        }
+        let Ok(setup) = swarm.worker_agent(lead, arguments) else {
             return Ok(());
         };
         let state = AppState::global(cx);
         let name = state.harness_name(&setup.harness);
+        // The model first: the reasoning levels on offer depend on it.
+        let mut model = setup.model.clone();
         for setting in [WorkerSetting::Model, WorkerSetting::Reasoning] {
             // Only what the lead asked for: the swarm's defaults came from
             // the sheet's own lists.
@@ -919,16 +961,31 @@ impl Swarms {
             else {
                 continue;
             };
-            let found = match setting {
-                WorkerSetting::Model => state.model_setting(&setup.harness),
-                WorkerSetting::Reasoning => state.reasoning_setting(&setup.harness),
+            let (found, label) = match setting {
+                WorkerSetting::Model => {
+                    (state.model_setting(&setup.harness).cloned(), name.clone())
+                }
+                WorkerSetting::Reasoning => {
+                    let found = state.reasoning_for_model(&setup.harness, model.as_deref());
+                    // Names the model when the levels are that model's own.
+                    let with = model.as_deref().and_then(|model| {
+                        state.learned_settings(&setup.harness, model)?;
+                        Some(state.model_setting(&setup.harness)?.choice_label(model))
+                    });
+                    let label =
+                        with.map_or_else(|| name.clone(), |model| format!("{name} with {model}"));
+                    (found, label)
+                }
             };
-            let offered = match found {
+            let offered = match &found {
                 Some(found) => Offered::Choices(found.choices()),
                 None if state.agent_settings(&setup.harness).is_empty() => Offered::Unknown,
                 None => Offered::Nothing,
             };
-            let value = find_choice(setting, &asked, &name, offered)?;
+            let value = find_choice(setting, &asked, &label, offered)?;
+            if setting == WorkerSetting::Model {
+                model = Some(value.clone());
+            }
             if let Some(arguments) = arguments.as_object_mut() {
                 arguments.insert(setting.key().into(), Value::String(value));
             }
