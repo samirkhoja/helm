@@ -3434,6 +3434,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tracing",
+ "url",
 ]
 
 [[package]]

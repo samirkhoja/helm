@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use helm_acp::{
-    AgentCommand, AgentLaunch, AgentOutput, McpServerSpec, SessionOrigin, SessionSetup, SignOut,
-    learn_models, sign_out, start,
+    AgentCommand, AgentLaunch, AgentOutput, FileLink, McpServerSpec, SessionOrigin, SessionSetup,
+    SignOut, learn_models, sign_out, start,
 };
 use helm_core::{ConfigKind, StopReason, ThreadEvent, Transcript};
 
@@ -95,6 +95,44 @@ fn streams_a_plain_reply() {
         futures::executor::block_on(outputs.recv()),
         Ok(AgentOutput::Exited { .. })
     ));
+}
+
+#[test]
+fn files_go_with_a_prompt_as_resource_links() {
+    let place = tempfile_dir();
+    let file = place.join("hello.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+
+    let link = FileLink {
+        path: file.clone(),
+        size: Some(6),
+    };
+    let uri = link.uri().expect("an absolute path");
+    handle.prompt_with_files(1, "plain read @hello.txt", vec![link]);
+    let mut transcript = Transcript::new();
+    futures::executor::block_on(drive(
+        &outputs,
+        &mut transcript,
+        |_| panic!("no permission"),
+        turn_ended,
+    ));
+
+    let reply = transcript.last_agent_text().unwrap_or_default().to_string();
+    assert!(
+        reply.starts_with(&format!("Linked hello.txt <{uri}>")),
+        "the agent got the link: {reply}"
+    );
+    assert!(
+        reply.ends_with("You said: plain read @hello.txt"),
+        "and the text as typed: {reply}"
+    );
+    handle.shutdown();
+    driver.join().unwrap();
+    let _ = std::fs::remove_dir_all(place);
 }
 
 #[test]

@@ -2,10 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
+};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::spinner::Spinner;
@@ -20,10 +24,38 @@ use helm_core::{
 };
 
 use crate::app_state::AppState;
+use crate::completions::{self, Trigger, TriggerKind};
 use crate::items::{self, display_path, icon};
 use crate::login_terminal::login_label;
 use crate::theme::palette;
 use crate::thread::{ThreadModel, ThreadModelEvent, ThreadStatus};
+
+/// How long a listing of the project's files serves `@` mentions before the
+/// next `@` lists them again.
+const FILES_FRESH_FOR: Duration = Duration::from_secs(15);
+
+/// The menu of completions over the composer, while the word at the caret
+/// starts with `/` (the agent's commands) or `@` (the project's files).
+struct CompletionMenu {
+    trigger: Trigger,
+    rows: Vec<CompletionRow>,
+    selected: usize,
+}
+
+enum CompletionRow {
+    Command { name: String, description: String },
+    File(String),
+}
+
+impl CompletionRow {
+    /// What picking it puts in the message.
+    fn text(&self) -> String {
+        match self {
+            CompletionRow::Command { name, .. } => format!("/{name}"),
+            CompletionRow::File(path) => completions::mention(path),
+        }
+    }
+}
 
 /// A cached Markdown document and how much of the item's text it has seen.
 struct MarkdownCache {
@@ -42,6 +74,13 @@ pub struct ThreadView {
     stacked: bool,
     /// The composer's placeholder as last set.
     placeholder: String,
+    completion: Option<CompletionMenu>,
+    completion_scroll: ScrollHandle,
+    /// The project's files, for `@` mentions; `None` until listed, or
+    /// outside a git repository.
+    files: Option<Arc<Vec<String>>>,
+    files_listed: Option<Instant>,
+    files_task: Option<Task<()>>,
     markdown: HashMap<usize, MarkdownCache>,
     /// Items whose default expansion the user toggled.
     toggled: HashSet<usize>,
@@ -78,6 +117,8 @@ impl ThreadView {
 
         let subscriptions = vec![
             cx.subscribe_in(&composer, window, Self::on_composer_event),
+            // The caret moving out of the word closes the menu.
+            cx.observe(&composer, |this, _, cx| this.follow_caret(cx)),
             cx.subscribe(
                 &thread,
                 |this, _, event: &ThreadModelEvent, cx| match event {
@@ -95,6 +136,11 @@ impl ThreadView {
             stacked_from: None,
             stacked: false,
             placeholder: String::new(),
+            completion: None,
+            completion_scroll: ScrollHandle::new(),
+            files: None,
+            files_listed: None,
+            files_task: None,
             markdown: HashMap::new(),
             toggled: HashSet::new(),
             open_groups: HashSet::new(),
@@ -135,17 +181,326 @@ impl ThreadView {
     ) {
         match event {
             InputEvent::PressEnter { shift: false, .. } => self.submit(window, cx),
-            // The text box lays out its new text in this frame; look at
-            // how it wrapped in the next one.
-            // The text box lays out its new text in this frame; once it has,
-            // redraw if the controls should move above or below the text.
-            InputEvent::Change => cx.on_next_frame(window, |this, _, cx| {
-                if this.composer_stacks(cx) != this.stacked {
-                    cx.notify();
-                }
-            }),
+            InputEvent::Change => {
+                self.update_completion(cx);
+                self.restack_next_frame(window, cx);
+            }
+            InputEvent::Blur => self.close_completion(cx),
             _ => {}
         }
+    }
+
+    /// The text box lays out its new text in this frame; once it has,
+    /// redraw if the controls should move above or below the text.
+    fn restack_next_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |this, _, cx| {
+            if this.composer_stacks(cx) != this.stacked {
+                cx.notify();
+            }
+        });
+    }
+
+    /// The word at the caret, when it asks for completions (nothing is
+    /// selected, and it starts with `/` or `@`).
+    fn composer_trigger(&self, cx: &App) -> Option<Trigger> {
+        let composer = self.composer.read(cx);
+        if !composer.selected_range().is_empty() {
+            return None;
+        }
+        completions::trigger_at(&composer.value(), composer.cursor())
+    }
+
+    /// Opens, refilters or closes the menu for the word at the caret.
+    fn update_completion(&mut self, cx: &mut Context<Self>) {
+        let Some(trigger) = self.composer_trigger(cx) else {
+            self.close_completion(cx);
+            return;
+        };
+        let rows: Vec<CompletionRow> = match trigger.kind {
+            TriggerKind::Command => completions::matching_commands(
+                &self.thread.read(cx).transcript.commands,
+                &trigger.query,
+            )
+            .into_iter()
+            .map(|command| CompletionRow::Command {
+                name: command.name.clone(),
+                description: command.description.clone(),
+            })
+            .collect(),
+            TriggerKind::File => {
+                self.list_files(cx);
+                self.files
+                    .as_ref()
+                    .map(|files| {
+                        completions::matching_files(files, &trigger.query, completions::MAX_FILES)
+                            .into_iter()
+                            .map(|path| CompletionRow::File(path.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        if rows.is_empty() {
+            self.close_completion(cx);
+            return;
+        }
+        // The same word keeps its row; a new query starts at the best match.
+        let selected = match &self.completion {
+            Some(menu) if menu.trigger == trigger => menu.selected.min(rows.len() - 1),
+            _ => 0,
+        };
+        self.completion = Some(CompletionMenu {
+            trigger,
+            rows,
+            selected,
+        });
+        self.completion_scroll.scroll_to_item(selected);
+        cx.notify();
+    }
+
+    fn close_completion(&mut self, cx: &mut Context<Self>) {
+        if self.completion.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Closes the menu when the caret leaves the word it was opened for.
+    fn follow_caret(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = &self.completion else {
+            return;
+        };
+        if self.composer_trigger(cx).as_ref() != Some(&menu.trigger) {
+            self.update_completion(cx);
+        }
+    }
+
+    /// Lists the project's files in the background, unless a listing is
+    /// fresh or under way; the menu updates when it's done.
+    fn list_files(&mut self, cx: &mut Context<Self>) {
+        let fresh = self
+            .files_listed
+            .is_some_and(|listed| listed.elapsed() < FILES_FRESH_FOR);
+        if fresh || self.files_task.is_some() {
+            return;
+        }
+        let root = self.thread.read(cx).root.clone();
+        self.files_task = Some(cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move {
+                    helm_git::Repo::discover(&root).and_then(|repo| repo.list_files().ok())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.files_task = None;
+                this.files_listed = Some(Instant::now());
+                this.files = files.map(Arc::new);
+                if this
+                    .completion
+                    .as_ref()
+                    .is_none_or(|menu| menu.trigger.kind == TriggerKind::File)
+                {
+                    this.update_completion(cx);
+                }
+            });
+        }));
+    }
+
+    /// Whether the menu is up and takes the arrow keys, Enter, Tab and Esc.
+    fn completing(&self) -> bool {
+        self.completion.is_some()
+    }
+
+    fn move_completion(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(menu) = &mut self.completion else {
+            return;
+        };
+        let len = menu.rows.len() as isize;
+        menu.selected = (menu.selected as isize + step).rem_euclid(len) as usize;
+        self.completion_scroll.scroll_to_item(menu.selected);
+        cx.notify();
+    }
+
+    /// Puts the chosen row in the message in place of the word at the caret.
+    fn accept_completion(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.completion.take() else {
+            return;
+        };
+        cx.notify();
+        let Some(pick) = menu.rows.get(row).map(CompletionRow::text) else {
+            return;
+        };
+        // Only while the word is still the one the menu is for.
+        if self.composer_trigger(cx).as_ref() != Some(&menu.trigger) {
+            return;
+        }
+        self.composer.update(cx, |composer, cx| {
+            let (range, insert) =
+                completions::completion_edit(&composer.value(), &menu.trigger, &pick);
+            composer.set_selected_range(range, cx);
+            composer.replace(insert, window, cx);
+            composer.focus(window, cx);
+        });
+        self.restack_next_frame(window, cx);
+    }
+
+    fn on_completion_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completing() {
+            self.move_completion(-1, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_completion_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completing() {
+            self.move_completion(1, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Enter picks the row, or sends when the word is already what the row
+    /// would put there; Shift-Enter and ⌘-Enter keep their meaning.
+    fn on_completion_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.completing() || action.shift || action.secondary {
+            return;
+        }
+        if self.selected_is_typed(cx) {
+            self.close_completion(cx);
+            return;
+        }
+        self.pick_selected(window, cx);
+        cx.stop_propagation();
+    }
+
+    /// Whether the word at the caret already reads as the selected row.
+    fn selected_is_typed(&self, cx: &App) -> bool {
+        let Some(menu) = &self.completion else {
+            return false;
+        };
+        let Some(row) = menu.rows.get(menu.selected) else {
+            return false;
+        };
+        let text = self.composer.read(cx).value();
+        text.get(menu.trigger.range.clone()) == Some(row.text().as_str())
+    }
+
+    fn on_completion_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.completing() {
+            self.pick_selected(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_completion_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completing() {
+            self.close_completion(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn pick_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.completion.as_ref().map_or(0, |menu| menu.selected);
+        self.accept_completion(selected, window, cx);
+    }
+
+    fn render_completion(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.completion.as_ref()?;
+        let mono = cx.theme().mono_font_family.clone();
+        let rows = menu.rows.iter().enumerate().map(|(index, row)| {
+            let selected = index == menu.selected;
+            let content = match row {
+                CompletionRow::Command { name, description } => h_flex()
+                    .min_w_0()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono.clone())
+                            .text_sm()
+                            .text_color(palette::text())
+                            .child(format!("/{name}")),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(palette::subtle())
+                            .child(description.clone()),
+                    ),
+                CompletionRow::File(path) => {
+                    let (dir, name) = match path.rsplit_once('/') {
+                        Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
+                        None => (None, path.clone()),
+                    };
+                    h_flex()
+                        .min_w_0()
+                        .gap_2()
+                        .child(icon(IconName::FileText).text_color(palette::subtle()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(320.))
+                                .truncate()
+                                .text_sm()
+                                .text_color(palette::text())
+                                .child(name),
+                        )
+                        .children(dir.map(|dir| {
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(palette::subtle())
+                                .child(dir)
+                        }))
+                }
+            };
+            div()
+                .id(("completion", index))
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py(px(6.))
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |row| row.bg(palette::selected()))
+                .when(!selected, |row| row.hover(|row| row.bg(palette::hover())))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.accept_completion(index, window, cx);
+                    }),
+                )
+                .child(content)
+        });
+        Some(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(relative(1.))
+                .pb_2()
+                .child(
+                    div()
+                        .id("completions")
+                        .occlude()
+                        .w_full()
+                        .max_h(px(280.))
+                        .p_1()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.completion_scroll)
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(palette::hairline())
+                        .bg(palette::panel_raised())
+                        .shadow_lg()
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -153,6 +508,7 @@ impl ThreadView {
         if text.trim().is_empty() {
             return;
         }
+        self.close_completion(cx);
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         self.thread
@@ -1242,7 +1598,7 @@ impl ThreadView {
                 palette::hairline()
             })
             .bg(palette::panel_raised());
-        if stacked {
+        let frame = if stacked {
             frame
                 .child(
                     v_flex()
@@ -1280,7 +1636,20 @@ impl ThreadView {
                         .child(controls),
                 )
                 .into_any_element()
-        }
+        };
+        // While the menu is up, it takes the keys that move through and pick
+        // from it before the text box sees them.
+        div()
+            .relative()
+            .w_full()
+            .capture_action(cx.listener(Self::on_completion_up))
+            .capture_action(cx.listener(Self::on_completion_down))
+            .capture_action(cx.listener(Self::on_completion_enter))
+            .capture_action(cx.listener(Self::on_completion_tab))
+            .capture_action(cx.listener(Self::on_completion_escape))
+            .child(frame)
+            .children(self.render_completion(cx))
+            .into_any_element()
     }
 
     /// The agent's tile, which picks the agent: on a new thread it shows the

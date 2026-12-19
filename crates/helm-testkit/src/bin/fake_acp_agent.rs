@@ -210,7 +210,7 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::NewSessionRequest, responder, _cx| {
+            async move |request: acp::NewSessionRequest, responder, cx| {
                 if !SIGNED_IN.load(Ordering::SeqCst) {
                     return responder
                         .respond_with_error(agent_client_protocol::Error::auth_required());
@@ -230,7 +230,29 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                 );
                 responder.respond(
                     acp::NewSessionResponse::new(SESSION_ID).config_options(options("fast")),
-                )
+                )?;
+                // FAKE_ACP_COMMANDS=1: offer slash commands once the session
+                // is open, as Claude Code does.
+                if std::env::var("FAKE_ACP_COMMANDS").is_ok_and(|value| value == "1") {
+                    update(
+                        &cx,
+                        acp::SessionUpdate::AvailableCommandsUpdate(
+                            acp::AvailableCommandsUpdate::new(vec![
+                                acp::AvailableCommand::new(
+                                    "review",
+                                    "Review the changes on this branch",
+                                ),
+                                acp::AvailableCommand::new("compact", "Summarize the conversation"),
+                                acp::AvailableCommand::new("init", "Write an AGENTS.md file"),
+                                acp::AvailableCommand::new(
+                                    "pr-comments",
+                                    "Read a pull request's comments",
+                                ),
+                            ]),
+                        ),
+                    )?;
+                }
+                Ok(())
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -295,9 +317,23 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
+                    let links: Vec<String> = request
+                        .prompt
+                        .iter()
+                        .filter_map(|block| match block {
+                            acp::ContentBlock::ResourceLink(link) => {
+                                Some(format!("{} <{}>", link.name, link.uri))
+                            }
+                            _ => None,
+                        })
+                        .collect();
                     let cancelled = cancelled.clone();
                     let connection = cx.clone();
                     cx.spawn(async move {
+                        // Files the prompt links to, before the reply.
+                        for link in &links {
+                            say(&connection, &format!("Linked {link}\n"))?;
+                        }
                         let stop = respond_to_prompt(&connection, &text, &cancelled).await?;
                         // Context and token usage, like real agents report them.
                         let used = 18_000 + 700 * text.len() as u64;

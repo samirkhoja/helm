@@ -26,6 +26,7 @@ use helm_sim::xcode;
 use helm_store::{Store, ThreadRecord, now_ms};
 
 use crate::app_state::{self, AppState};
+use crate::completions;
 use crate::login_terminal::LoginRequest;
 use crate::swarms::{self, Membership};
 
@@ -1318,10 +1319,17 @@ impl ThreadModel {
             for_agent =
                 format!("<helm-swarm-briefing>\n{preamble}\n</helm-swarm-briefing>\n\n{for_agent}");
         }
+        // Files the human mentioned go along as links; the transcript keeps
+        // the text as typed.
+        let files = if origin == TurnOrigin::User {
+            completions::mentioned_files(&self.root, &text)
+        } else {
+            Vec::new()
+        };
         if shown.is_none() {
             self.apply(vec![ThreadEvent::UserPrompt { turn, text, origin }], cx);
         }
-        if handle.prompt(turn, for_agent) {
+        if handle.prompt_with_files(turn, for_agent, files) {
             self.turn_started = Some(Instant::now());
             self.set_status(ThreadStatus::Running, cx);
         } else {
