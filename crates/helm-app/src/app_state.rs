@@ -20,6 +20,8 @@ use helm_store::Store;
 
 /// The setting that turns Xcode's tools for agents off ("off").
 const XCODE_TOOLS_KEY: &str = "tools.xcode";
+/// The setting that turns notifications and the Dock badge off ("off").
+const NOTIFICATIONS_KEY: &str = "notifications";
 /// The setting that holds [`HarnessPrefs`].
 const PREFS_KEY: &str = "harnesses";
 /// The setting that holds each agent's last offered settings.
@@ -74,6 +76,9 @@ pub struct AppState {
     can_sign_out: HashSet<String>,
     /// Whether agents in Xcode projects get Xcode's tools.
     xcode_tools: bool,
+    /// Whether Helm tells the human, while it's in the background, when a
+    /// thread finishes or needs approval (see notify.rs).
+    notifications: bool,
 }
 
 impl Global for AppState {}
@@ -104,6 +109,18 @@ impl AppState {
         self.xcode_tools = on;
         if let Some(store) = &self.store {
             store.set_setting(XCODE_TOOLS_KEY, if on { "on" } else { "off" });
+        }
+    }
+
+    pub fn notifications(&self) -> bool {
+        self.notifications
+    }
+
+    /// Turns notifications and the Dock badge on or off.
+    pub fn set_notifications(&mut self, on: bool) {
+        self.notifications = on;
+        if let Some(store) = &self.store {
+            store.set_setting(NOTIFICATIONS_KEY, if on { "on" } else { "off" });
         }
     }
 
@@ -486,10 +503,16 @@ pub fn init(cx: &mut App) {
         refreshed: HashSet::new(),
         can_sign_out: HashSet::new(),
         xcode_tools: true,
+        notifications: true,
     };
     if let Some(store) = &state.store {
         state.xcode_tools = store
             .setting(XCODE_TOOLS_KEY)
+            .ok()
+            .flatten()
+            .is_none_or(|value| value != "off");
+        state.notifications = store
+            .setting(NOTIFICATIONS_KEY)
             .ok()
             .flatten()
             .is_none_or(|value| value != "off");

@@ -45,4 +45,11 @@ dev-tools = ["gpui-kit/test-support"]
 [target.'cfg(target_os = "macos")'.dependencies]
 # For naming the app "Helm" (see `name_app` in main.rs).
 libc = "=0.2.191"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSBundle", "NSString"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
+# The Dock badge and whether Helm is in front (see notify.rs); GPUI already
+# builds these crates.
+objc2 = "0.6"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
+# Asking leave to post notifications ahead of the first one (GPUI posts them).
+objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "UNUserNotificationCenter"] }
+block2 = "0.6"

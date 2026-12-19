@@ -83,7 +83,7 @@ impl ThreadView {
                 |this, _, event: &ThreadModelEvent, cx| match event {
                     ThreadModelEvent::Transcript => this.sync_transcript(cx),
                     ThreadModelEvent::Status => this.sync_working(cx),
-                    ThreadModelEvent::LoginRequested(_) => {}
+                    ThreadModelEvent::LoginRequested(_) | ThreadModelEvent::Attention(_) => {}
                 },
             ),
         ];
