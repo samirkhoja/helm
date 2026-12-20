@@ -14,6 +14,7 @@ mod dev;
 mod files;
 mod harness_settings;
 mod items;
+mod logging;
 mod login_terminal;
 mod secrets;
 mod simulator;
@@ -36,7 +37,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("mcp-bridge") {
         std::process::exit(helm_mcp::bridge::run());
     }
-    init_logging();
+    logging::init();
 
     gpui_kit::application()
         .with_assets(assets::AppAssets)
@@ -134,14 +135,4 @@ fn name_app() {
             std::ptr::null_mut(),
         );
     }
-}
-
-fn init_logging() {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_env("HELM_LOG")
-        .unwrap_or_else(|_| EnvFilter::new("warn,helm_app=info,helm_acp=info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
 }

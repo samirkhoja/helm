@@ -152,6 +152,7 @@ impl Harness {
             args,
             env: vars,
             cwd: cwd.to_path_buf(),
+            stderr_log: None,
         })
     }
 

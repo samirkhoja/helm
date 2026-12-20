@@ -1,13 +1,15 @@
 //! Child-process management for agent harnesses.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+use crate::log_file::{CappedLog, utc_timestamp};
 
 /// How to launch an agent process.
 #[derive(Clone, Debug)]
@@ -19,6 +21,11 @@ pub struct AgentLaunch {
     pub env: Vec<(String, String)>,
     /// Working directory; also the ACP session's `cwd`.
     pub cwd: PathBuf,
+    /// A file to keep the agent's stderr in, each line timestamped, besides
+    /// the recent lines Helm holds in memory. It's capped: past
+    /// [`STDERR_LOG_MAX_BYTES`] it moves to `name.1.log`, replacing the one
+    /// before.
+    pub stderr_log: Option<PathBuf>,
 }
 
 impl AgentLaunch {
@@ -30,6 +37,9 @@ impl AgentLaunch {
 }
 
 const STDERR_TAIL_LINES: usize = 200;
+/// The size at which an agent's stderr log starts over (see
+/// [`AgentLaunch::stderr_log`]).
+pub const STDERR_LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// A running agent process. Dropping it terminates the process group.
 pub(crate) struct AgentProcess {
@@ -68,23 +78,55 @@ impl AgentProcess {
         let stderr_pipe = child.stderr.take().expect("piped stderr");
         let pid = child.id();
 
+        let mut log = launch.stderr_log.as_ref().and_then(|path| {
+            match CappedLog::open(path, STDERR_LOG_MAX_BYTES, 1) {
+                Ok(log) => Some(log),
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "couldn't open the agent's log");
+                    None
+                }
+            }
+        });
+        if let Some(log) = &mut log {
+            let _ = writeln!(
+                log,
+                "--- {} pid {pid} started: {}",
+                utc_timestamp(),
+                launch.display_command()
+            );
+        }
+
         let stderr = Arc::new(Mutex::new(VecDeque::new()));
-        {
+        let reader = {
             let stderr = stderr.clone();
             thread::Builder::new()
                 .name(format!("agent-{pid}-stderr"))
                 .spawn(move || {
-                    for line in BufReader::new(stderr_pipe).lines() {
-                        let Ok(line) = line else { break };
+                    let mut pipe = BufReader::new(stderr_pipe);
+                    let mut bytes = Vec::new();
+                    loop {
+                        bytes.clear();
+                        // Not `lines()`: a line that isn't UTF-8 must not stop
+                        // the reading, or the agent blocks on a full pipe.
+                        match pipe.read_until(b'\n', &mut bytes) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let line = String::from_utf8_lossy(&bytes);
+                        let line = line.trim_end_matches(['\n', '\r']);
                         tracing::debug!(target: "helm_acp::stderr", pid, "{line}");
+                        if let Some(log) = &mut log {
+                            let _ = writeln!(log, "{} {line}", utc_timestamp());
+                        }
                         let mut tail = stderr.lock().unwrap();
                         if tail.len() == STDERR_TAIL_LINES {
                             tail.pop_front();
                         }
-                        tail.push_back(line);
+                        tail.push_back(line.to_string());
                     }
-                })?;
-        }
+                    log
+                })?
+        };
 
         let exited = Arc::new(AtomicBool::new(false));
         let (exit_tx, exit_rx) = async_channel::bounded(1);
@@ -96,6 +138,11 @@ impl AgentProcess {
                     let status = wait(child);
                     exited.store(true, Ordering::SeqCst);
                     let _ = exit_tx.try_send(status);
+                    // The exit goes in the log after the agent's last words.
+                    if let Ok(Some(mut log)) = reader.join() {
+                        let status = status.map_or("status unknown".to_string(), |s| s.to_string());
+                        let _ = writeln!(log, "--- {} pid {pid} ended ({status})", utc_timestamp());
+                    }
                 })?;
         }
 

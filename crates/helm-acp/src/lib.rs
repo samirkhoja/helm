@@ -8,6 +8,7 @@
 
 mod connection;
 mod learn;
+pub mod log_file;
 mod normalize;
 mod process;
 
@@ -18,4 +19,4 @@ pub use connection::{
 };
 pub use learn::{MAX_LEARNED_MODELS, learn_models};
 pub use normalize::normalize_update;
-pub use process::AgentLaunch;
+pub use process::{AgentLaunch, STDERR_LOG_MAX_BYTES};

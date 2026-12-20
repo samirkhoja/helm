@@ -437,6 +437,7 @@ async fn respond_to_prompt(
 ) -> agent_client_protocol::Result<acp::StopReason> {
     if text.contains(helm_testkit::keywords::CRASH) {
         say(connection, "About to crash…")?;
+        eprintln!("fake-acp-agent: crashing on purpose");
         sleep(50).await;
         std::process::exit(3);
     }
