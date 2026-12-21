@@ -26,6 +26,7 @@ use helm_sim::xcode;
 use helm_store::{Store, ThreadRecord, now_ms};
 
 use crate::app_state::{self, AppState};
+use crate::logging;
 use crate::login_terminal::LoginRequest;
 use crate::swarms::{self, Membership};
 
@@ -1010,6 +1011,7 @@ impl ThreadModel {
                 Err(Availability::Ready) => unreachable!("launch errors are never Ready"),
             };
             tracing::info!(
+                thread = %id,
                 harness = %harness.id,
                 command = %launch.display_command(),
                 resume = resume.is_some(),
@@ -1018,7 +1020,8 @@ impl ThreadModel {
             );
             let resuming = resume.is_some();
             // Saved API keys go straight into the agent's environment.
-            let launch = app_state::with_api_keys(launch, &keys);
+            let mut launch = app_state::with_api_keys(launch, &keys);
+            launch.stderr_log = logging::agent_log(id);
             let (handle, outputs, driver) = match helm_acp::start(launch, resume, setup) {
                 Ok(started) => started,
                 Err(error) => {

@@ -124,6 +124,14 @@ Helm keeps its data in `helm.db` under `~/Library/Application Support/helm/`
 on macOS (`~/.config/helm/` on Linux, `%AppData%\helm\` on Windows). Set
 `HELM_DATA_DIR` to use another folder.
 
+Logs are in that folder's `logs/`, which **Help → Reveal Logs in Finder**
+opens: Helm's own in `helm.log`, and each thread's agent's stderr in
+`agents/<thread id>.log`. Both are capped in size, and old ones are deleted.
+Helm doesn't log prompts, replies, API keys or environment values (an agent's
+log holds whatever that agent printed), so they're the thing to attach to a
+bug report. `HELM_LOG` sets what Helm logs, as a `tracing` filter
+(`HELM_LOG=helm=debug`).
+
 ## Requirements
 
 - Rust (installed with [rustup](https://rustup.rs); the toolchain is pinned in `rust-toolchain.toml`)

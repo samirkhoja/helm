@@ -14,6 +14,7 @@ fn launch() -> AgentLaunch {
         args: vec![],
         env: std::env::vars().collect(),
         cwd: std::env::temp_dir(),
+        stderr_log: None,
     }
 }
 
@@ -404,6 +405,51 @@ fn crash_mid_turn_reports_exit() {
         }
     }
     driver.join().unwrap();
+}
+
+#[test]
+fn agent_stderr_is_kept_in_its_log() {
+    let dir = std::env::temp_dir().join(format!("helm-agent-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("agents").join("thread.log");
+    let mut launch = launch();
+    launch.stderr_log = Some(path.clone());
+    let (handle, outputs, driver) =
+        start(launch, None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+
+    handle.prompt(1, "crash now");
+    while let Ok(output) = futures::executor::block_on(outputs.recv()) {
+        if matches!(
+            output,
+            AgentOutput::Exited { .. } | AgentOutput::Failed { .. }
+        ) {
+            break;
+        }
+    }
+    driver.join().unwrap();
+
+    // The exit is written once the agent's stderr has been read to the end.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let log = loop {
+        let log = std::fs::read_to_string(&path).unwrap_or_default();
+        if log.contains(" ended (") || std::time::Instant::now() > deadline {
+            break log;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 3, "{log}");
+    assert!(lines[0].starts_with("--- 20"), "{log}");
+    assert!(lines[0].contains(" started: "), "{log}");
+    assert!(lines[0].contains("fake-acp-agent"), "{log}");
+    assert!(
+        lines[1].ends_with("Z fake-acp-agent: crashing on purpose"),
+        "{log}"
+    );
+    assert!(lines[2].ends_with(" ended (exit status: 3)"), "{log}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn launch_with(env: &[(&str, &str)]) -> AgentLaunch {
