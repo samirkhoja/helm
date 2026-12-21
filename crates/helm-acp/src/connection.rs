@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -28,15 +28,73 @@ use crate::process::{AgentLaunch, AgentProcess};
 #[derive(Clone, Debug)]
 pub enum AgentCommand {
     /// Start a turn. Prompts sent while a turn runs are queued until it ends.
-    Prompt { turn: u32, text: String },
+    /// `files` go with the text as ACP `resource_link` blocks.
+    Prompt {
+        turn: u32,
+        text: String,
+        files: Vec<FileLink>,
+    },
     /// Cancel the running turn, if any.
     Cancel,
-    /// Change a configuration option (model, mode, …). Applied between turns.
-    SetConfig { option_id: String, value: String },
+    /// Change a configuration option (model, mode, …). Applied between turns,
+    /// once checked against what the session offers then: a value it doesn't
+    /// offer isn't sent, and the thread gets a note instead. `shown` is the
+    /// option as the user saw it, if Helm showed it: it finds a renamed option
+    /// and names the choice in that note.
+    SetConfig {
+        option_id: String,
+        value: String,
+        shown: Option<ConfigOption>,
+    },
     /// Sign in with one of the methods from [`AgentOutput::NeedsAuth`].
     Authenticate { method_id: String },
     /// Close the session and stop the agent process.
     Shutdown,
+}
+
+/// A file sent with a prompt, as an ACP `resource_link` the agent can read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLink {
+    /// Where the file is: absolute.
+    pub path: PathBuf,
+    /// Its size in bytes, when known.
+    pub size: Option<u64>,
+}
+
+impl FileLink {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            size: None,
+        }
+    }
+
+    /// The `file://` URI for the path, or `None` when it isn't absolute.
+    pub fn uri(&self) -> Option<String> {
+        file_uri(&self.path)
+    }
+}
+
+fn file_uri(path: &Path) -> Option<String> {
+    url::Url::from_file_path(path).ok().map(String::from)
+}
+
+/// The content of a prompt: the text, then a link to each file.
+fn prompt_blocks(text: String, files: &[FileLink]) -> Vec<acp::ContentBlock> {
+    let mut blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
+    blocks.extend(files.iter().filter_map(|file| {
+        let uri = file.uri()?;
+        let name = file
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.path.display().to_string());
+        let size = file.size.and_then(|size| i64::try_from(size).ok());
+        Some(acp::ContentBlock::ResourceLink(
+            acp::ResourceLink::new(name, uri).size(size),
+        ))
+    }));
+    blocks
 }
 
 #[derive(Clone, Debug, Default)]
@@ -291,9 +349,20 @@ impl AgentHandle {
     }
 
     pub fn prompt(&self, turn: u32, text: impl Into<String>) -> bool {
+        self.prompt_with_files(turn, text, Vec::new())
+    }
+
+    /// Sends `text` with a link to each of `files`.
+    pub fn prompt_with_files(
+        &self,
+        turn: u32,
+        text: impl Into<String>,
+        files: Vec<FileLink>,
+    ) -> bool {
         self.send(AgentCommand::Prompt {
             turn,
             text: text.into(),
+            files,
         })
     }
 
@@ -378,26 +447,25 @@ pub fn start(
     let (command_tx, command_rx) = async_channel::unbounded();
     let (output_tx, output_rx) = async_channel::unbounded();
     let cwd = launch.cwd.clone();
-    // Set while `session/load` replays history Helm already has.
-    let replaying = Arc::new(AtomicBool::new(false));
+    let shared = Shared::default();
 
-    let driver =
-        async move {
-            let transport = ByteStreams::new(Unblock::new(pipes.stdin), Unblock::new(pipes.stdout));
-            let permission_ids = Arc::new(AtomicU64::new(1));
+    let driver = async move {
+        let transport = ByteStreams::new(Unblock::new(pipes.stdin), Unblock::new(pipes.stdout));
+        let permission_ids = Arc::new(AtomicU64::new(1));
 
-            let result = Client
+        let result = Client
             .v1()
             .name(CLIENT_NAME)
             .on_receive_notification(
                 {
                     let output = output_tx.clone();
-                    let replaying = replaying.clone();
+                    let shared = shared.clone();
                     async move |notification: acp::SessionNotification, _cx| {
-                        if replaying.load(Ordering::SeqCst) {
+                        if shared.replaying.load(Ordering::SeqCst) {
                             return Ok(());
                         }
                         let events = normalize_update(notification.update);
+                        shared.offered.follow(&events);
                         if !events.is_empty() {
                             let _ = output.try_send(AgentOutput::Events(events));
                         }
@@ -457,26 +525,26 @@ pub fn start(
             .connect_with(transport, {
                 let output = output_tx.clone();
                 move |connection: ConnectionTo<Agent>| {
-                    run_session(connection, cwd, resume, setup, replaying, command_rx, output)
+                    run_session(connection, cwd, resume, setup, shared, command_rx, output)
                 }
             })
             .await;
 
-            process.terminate();
-            let status = process.wait().await;
-            let stderr_tail = process.stderr_tail(40);
-            let message = match result {
-                Ok(()) => AgentOutput::Exited {
-                    code: status.and_then(|status| status.code()),
-                    stderr_tail,
-                },
-                Err(error) => AgentOutput::Failed {
-                    message: error.to_string(),
-                    stderr_tail,
-                },
-            };
-            let _ = output_tx.send(message).await;
+        process.terminate();
+        let status = process.wait().await;
+        let stderr_tail = process.stderr_tail(40);
+        let message = match result {
+            Ok(()) => AgentOutput::Exited {
+                code: status.and_then(|status| status.code()),
+                stderr_tail,
+            },
+            Err(error) => AgentOutput::Failed {
+                message: error.to_string(),
+                stderr_tail,
+            },
         };
+        let _ = output_tx.send(message).await;
+    };
 
     Ok((
         AgentHandle {
@@ -497,7 +565,7 @@ async fn run_session(
     cwd: PathBuf,
     resume: Option<String>,
     setup: SessionSetup,
-    replaying: Arc<AtomicBool>,
+    shared: Shared,
     commands: Receiver<AgentCommand>,
     output: Sender<AgentOutput>,
 ) -> Result<(), agent_client_protocol::Error> {
@@ -555,7 +623,7 @@ async fn run_session(
                         servers: &servers,
                         system_prompt: &system_prompt,
                     },
-                    &replaying,
+                    &shared.replaying,
                 )
                 .await
             }
@@ -637,6 +705,7 @@ async fn run_session(
     {
         config.push(legacy_modes(modes));
     }
+    shared.offered.set(config.clone());
     let _ = output.try_send(AgentOutput::Ready(SessionReady {
         session_id: session_id.0.to_string(),
         agent,
@@ -659,11 +728,9 @@ async fn run_session(
             },
         };
         match command {
-            AgentCommand::Prompt { turn, text } => {
-                let request = acp::PromptRequest::new(
-                    session_id.clone(),
-                    vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
-                );
+            AgentCommand::Prompt { turn, text, files } => {
+                let request =
+                    acp::PromptRequest::new(session_id.clone(), prompt_blocks(text, &files));
                 let prompt = connection.send_request(request).block_task().fuse();
                 futures::pin_mut!(prompt);
                 let result = loop {
@@ -745,45 +812,157 @@ async fn run_session(
                     }
                 }
             }
-            AgentCommand::SetConfig { option_id, value } => {
-                let events = if option_id == LEGACY_MODE_OPTION_ID {
-                    connection
-                        .send_request(acp::SetSessionModeRequest::new(
-                            session_id.clone(),
-                            value.clone(),
-                        ))
-                        .block_task()
-                        .await
-                        .map(|_| {
-                            vec![ThreadEvent::ConfigValueChanged {
-                                option_id: option_id.clone(),
-                                value: value.clone(),
-                            }]
-                        })
-                } else {
-                    connection
-                        .send_request(acp::SetSessionConfigOptionRequest::new(
-                            session_id.clone(),
-                            option_id.clone(),
-                            value.as_str(),
-                        ))
-                        .block_task()
-                        .await
-                        .map(|response| {
-                            vec![ThreadEvent::ConfigOptions {
-                                options: config_options(response.config_options),
-                            }]
-                        })
-                };
-                let events = events.unwrap_or_else(|error| {
-                    vec![ThreadEvent::Notice {
-                        severity: helm_core::NoticeSeverity::Warning,
-                        text: format!("Could not change {option_id}: {}", error.message),
-                    }]
-                });
+            AgentCommand::SetConfig {
+                option_id,
+                value,
+                shown,
+            } => {
+                let events = set_config(
+                    &connection,
+                    &session_id,
+                    &shared.offered,
+                    &option_id,
+                    &value,
+                    shown.as_ref(),
+                )
+                .await;
                 let _ = output.try_send(AgentOutput::Events(events));
             }
             AgentCommand::Shutdown => return Ok(()),
+        }
+    }
+}
+
+/// Chooses `value` for `option_id`, if the session offers it, and says how
+/// that went: the agent's settings as they are now, and a note when the
+/// choice wasn't made.
+async fn set_config(
+    connection: &ConnectionTo<Agent>,
+    session_id: &acp::SessionId,
+    offered: &Offered,
+    option_id: &str,
+    value: &str,
+    shown: Option<&ConfigOption>,
+) -> Vec<ThreadEvent> {
+    let warning = |text: String| ThreadEvent::Notice {
+        severity: helm_core::NoticeSeverity::Warning,
+        text,
+    };
+    let now = offered.get();
+    let option_id = match helm_core::check_choice(&now, option_id, value, shown) {
+        Ok(option) => option.id.clone(),
+        Err(note) => {
+            tracing::info!(option_id, value, "the agent doesn't offer that; not sent");
+            // Puts back what the agent has, in place of the choice shown.
+            let mut events = Vec::new();
+            if !now.is_empty() {
+                events.push(ThreadEvent::ConfigOptions { options: now });
+            }
+            events.push(warning(note));
+            return events;
+        }
+    };
+    if option_id == LEGACY_MODE_OPTION_ID {
+        return match connection
+            .send_request(acp::SetSessionModeRequest::new(
+                session_id.clone(),
+                value.to_string(),
+            ))
+            .block_task()
+            .await
+        {
+            Ok(_) => {
+                let event = ThreadEvent::ConfigValueChanged {
+                    option_id,
+                    value: value.to_string(),
+                };
+                offered.follow(std::slice::from_ref(&event));
+                vec![event]
+            }
+            Err(error) => vec![warning(format!(
+                "Could not change the mode: {}",
+                error.message
+            ))],
+        };
+    }
+    match connection
+        .send_request(acp::SetSessionConfigOptionRequest::new(
+            session_id.clone(),
+            option_id.clone(),
+            value,
+        ))
+        .block_task()
+        .await
+    {
+        Ok(response) => {
+            let options = config_options(response.config_options);
+            let ignored = helm_core::check_applied(&options, &option_id, value, shown);
+            offered.set(options.clone());
+            let mut events = vec![ThreadEvent::ConfigOptions { options }];
+            events.extend(ignored.map(warning));
+            events
+        }
+        Err(error) => {
+            let name = now
+                .iter()
+                .find(|option| option.id == option_id)
+                .map_or(option_id.as_str(), |option| option.name.as_str());
+            vec![warning(format!(
+                "Could not change {name}: {}",
+                error.message
+            ))]
+        }
+    }
+}
+
+/// What a connection's notification handler and its command loop share.
+#[derive(Clone, Default)]
+struct Shared {
+    /// Set while `session/load` replays history Helm already has.
+    replaying: Arc<AtomicBool>,
+    /// What the session offers now: choices are checked against it.
+    offered: Offered,
+}
+
+/// What an agent's session offers as settings now, as it last said.
+#[derive(Clone, Default)]
+struct Offered(Arc<std::sync::Mutex<Vec<ConfigOption>>>);
+
+impl Offered {
+    fn get(&self) -> Vec<ConfigOption> {
+        self.0
+            .lock()
+            .map(|options| options.clone())
+            .unwrap_or_default()
+    }
+
+    fn set(&self, options: Vec<ConfigOption>) {
+        if let Ok(mut now) = self.0.lock() {
+            *now = options;
+        }
+    }
+
+    /// Keeps up with the agent's own changes to its settings.
+    fn follow(&self, events: &[ThreadEvent]) {
+        let Ok(mut now) = self.0.lock() else {
+            return;
+        };
+        let mut transcript = helm_core::Transcript::new();
+        let mut changed = false;
+        for event in events {
+            if matches!(
+                event,
+                ThreadEvent::ConfigOptions { .. } | ThreadEvent::ConfigValueChanged { .. }
+            ) {
+                if !changed {
+                    transcript.config = std::mem::take(&mut *now);
+                    changed = true;
+                }
+                transcript.apply(event);
+            }
+        }
+        if changed {
+            *now = transcript.config;
         }
     }
 }
@@ -896,7 +1075,43 @@ async fn wait_for_sign_in(
 
 #[cfg(test)]
 mod tests {
-    use super::provider_variable;
+    use super::{FileLink, acp, prompt_blocks, provider_variable};
+
+    #[test]
+    fn a_prompt_is_its_text_then_a_link_per_file() {
+        let blocks = prompt_blocks(
+            "look at @src/main.rs".into(),
+            &[
+                FileLink {
+                    path: "/work/my project/src/main.rs".into(),
+                    size: Some(120),
+                },
+                FileLink::new("/work/notes.md"),
+            ],
+        );
+        assert_eq!(blocks.len(), 3);
+        let acp::ContentBlock::Text(text) = &blocks[0] else {
+            panic!("text first: {blocks:?}");
+        };
+        assert_eq!(text.text, "look at @src/main.rs");
+        let acp::ContentBlock::ResourceLink(link) = &blocks[1] else {
+            panic!("then a link: {blocks:?}");
+        };
+        assert_eq!(link.name, "main.rs");
+        assert_eq!(link.uri, "file:///work/my%20project/src/main.rs");
+        assert_eq!(link.size, Some(120));
+        let acp::ContentBlock::ResourceLink(link) = &blocks[2] else {
+            panic!("a link per file: {blocks:?}");
+        };
+        assert_eq!(link.uri, "file:///work/notes.md");
+        assert_eq!(link.size, None);
+    }
+
+    #[test]
+    fn relative_paths_are_not_linked() {
+        let blocks = prompt_blocks("hi".into(), &[FileLink::new("src/main.rs")]);
+        assert_eq!(blocks.len(), 1);
+    }
 
     #[test]
     fn providers_map_to_their_usual_variables() {

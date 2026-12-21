@@ -18,7 +18,7 @@ JavaScript or HTML. The Go/Wails/React app it replaces is tagged
 
 ## Status
 
-Pre-release (`0.2.2`), under active development.
+Pre-release (`0.2.3`), under active development.
 
 | Phase | Scope | State |
 |---|---|---|
@@ -124,6 +124,14 @@ Helm keeps its data in `helm.db` under `~/Library/Application Support/helm/`
 on macOS (`~/.config/helm/` on Linux, `%AppData%\helm\` on Windows). Set
 `HELM_DATA_DIR` to use another folder.
 
+Logs are in that folder's `logs/`, which **Help → Reveal Logs in Finder**
+opens: Helm's own in `helm.log`, and each thread's agent's stderr in
+`agents/<thread id>.log`. Both are capped in size, and old ones are deleted.
+Helm doesn't log prompts, replies, API keys or environment values (an agent's
+log holds whatever that agent printed), so they're the thing to attach to a
+bug report. `HELM_LOG` sets what Helm logs, as a `tracing` filter
+(`HELM_LOG=helm=debug`).
+
 ## Requirements
 
 - Rust (installed with [rustup](https://rustup.rs); the toolchain is pinned in `rust-toolchain.toml`)
@@ -223,7 +231,12 @@ state shows in the sidebar: each thread has its agent's lettered tile, with a
 dot while it runs (blue), needs you (amber), finished unread (clay) or failed
 (red). Permission requests from all threads, sign-ins and merge approvals
 collect in the **Waiting on you** tab, which the item at the top of the sidebar
-opens and counts. Pick the
+opens and counts. While Helm is in the background, a notification tells you
+when a thread finishes, fails or asks for approval (in a swarm: the lead, and
+any agent's approvals; a burst becomes one notification), clicking it opens
+the thread, and the Dock icon counts the threads waiting on an approval.
+**Agents and settings → Notifications** turns both off. Notifications need the
+app bundle; run with `cargo run`, only the Dock count shows. Pick the
 agent from the tile in the composer. You can switch agents in the middle of a
 thread too (when it isn't mid-turn): the new agent gets a summary of the
 conversation and the plan with your next message, is told the folder already

@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::{
-    ConfigKind, ConfigOption, NoticeSeverity, PermissionOutcome, PermissionRequest, PlanEntry,
-    SlashCommand, StopReason, ThreadEvent, ToolCall, ToolKind, ToolStatus, TurnOrigin, TurnUsage,
-    Usage,
+    ConfigCategory, ConfigKind, ConfigOption, NoticeSeverity, PermissionOutcome, PermissionRequest,
+    PlanEntry, SlashCommand, StopReason, ThreadEvent, ToolCall, ToolKind, ToolStatus, TurnOrigin,
+    TurnUsage, Usage,
 };
 
 /// One renderable entry in a thread.
@@ -21,10 +21,12 @@ pub enum Item {
         message_id: Option<String>,
         text: String,
     },
+    /// A stretch of thinking, whole: an agent that numbers its steps of
+    /// reasoning sends several messages in a row for one.
     Thought {
         message_id: Option<String>,
         text: String,
-        /// The agent moved on (reply, tool call, or end of turn).
+        /// The agent moved on: something came after it.
         done: bool,
     },
     Tool(ToolCall),
@@ -163,7 +165,6 @@ impl Transcript {
         match event {
             ThreadEvent::UserPrompt { turn, text, origin } => {
                 self.open_turn = Some(*turn);
-                self.close_thoughts();
                 self.push(Item::User {
                     turn: *turn,
                     text: text.clone(),
@@ -188,7 +189,6 @@ impl Transcript {
                     }
                     return Change::Updated { index };
                 }
-                self.close_thoughts();
                 self.push(Item::Agent {
                     message_id: message_id.clone(),
                     text: text.clone(),
@@ -198,10 +198,14 @@ impl Transcript {
                 if let Some(Item::Thought {
                     message_id: last_id,
                     text: existing,
-                    done: false,
+                    ..
                 }) = self.items.last_mut()
-                    && same_message(last_id, message_id)
                 {
+                    // The next step of the same thinking: a new paragraph.
+                    if !same_message(last_id, message_id) {
+                        existing.push_str("\n\n");
+                        last_id.clone_from(message_id);
+                    }
                     existing.push_str(text);
                     return self.updated_last();
                 }
@@ -216,7 +220,6 @@ impl Transcript {
                     self.items[index] = Item::Tool(call.clone());
                     return Change::Updated { index };
                 }
-                self.close_thoughts();
                 let change = self.push(Item::Tool(call.clone()));
                 self.tool_index
                     .insert(call.id.clone(), self.items.len() - 1);
@@ -229,7 +232,6 @@ impl Transcript {
                     }
                     return Change::Updated { index };
                 }
-                self.close_thoughts();
                 let change = self.push(Item::Tool(ToolCall::from_patch(patch)));
                 self.tool_index
                     .insert(patch.id.clone(), self.items.len() - 1);
@@ -265,7 +267,6 @@ impl Transcript {
                 error,
             } => {
                 self.open_turn = None;
-                self.close_thoughts();
                 self.cancel_open_permissions();
                 if *stop_reason == StopReason::Cancelled {
                     self.cancel_running_tools();
@@ -324,10 +325,15 @@ impl Transcript {
                 Change::Meta
             }
             ThreadEvent::ConfigValueChanged { option_id, value } => {
+                // An agent that switches modes itself (leaving Plan mode, say)
+                // reports it as a legacy mode change, even when its mode is
+                // one of its settings.
+                let legacy = option_id == crate::LEGACY_MODE_OPTION_ID
+                    && !self.config.iter().any(|option| &option.id == option_id);
                 for option in &mut self.config {
-                    if &option.id == option_id
-                        && let ConfigKind::Select { current, .. } = &mut option.kind
-                    {
+                    let matches = &option.id == option_id
+                        || (legacy && option.category == Some(ConfigCategory::Mode));
+                    if matches && let ConfigKind::Select { current, .. } = &mut option.kind {
                         *current = value.clone();
                     }
                 }
@@ -346,7 +352,7 @@ impl Transcript {
         }
     }
 
-    /// Every group of tool calls (see [`Self::tool_group`]), in order.
+    /// Every group of steps (see [`Self::tool_group`]), in order.
     pub fn tool_groups(&self) -> Vec<Range<usize>> {
         let mut groups = Vec::new();
         let mut index = 0;
@@ -362,11 +368,17 @@ impl Transcript {
         groups
     }
 
-    /// The run of tool calls `index` is in, when it's two or more calls in
-    /// a row that look around (read, search, run commands…) and so show as
-    /// one group. Calls that change files stand alone, with their diffs.
+    /// The run of steps `index` is in, when they show as one group: tool
+    /// calls that look around (read, search, run commands…) and the thinking
+    /// before, between and after them. It takes two calls, or a call with
+    /// thinking on both sides. Calls that change files stand alone, with
+    /// their diffs, and so does what the agent is thinking now.
     pub fn tool_group(&self, index: usize) -> Option<Range<usize>> {
-        let grouped = |index: usize| matches!(self.items.get(index), Some(Item::Tool(call)) if groups_with_others(call));
+        let grouped = |index: usize| match self.items.get(index) {
+            Some(Item::Tool(call)) => groups_with_others(call),
+            Some(Item::Thought { done, .. }) => *done,
+            _ => false,
+        };
         if !grouped(index) {
             return None;
         }
@@ -378,7 +390,13 @@ impl Transcript {
         while grouped(end) {
             end += 1;
         }
-        (end - start >= 2).then_some(start..end)
+        // Thoughts are never next to each other, so any three steps have a
+        // call among them, and two steps may be a thought and a call.
+        let calls = self.items[start..end]
+            .iter()
+            .filter(|item| matches!(item, Item::Tool(_)))
+            .count();
+        (calls >= 2 || end - start >= 3).then_some(start..end)
     }
 
     /// The reply a message chunk carries on, if any: the last item when
@@ -409,7 +427,12 @@ impl Transcript {
         None
     }
 
+    /// Adds an item. Whatever it is, the agent is done with the thought
+    /// before it.
     fn push(&mut self, item: Item) -> Change {
+        if let Some(Item::Thought { done, .. }) = self.items.last_mut() {
+            *done = true;
+        }
         self.items.push(item);
         Change::Inserted {
             index: self.items.len() - 1,
@@ -419,18 +442,6 @@ impl Transcript {
     fn updated_last(&self) -> Change {
         Change::Updated {
             index: self.items.len() - 1,
-        }
-    }
-
-    /// Marks trailing open thoughts as done. Thoughts are only ever open at
-    /// the tail, so this stops at the first non-thought item.
-    fn close_thoughts(&mut self) {
-        for item in self.items.iter_mut().rev() {
-            match item {
-                Item::Thought { done, .. } if !*done => *done = true,
-                Item::Thought { .. } => {}
-                _ => break,
-            }
         }
     }
 
@@ -570,6 +581,88 @@ mod tests {
         );
         // A new thought after a reply is a new item.
         assert_eq!(t.apply(&thought("more")), Change::Inserted { index: 2 });
+    }
+
+    fn thought_step(id: &str, text: &str) -> ThreadEvent {
+        ThreadEvent::ThoughtChunk {
+            message_id: Some(id.into()),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn thinking_in_numbered_steps_is_one_thought() {
+        // Antigravity numbers each step of its reasoning, with usage
+        // reports in between.
+        let mut t = Transcript::new();
+        t.apply(&prompt(1, "go"));
+        t.apply(&thought_step("45", "First "));
+        t.apply(&thought_step("45", "this.\n"));
+        t.apply(&ThreadEvent::Usage(Usage::default()));
+        assert_eq!(
+            t.apply(&thought_step("47", "Then that.")),
+            Change::Updated { index: 1 }
+        );
+        t.apply(&thought_step("47", " And more."));
+        assert_eq!(
+            t.item(1),
+            Some(&Item::Thought {
+                message_id: Some("47".into()),
+                text: "First this.\n\n\nThen that. And more.".into(),
+                done: false
+            })
+        );
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn a_thought_ends_with_whatever_comes_next() {
+        for next in [
+            permission(1),
+            read("a"),
+            agent("ok"),
+            ThreadEvent::Notice {
+                severity: NoticeSeverity::Info,
+                text: "note".into(),
+            },
+        ] {
+            let mut t = Transcript::new();
+            t.apply(&thought("hmm"));
+            t.apply(&next);
+            assert!(
+                matches!(t.item(0), Some(Item::Thought { done: true, .. })),
+                "{next:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_between_tool_calls_joins_their_group() {
+        let mut t = Transcript::new();
+        t.apply(&prompt(1, "go"));
+        t.apply(&thought("where to look"));
+        assert_eq!(t.tool_group(1), None, "thinking now");
+        t.apply(&read("a"));
+        assert_eq!(t.tool_group(1), None, "one thought, one call");
+        // What it's thinking now stays out until it's done.
+        t.apply(&thought("hmm"));
+        assert_eq!(t.tool_groups(), vec![]);
+        t.apply(&read("b"));
+        assert_eq!(t.tool_groups(), vec![1..5]);
+        t.apply(&thought("that's it"));
+        assert_eq!(t.tool_groups(), vec![1..5]);
+        t.apply(&agent("Found it."));
+        assert_eq!(t.tool_groups(), vec![1..6]);
+        // A call with thinking on both sides is a group too, and thinking
+        // with no calls isn't.
+        t.apply(&thought("one more"));
+        t.apply(&read("c"));
+        t.apply(&thought("right"));
+        t.apply(&agent("Also this."));
+        assert_eq!(t.tool_groups(), vec![1..6, 7..10]);
+        t.apply(&thought("done?"));
+        t.apply(&agent("Yes."));
+        assert_eq!(t.tool_group(11), None);
     }
 
     #[test]
@@ -906,5 +999,37 @@ mod tests {
         let json = serde_json::to_string(&events).unwrap();
         let back: Vec<ThreadEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(events, back);
+    }
+
+    #[test]
+    fn a_mode_the_agent_switches_to_itself_shows() {
+        let mode = ConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            description: None,
+            category: Some(ConfigCategory::Mode),
+            kind: ConfigKind::Select {
+                current: "plan".into(),
+                choices: ["default", "plan"]
+                    .into_iter()
+                    .map(|value| crate::ConfigChoice {
+                        value: value.into(),
+                        name: value.into(),
+                        description: None,
+                        group: None,
+                    })
+                    .collect(),
+            },
+        };
+        let mut t = Transcript::new();
+        t.apply(&ThreadEvent::ConfigOptions {
+            options: vec![mode],
+        });
+        // Leaving Plan mode, reported the legacy way.
+        t.apply(&ThreadEvent::ConfigValueChanged {
+            option_id: crate::LEGACY_MODE_OPTION_ID.into(),
+            value: "default".into(),
+        });
+        assert_eq!(t.config[0].current_value(), Some("default"));
     }
 }

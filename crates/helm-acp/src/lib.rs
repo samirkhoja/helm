@@ -8,14 +8,15 @@
 
 mod connection;
 mod learn;
+pub mod log_file;
 mod normalize;
 mod process;
 
 pub use connection::{
-    AgentCommand, AgentHandle, AgentInfo, AgentOutput, AuthChoice, McpServerSpec,
+    AgentCommand, AgentHandle, AgentInfo, AgentOutput, AuthChoice, FileLink, McpServerSpec,
     PendingPermission, SessionOrigin, SessionReady, SessionSetup, SignOut, provider_variable,
     sign_out, start,
 };
 pub use learn::{MAX_LEARNED_MODELS, learn_models};
 pub use normalize::normalize_update;
-pub use process::AgentLaunch;
+pub use process::{AgentLaunch, STDERR_LOG_MAX_BYTES};

@@ -33,6 +33,15 @@ macro_rules! ulid_id {
                 write!(f, "{}({})", stringify!($name), self.0)
             }
         }
+
+        /// Reads the id back from its `Display` form.
+        impl std::str::FromStr for $name {
+            type Err = ulid::DecodeError;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                Ulid::from_string(text).map(Self)
+            }
+        }
     };
 }
 
@@ -48,3 +57,15 @@ ulid_id!(
     /// Identifies a swarm: several agent threads working toward one goal.
     SwarmId
 );
+
+#[cfg(test)]
+mod tests {
+    use super::ThreadId;
+
+    #[test]
+    fn an_id_reads_back_from_its_text() {
+        let id = ThreadId::new();
+        assert_eq!(id.to_string().parse::<ThreadId>().ok(), Some(id));
+        assert!("not an id".parse::<ThreadId>().is_err());
+    }
+}

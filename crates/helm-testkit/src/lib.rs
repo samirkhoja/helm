@@ -6,6 +6,8 @@
 //! - `plain`: reply with a streamed echo and end the turn.
 //! - `slow`: stream slowly until cancelled (answers `cancelled`).
 //! - `crash`: exit the process mid-turn.
+//! - `think it over`: think in several numbered steps, some in a row and some
+//!   between tool calls, then reply.
 //! - `show setup`: say which MCP servers and system prompt the session got.
 //! - `Start the swarm` (a swarm kickoff): plan three tasks on the board through
 //!   Helm's MCP tools, do the first one, and tell everyone. A lead's kickoff
@@ -19,6 +21,9 @@
 //! - anything else: think, publish a plan, propose a file edit, ask for
 //!   permission, and report whether the edit was applied.
 //!
+//! Before any of these it says `Linked <name> <<uri>>` for each file the
+//! prompt links to (an ACP `resource_link`).
+//!
 //! Environment switches: `FAKE_ACP_SKIP_TESTS=1` (peers don't ask to run
 //! tests), `FAKE_ACP_AUTH=1` (sign-in required; also `key` for an API key in
 //! `OPENAI_API_KEY`, or `file:<path>` for "signed in once the file exists"),
@@ -27,11 +32,13 @@
 //! removes a `file:` sign-in), `FAKE_ACP_WRITE=1` (swarm tasks write a file
 //! in the session's folder), `FAKE_ACP_LINGER=<ms>` (a worker's turn goes on
 //! that long after it completes its task), `FAKE_ACP_OPTIONS=full` (also offer
-//! effort, mode and fast-mode settings; the smart model adds a Max effort) and
+//! effort, mode and fast-mode settings; the smart model adds a Max effort,
+//! and the fast one quietly stays out of Plan mode) and
 //! `FAKE_ACP_WORKER_MODEL=<model>` and
 //! `FAKE_ACP_WORKER_REASONING=<level>` (a lead lists the harnesses and starts
 //! its last worker on them, or without them if Helm refuses) and
-//! `FAKE_ACP_SLOW_START=<ms>` (a new session takes that long to open).
+//! `FAKE_ACP_SLOW_START=<ms>` (a new session takes that long to open) and
+//! `FAKE_ACP_COMMANDS=1` (a new session offers a few slash commands).
 //!
 //! The `test-mcp-bridge` binary is `helm mcp-bridge` without the app, for tests.
 
@@ -40,6 +47,9 @@ pub mod keywords {
     pub const PLAIN: &str = "plain";
     /// A reply streamed while subagents read files, as Antigravity does.
     pub const REVIEW: &str = "review it";
+    /// Thinking in numbered steps, in a row and between tool calls, as
+    /// Antigravity does.
+    pub const THINK: &str = "think it over";
     pub const SLOW: &str = "slow";
     pub const CRASH: &str = "crash";
     pub const SETUP: &str = "show setup";

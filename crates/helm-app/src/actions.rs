@@ -20,6 +20,7 @@ actions!(
         NewSwarm,
         OpenSettings,
         About,
+        RevealLogs,
     ]
 );
 
@@ -36,6 +37,11 @@ macro_rules! primary {
         concat!("ctrl-", $keys)
     };
 }
+
+#[cfg(target_os = "macos")]
+const REVEAL_LOGS: &str = "Reveal Logs in Finder";
+#[cfg(not(target_os = "macos"))]
+const REVEAL_LOGS: &str = "Show Logs Folder";
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -59,6 +65,7 @@ pub fn init(cx: &mut App) {
 
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &About, cx| crate::about::open(cx));
+    cx.on_action(|_: &RevealLogs, cx| crate::logging::reveal(cx));
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
             cx.quit();
@@ -108,6 +115,11 @@ pub fn init(cx: &mut App) {
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Rail", ToggleRail),
             ],
+            disabled: false,
+        },
+        Menu {
+            name: "Help".into(),
+            items: vec![MenuItem::action(REVEAL_LOGS, RevealLogs)],
             disabled: false,
         },
     ]);

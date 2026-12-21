@@ -210,7 +210,7 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |request: acp::NewSessionRequest, responder, _cx| {
+            async move |request: acp::NewSessionRequest, responder, cx| {
                 if !SIGNED_IN.load(Ordering::SeqCst) {
                     return responder
                         .respond_with_error(agent_client_protocol::Error::auth_required());
@@ -230,7 +230,29 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                 );
                 responder.respond(
                     acp::NewSessionResponse::new(SESSION_ID).config_options(options("fast")),
-                )
+                )?;
+                // FAKE_ACP_COMMANDS=1: offer slash commands once the session
+                // is open, as Claude Code does.
+                if std::env::var("FAKE_ACP_COMMANDS").is_ok_and(|value| value == "1") {
+                    update(
+                        &cx,
+                        acp::SessionUpdate::AvailableCommandsUpdate(
+                            acp::AvailableCommandsUpdate::new(vec![
+                                acp::AvailableCommand::new(
+                                    "review",
+                                    "Review the changes on this branch",
+                                ),
+                                acp::AvailableCommand::new("compact", "Summarize the conversation"),
+                                acp::AvailableCommand::new("init", "Write an AGENTS.md file"),
+                                acp::AvailableCommand::new(
+                                    "pr-comments",
+                                    "Read a pull request's comments",
+                                ),
+                            ]),
+                        ),
+                    )?;
+                }
+                Ok(())
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -245,7 +267,12 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                     value
                 } else {
                     let mut settings = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
-                    settings.insert(id, value);
+                    // The fast model lists Plan mode but stays put, the way
+                    // Claude Code lists Auto mode with Haiku 4.5.
+                    let fast = settings.get("model").is_none_or(|model| model == "fast");
+                    if !(fast && id == "mode" && value == "plan") {
+                        settings.insert(id, value);
+                    }
                     settings
                         .get("model")
                         .cloned()
@@ -295,9 +322,23 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
+                    let links: Vec<String> = request
+                        .prompt
+                        .iter()
+                        .filter_map(|block| match block {
+                            acp::ContentBlock::ResourceLink(link) => {
+                                Some(format!("{} <{}>", link.name, link.uri))
+                            }
+                            _ => None,
+                        })
+                        .collect();
                     let cancelled = cancelled.clone();
                     let connection = cx.clone();
                     cx.spawn(async move {
+                        // Files the prompt links to, before the reply.
+                        for link in &links {
+                            say(&connection, &format!("Linked {link}\n"))?;
+                        }
                         let stop = respond_to_prompt(&connection, &text, &cancelled).await?;
                         // Context and token usage, like real agents report them.
                         let used = 18_000 + 700 * text.len() as u64;
@@ -322,7 +363,8 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
 
 /// `FAKE_ACP_OPTIONS=full`: also offer effort, mode and fast-mode settings,
 /// like Claude Code does. Their values live here for the session. The smart
-/// model thinks harder: it adds a Max effort, which the fast one lacks.
+/// model thinks harder: it adds a Max effort, which the fast one lacks. The
+/// fast one lists Plan mode but doesn't switch to it.
 fn extra_options(model: &str) -> Vec<acp::SessionConfigOption> {
     if std::env::var("FAKE_ACP_OPTIONS").as_deref() != Ok("full") {
         return Vec::new();
@@ -437,6 +479,7 @@ async fn respond_to_prompt(
 ) -> agent_client_protocol::Result<acp::StopReason> {
     if text.contains(helm_testkit::keywords::CRASH) {
         say(connection, "About to crash…")?;
+        eprintln!("fake-acp-agent: crashing on purpose");
         sleep(50).await;
         std::process::exit(3);
     }
@@ -502,6 +545,10 @@ async fn respond_to_prompt(
 
     if text.contains(helm_testkit::keywords::REVIEW) {
         return review(connection).await;
+    }
+
+    if text.contains(helm_testkit::keywords::THINK) {
+        return think_it_over(connection).await;
     }
 
     if text.contains(helm_testkit::keywords::PLAIN) {
@@ -701,6 +748,60 @@ async fn review(
         ),
     )?;
     say(connection, "All passes are done. Nothing blocks a release.")?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// Thinks in numbered steps, each with an id of its own: three in a row,
+/// then one before every tool call, then a reply.
+async fn think_it_over(
+    connection: &ConnectionTo<Client>,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let step = |number: usize, text: &str| {
+        let chunk = acp::ContentChunk::new(format!("{text}\n").into())
+            .message_id(acp::MessageId::new(format!("step-{number}")));
+        update(connection, acp::SessionUpdate::AgentThoughtChunk(chunk))
+    };
+    for (number, text) in [
+        "**Reading the request**\n\nThey want to know how settings are stored.",
+        "**Finding the code**\n\nThe store is the likely place to look first.",
+        "**Planning**\n\nI'll read the store, then whatever calls it.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        step(number, text)?;
+        sleep(500).await;
+    }
+    let calls = [
+        ("Read store.rs", acp::ToolKind::Read, Some("src/store.rs")),
+        ("rg -n settings src", acp::ToolKind::Execute, None),
+        ("Read main.rs", acp::ToolKind::Read, Some("src/main.rs")),
+    ];
+    for (index, (title, kind, path)) in calls.into_iter().enumerate() {
+        let id = format!("think-{index}");
+        let mut call = acp::ToolCall::new(id.clone(), title)
+            .kind(kind)
+            .status(acp::ToolCallStatus::InProgress);
+        if let Some(path) = path {
+            call = call.locations(vec![acp::ToolCallLocation::new(PathBuf::from(path))]);
+        }
+        update(connection, acp::SessionUpdate::ToolCall(call))?;
+        sleep(500).await;
+        update(
+            connection,
+            acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                id,
+                acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Completed),
+            )),
+        )?;
+        step(
+            index + 3,
+            "**Weighing what that showed**\n\nOne more place to check.",
+        )?;
+        sleep(500).await;
+    }
+    say(connection, "Settings live in one table, keyed by name.")?;
+    sleep(500).await;
     Ok(acp::StopReason::EndTurn)
 }
 

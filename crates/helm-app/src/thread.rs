@@ -26,7 +26,10 @@ use helm_sim::xcode;
 use helm_store::{Store, ThreadRecord, now_ms};
 
 use crate::app_state::{self, AppState};
+use crate::completions;
+use crate::logging;
 use crate::login_terminal::LoginRequest;
+use crate::notify::Moment;
 use crate::swarms::{self, Membership};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +82,9 @@ pub enum ThreadModelEvent {
     Status,
     /// Open the sign-in terminal for this thread's agent.
     LoginRequested(LoginRequest),
+    /// Something the human may want to hear about while away: a turn ended,
+    /// the agent failed, or it asks for an approval.
+    Attention(Moment),
 }
 
 /// Why an agent can't see the thread's history.
@@ -665,6 +671,7 @@ impl ThreadModel {
         let command = AgentCommand::SetConfig {
             option_id: option_id.clone(),
             value: value.clone(),
+            shown: self.shown_setting(&option_id, cx),
         };
         if self
             .handle
@@ -707,6 +714,14 @@ impl ThreadModel {
             self.learning_watch =
                 Some(cx.observe_global::<AppState>(|this, cx| this.after_learning(cx)));
         }
+    }
+
+    /// The setting `option_id` as this thread shows it.
+    fn shown_setting(&self, option_id: &str, cx: &App) -> Option<ConfigOption> {
+        self.config(cx)
+            .iter()
+            .find(|option| option.id == option_id)
+            .cloned()
     }
 
     /// Before the agent runs: shows what it offers with `model` chosen, such
@@ -1001,6 +1016,7 @@ impl ThreadModel {
                 Err(Availability::Ready) => unreachable!("launch errors are never Ready"),
             };
             tracing::info!(
+                thread = %id,
                 harness = %harness.id,
                 command = %launch.display_command(),
                 resume = resume.is_some(),
@@ -1009,7 +1025,8 @@ impl ThreadModel {
             );
             let resuming = resume.is_some();
             // Saved API keys go straight into the agent's environment.
-            let launch = app_state::with_api_keys(launch, &keys);
+            let mut launch = app_state::with_api_keys(launch, &keys);
+            launch.stderr_log = logging::agent_log(id);
             let (handle, outputs, driver) = match helm_acp::start(launch, resume, setup) {
                 Ok(started) => started,
                 Err(error) => {
@@ -1023,9 +1040,20 @@ impl ThreadModel {
             if this
                 .update(cx, |this, _| {
                     // The agent takes these in order once its session is up,
-                    // ahead of any prompt.
-                    for (option_id, value) in this.pending_config.drain(..) {
-                        handle.send(AgentCommand::SetConfig { option_id, value });
+                    // ahead of any prompt, checking each against what it
+                    // offers then.
+                    for (option_id, value) in std::mem::take(&mut this.pending_config) {
+                        let shown = this
+                            .transcript
+                            .config
+                            .iter()
+                            .find(|option| option.id == option_id)
+                            .cloned();
+                        handle.send(AgentCommand::SetConfig {
+                            option_id,
+                            value,
+                            shown,
+                        });
                     }
                     this.handle = Some(handle)
                 })
@@ -1056,6 +1084,9 @@ impl ThreadModel {
     ) {
         let mut events = Vec::new();
         let mut save = false;
+        // What the human may want to hear about.
+        let mut failure = None;
+        let mut asked = None;
         for output in outputs {
             match output {
                 AgentOutput::NeedsAuth { methods, error } => {
@@ -1080,11 +1111,18 @@ impl ThreadModel {
                     self.agent_name = ready.agent.name.clone();
                     let state = cx.global_mut::<AppState>();
                     state.note_sign_out(&self.harness.id, ready.agent.can_sign_out);
+                    // An agent updated since Helm learned its models (while
+                    // Helm ran) is learned again: its options may have changed.
+                    let updated =
+                        state.note_version(&self.harness.id, ready.agent.version.as_deref());
                     // What a new session offers, before anything is chosen,
                     // is what the next new thread with this agent shows.
                     if ready.origin == SessionOrigin::New {
                         state.remember_settings(&self.harness.id, &ready.config);
                         state.remember_model_settings(&self.harness.id, &ready.config);
+                    }
+                    if updated {
+                        app_state::learn_settings(&self.harness, &self.root, cx);
                     }
                     self.acp_session_id = Some(ready.session_id.clone());
                     // A new session that couldn't take the briefing as a
@@ -1136,6 +1174,7 @@ impl ThreadModel {
                             });
                         }
                         None => {
+                            asked = Some(request.title.clone());
                             events.push(ThreadEvent::PermissionRequested(request));
                             self.permissions
                                 .insert(pending.request.request_id, (pending, Instant::now()));
@@ -1148,6 +1187,7 @@ impl ThreadModel {
                     stderr_tail,
                 } => {
                     self.handle = None;
+                    failure = Some(message.clone());
                     events.push(ThreadEvent::Notice {
                         severity: NoticeSeverity::Error,
                         text: with_stderr(message, &stderr_tail),
@@ -1159,15 +1199,14 @@ impl ThreadModel {
                     if self.status != ThreadStatus::Failed {
                         let clean = code == Some(0) || code.is_none();
                         if !clean || self.status.is_busy() {
+                            let message = format!(
+                                "The agent exited unexpectedly (code {}).",
+                                code.map(|c| c.to_string()).unwrap_or("unknown".into())
+                            );
+                            failure = Some(message.clone());
                             events.push(ThreadEvent::Notice {
                                 severity: NoticeSeverity::Error,
-                                text: with_stderr(
-                                    format!(
-                                        "The agent exited unexpectedly (code {}).",
-                                        code.map(|c| c.to_string()).unwrap_or("unknown".into())
-                                    ),
-                                    &stderr_tail,
-                                ),
+                                text: with_stderr(message, &stderr_tail),
                             });
                             self.status = ThreadStatus::Failed;
                         } else {
@@ -1180,6 +1219,12 @@ impl ThreadModel {
 
         let ended_turn = events.iter().find_map(|event| match event {
             ThreadEvent::TurnEnded { turn, .. } => Some(*turn),
+            _ => None,
+        });
+        let turn_end = events.iter().find_map(|event| match event {
+            ThreadEvent::TurnEnded {
+                stop_reason, error, ..
+            } => Some(Moment::turn_ended(stop_reason, error.as_deref())),
             _ => None,
         });
         let turn_ended = ended_turn.is_some();
@@ -1238,6 +1283,18 @@ impl ThreadModel {
         }
         self.last_activity = Instant::now();
         cx.emit(ThreadModelEvent::Status);
+        // A failure says the most; a turn that ended is news only if no
+        // queued prompt took its place; an approval asked for in a turn that
+        // has since ended no longer waits.
+        let moment = match (failure, turn_end, asked) {
+            (Some(failure), _, _) => Some(Moment::Failed(failure)),
+            (None, Some(_), _) if self.status.is_busy() => None,
+            (None, Some(turn_end), _) => Some(turn_end),
+            (None, None, asked) => asked.map(Moment::NeedsApproval),
+        };
+        if let Some(moment) = moment {
+            cx.emit(ThreadModelEvent::Attention(moment));
+        }
         cx.notify();
     }
 
@@ -1318,10 +1375,17 @@ impl ThreadModel {
             for_agent =
                 format!("<helm-swarm-briefing>\n{preamble}\n</helm-swarm-briefing>\n\n{for_agent}");
         }
+        // Files the human mentioned go along as links; the transcript keeps
+        // the text as typed.
+        let files = if origin == TurnOrigin::User {
+            completions::mentioned_files(&self.root, &text)
+        } else {
+            Vec::new()
+        };
         if shown.is_none() {
             self.apply(vec![ThreadEvent::UserPrompt { turn, text, origin }], cx);
         }
-        if handle.prompt(turn, for_agent) {
+        if handle.prompt_with_files(turn, for_agent, files) {
             self.turn_started = Some(Instant::now());
             self.set_status(ThreadStatus::Running, cx);
         } else {
@@ -1340,12 +1404,13 @@ impl ThreadModel {
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
         let mut events = vec![ThreadEvent::Notice {
             severity: NoticeSeverity::Error,
-            text: message,
+            text: message.clone(),
         }];
         events.extend(self.drop_unsent(StopReason::Error));
         self.queued.clear();
         self.apply(events, cx);
         self.set_status(ThreadStatus::Failed, cx);
+        cx.emit(ThreadModelEvent::Attention(Moment::Failed(message)));
     }
 
     /// Rebuilds the transcript from saved events without saving them again.

@@ -9,12 +9,15 @@ mod app_state;
 mod assets;
 mod changes;
 mod command_palette;
+mod completions;
 #[cfg(feature = "dev-tools")]
 mod dev;
 mod files;
 mod harness_settings;
 mod items;
+mod logging;
 mod login_terminal;
+mod notify;
 mod secrets;
 mod simulator;
 mod swarm_view;
@@ -36,7 +39,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("mcp-bridge") {
         std::process::exit(helm_mcp::bridge::run());
     }
-    init_logging();
+    logging::init();
 
     gpui_kit::application()
         .with_assets(assets::AppAssets)
@@ -50,8 +53,15 @@ fn main() {
             terminal::init(cx);
             simulator::init(cx);
 
+            // A dev run can start out of sight, as if the human had switched away.
+            #[cfg(feature = "dev-tools")]
+            let in_front = !dev::starts_hidden();
+            #[cfg(not(feature = "dev-tools"))]
+            let in_front = true;
             let bounds = Bounds::centered(None, size(px(1440.), px(920.)), cx);
             let options = WindowOptions {
+                show: in_front,
+                focus: in_front,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.), px(620.))),
                 // The toolbar is 44 px tall: centre the traffic lights in it.
@@ -69,7 +79,9 @@ fn main() {
             dev::install(window, workspace, cx);
             #[cfg(not(feature = "dev-tools"))]
             let _ = (window, workspace);
-            cx.activate(true);
+            if in_front {
+                cx.activate(true);
+            }
         });
 }
 
@@ -134,14 +146,4 @@ fn name_app() {
             std::ptr::null_mut(),
         );
     }
-}
-
-fn init_logging() {
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_env("HELM_LOG")
-        .unwrap_or_else(|_| EnvFilter::new("warn,helm_app=info,helm_acp=info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
 }

@@ -11,8 +11,11 @@ pub const MAX_LEARNED_MODELS: usize = 40;
 
 /// Learns the settings an agent offers with each of its models, such as
 /// their reasoning levels, in the session `handle` drives, which first
-/// offered `offered`. It chooses each model in turn, keeps what the agent
-/// answers, then goes back to the model it started on. Nothing is prompted.
+/// offered `offered`. It chooses each other model in turn and keeps what the
+/// agent answers. Nothing is prompted, and the session is left on the last
+/// model: it's only for learning. The first model isn't chosen again, since
+/// agents carry values over from the model before (Neon would come back on
+/// the level the last model left), and `offered` already says what it has.
 /// A model the agent refuses is left out, and it stops early if the agent
 /// does.
 pub async fn learn_models(
@@ -38,10 +41,11 @@ pub async fn learn_models(
     if others.is_empty() {
         return learned;
     }
-    for model in others.iter().chain([&first]) {
+    for model in others {
         let command = AgentCommand::SetConfig {
             option_id: setting.id.clone(),
-            value: model.clone(),
+            value: model,
+            shown: None,
         };
         if !handle.send(command) || !answered(outputs, &mut learned).await {
             break;

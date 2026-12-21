@@ -20,6 +20,8 @@ use helm_store::Store;
 
 /// The setting that turns Xcode's tools for agents off ("off").
 const XCODE_TOOLS_KEY: &str = "tools.xcode";
+/// The setting that turns notifications and the Dock badge off ("off").
+const NOTIFICATIONS_KEY: &str = "notifications";
 /// The setting that holds [`HarnessPrefs`].
 const PREFS_KEY: &str = "harnesses";
 /// The setting that holds each agent's last offered settings.
@@ -28,6 +30,8 @@ const AGENT_SETTINGS_KEY: &str = "agent-settings";
 const MODEL_SETTINGS_KEY: &str = "agent-model-settings";
 /// The setting that lists the agents that can sign out.
 const SIGN_OUT_KEY: &str = "agent-sign-out";
+/// The setting that holds the version of each agent Helm last saw.
+const VERSIONS_KEY: &str = "agent-versions";
 /// How long Helm waits for an agent it starts only to learn its settings,
 /// or to sign out.
 const LEARN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -65,6 +69,10 @@ pub struct AppState {
     /// the model setting: reasoning levels can differ between models. Saved
     /// between runs.
     model_settings: HashMap<String, ModelSettings>,
+    /// The version of each agent Helm last saw, as it reports it. What Helm
+    /// learned about an agent's models is forgotten when it changes: a new
+    /// version can rename its modes. Saved between runs.
+    versions: HashMap<String, String>,
     /// Agents being started once, only to learn their settings.
     learning: HashSet<String>,
     /// Agents whose settings Helm refreshed, or tried to, in this run: it
@@ -74,6 +82,9 @@ pub struct AppState {
     can_sign_out: HashSet<String>,
     /// Whether agents in Xcode projects get Xcode's tools.
     xcode_tools: bool,
+    /// Whether Helm tells the human, while it's in the background, when a
+    /// thread finishes or needs approval (see notify.rs).
+    notifications: bool,
 }
 
 impl Global for AppState {}
@@ -104,6 +115,18 @@ impl AppState {
         self.xcode_tools = on;
         if let Some(store) = &self.store {
             store.set_setting(XCODE_TOOLS_KEY, if on { "on" } else { "off" });
+        }
+    }
+
+    pub fn notifications(&self) -> bool {
+        self.notifications
+    }
+
+    /// Turns notifications and the Dock badge on or off.
+    pub fn set_notifications(&mut self, on: bool) {
+        self.notifications = on;
+        if let Some(store) = &self.store {
+            store.set_setting(NOTIFICATIONS_KEY, if on { "on" } else { "off" });
         }
     }
 
@@ -192,6 +215,39 @@ impl AppState {
         if helm_core::learn_model_settings(known, options) {
             self.save_model_settings();
         }
+    }
+
+    /// Notes the version of `harness` a session of it reported. When it
+    /// differs from the version Helm saw before (it was updated while Helm
+    /// ran, say), what Helm learned about its models is forgotten, and true
+    /// says to learn it again.
+    pub fn note_version(&mut self, harness: &str, version: Option<&str>) -> bool {
+        let Some(version) = version else {
+            return false;
+        };
+        let before = self
+            .versions
+            .insert(harness.to_string(), version.to_string());
+        if before.as_deref() == Some(version) {
+            return false;
+        }
+        if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.versions)) {
+            store.set_setting(VERSIONS_KEY, &json);
+        }
+        let Some(before) = before else {
+            return false;
+        };
+        tracing::info!(
+            harness,
+            before,
+            version,
+            "agent updated; learning its models again"
+        );
+        if self.model_settings.remove(harness).is_some() {
+            self.save_model_settings();
+        }
+        self.refreshed.remove(harness);
+        true
     }
 
     fn save_model_settings(&self) {
@@ -482,14 +538,21 @@ pub fn init(cx: &mut App) {
         install_errors: HashMap::new(),
         agent_settings: HashMap::new(),
         model_settings: HashMap::new(),
+        versions: HashMap::new(),
         learning: HashSet::new(),
         refreshed: HashSet::new(),
         can_sign_out: HashSet::new(),
         xcode_tools: true,
+        notifications: true,
     };
     if let Some(store) = &state.store {
         state.xcode_tools = store
             .setting(XCODE_TOOLS_KEY)
+            .ok()
+            .flatten()
+            .is_none_or(|value| value != "off");
+        state.notifications = store
+            .setting(NOTIFICATIONS_KEY)
             .ok()
             .flatten()
             .is_none_or(|value| value != "off");
@@ -507,6 +570,12 @@ pub fn init(cx: &mut App) {
             .unwrap_or_default();
         state.can_sign_out = store
             .setting(SIGN_OUT_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        state.versions = store
+            .setting(VERSIONS_KEY)
             .ok()
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
@@ -781,6 +850,7 @@ pub fn learn_settings(harness: &Harness, root: &Path, cx: &mut App) {
             let state = cx.global_mut::<AppState>();
             state.learning.remove(&harness.id);
             if let Some((ready, models)) = learned {
+                state.note_version(&harness.id, ready.agent.version.as_deref());
                 state.remember_settings(&harness.id, &ready.config);
                 state.remember_models(&harness.id, models);
                 state.note_sign_out(&harness.id, ready.agent.can_sign_out);
