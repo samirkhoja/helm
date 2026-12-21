@@ -30,6 +30,7 @@ use crate::files::{FilePreview, FilesEvent, FilesPanel};
 use crate::harness_settings::{HarnessSettings, SettingsEvent};
 use crate::items::{self, icon};
 use crate::login_terminal::{LoginEvent, LoginRequest, LoginTerminal, login_label};
+use crate::notify::{self, Alert, Moment, Notifier, Target};
 use crate::simulator;
 use crate::swarm_view::mcp_chip;
 use crate::swarm_view::{
@@ -174,6 +175,8 @@ pub struct Workspace {
     swarm_sheet: Option<Entity<SwarmSheet>>,
     swarm_panels: HashMap<SwarmId, Entity<SwarmPanel>>,
     collapsed_swarms: HashSet<SwarmId>,
+    /// Tells the human about threads while Helm is in the background.
+    notifier: Notifier,
     focus_handle: FocusHandle,
     _clock: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -223,10 +226,12 @@ impl Workspace {
             swarm_sheet: None,
             swarm_panels: HashMap::new(),
             collapsed_swarms: HashSet::new(),
+            notifier: Notifier::default(),
             focus_handle: cx.focus_handle(),
             _clock: clock,
             _subscriptions: vec![watch_swarms, workers, archived],
         };
+        workspace.listen_for_notices(window, cx);
         workspace.restore(window, cx);
 
         // Open the project Helm was started in, at its latest thread; else the
@@ -362,6 +367,13 @@ impl Workspace {
                     this.open_login(request.clone(), window, cx);
                     return;
                 }
+                if let ThreadModelEvent::Attention(moment) = event {
+                    this.note_attention(thread, moment.clone(), window, cx);
+                    return;
+                }
+                if matches!(event, ThreadModelEvent::Status) {
+                    this.thread_status_changed(thread, cx);
+                }
                 // Work finished in the thread you're looking at is already read.
                 if this.active == Some(thread.read(cx).id) && thread.read(cx).unread {
                     thread.update(cx, |thread, cx| thread.mark_read(cx));
@@ -379,6 +391,171 @@ impl Workspace {
                 cx.notify();
             },
         ));
+    }
+
+    /// Brings Helm forward on what a clicked notification was about, tells
+    /// the notifier when the human is back, and follows the setting.
+    fn listen_for_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        let handle = window.window_handle();
+        cx.on_system_notification_response(move |response, cx| {
+            let target = notify::target(&response.tag);
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = workspace.update(cx, |this, cx| this.open_notice(target, window, cx));
+            });
+            cx.activate(true);
+        });
+        self._subscriptions
+            .push(cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.came_back(cx);
+                }
+            }));
+        self._subscriptions
+            .push(cx.observe_global_in::<AppState>(window, |this, _, cx| {
+                if !AppState::global(cx).notifications() {
+                    this.notifier.coalescer.back();
+                    this.notifier.flush = None;
+                }
+                this.sync_badge(cx);
+            }));
+    }
+
+    /// The human is looking at Helm again: what was queued for them is
+    /// moot, and the thread in front has been seen.
+    fn came_back(&mut self, cx: &mut Context<Self>) {
+        self.notifier.coalescer.back();
+        self.notifier.flush = None;
+        if let Some(active) = self.active {
+            self.notifier.opened(active, cx);
+        }
+    }
+
+    fn open_notice(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            Target::Thread(id) if self.thread(id, cx).is_some() => {
+                self.close_settings(window, cx);
+                self.activate(id, window, cx);
+            }
+            Target::Waiting => self.open_waiting(cx),
+            Target::Thread(_) | Target::App => {}
+        }
+    }
+
+    fn thread_status_changed(&mut self, thread: &Entity<ThreadModel>, cx: &mut Context<Self>) {
+        let (id, status) = {
+            let thread = thread.read(cx);
+            (thread.id, thread.status.clone())
+        };
+        if status != ThreadStatus::NeedsApproval {
+            self.notifier.answered(id, cx);
+        }
+        // Ask leave to post while the human is here to answer, before
+        // there's anything to tell.
+        if status.is_busy() && AppState::global(cx).notifications() {
+            self.notifier.ask_permission();
+        }
+        self.sync_badge(cx);
+    }
+
+    /// Queues what `thread` has to tell, if it's worth telling now.
+    fn note_attention(
+        &mut self,
+        thread: &Entity<ThreadModel>,
+        moment: Moment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = thread.read(cx);
+        let role = model.membership.as_ref().map(|membership| membership.role);
+        let enabled = AppState::global(cx).notifications();
+        if !notify::should_tell(enabled, notify::in_front(window), role, &moment) {
+            return;
+        }
+        let alert = Alert {
+            thread: model.id,
+            title: model.display_title().to_string(),
+            moment,
+        };
+        tracing::debug!(
+            "queued a notification: {}: {}",
+            alert.title,
+            alert.moment.body()
+        );
+        self.notifier.coalescer.push(alert, Instant::now());
+        self.schedule_notices(window, cx);
+    }
+
+    /// Wakes up when the next notification is due, unless already set to
+    /// wake up by then.
+    fn schedule_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(due) = self.notifier.coalescer.due() else {
+            return;
+        };
+        if self
+            .notifier
+            .flush
+            .as_ref()
+            .is_some_and(|(scheduled, _)| *scheduled <= due)
+        {
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(due.saturating_duration_since(Instant::now()))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.notifier.flush = None;
+                this.post_notices(window, cx);
+                this.schedule_notices(window, cx);
+            });
+        });
+        self.notifier.flush = Some((due, task));
+    }
+
+    /// Posts the notifications that are due and still true.
+    fn post_notices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if notify::in_front(window) || !AppState::global(cx).notifications() {
+            self.notifier.coalescer.back();
+            return;
+        }
+        // Each thread now: whether it's working, and whether it waits on an
+        // approval.
+        let now: HashMap<ThreadId, (bool, bool)> = self
+            .projects
+            .iter()
+            .flat_map(|project| project.threads.iter())
+            .map(|thread| {
+                let thread = thread.read(cx);
+                (
+                    thread.id,
+                    (
+                        thread.status.is_busy(),
+                        thread.status == ThreadStatus::NeedsApproval,
+                    ),
+                )
+            })
+            .collect();
+        let notices = self.notifier.coalescer.flush(Instant::now(), |alert| {
+            now.get(&alert.thread)
+                .is_some_and(|(busy, approval)| notify::still_true(&alert.moment, *busy, *approval))
+        });
+        self.notifier.post(notices, cx);
+    }
+
+    /// Shows how many threads wait on an approval on the Dock icon.
+    fn sync_badge(&mut self, cx: &App) {
+        let waiting = if AppState::global(cx).notifications() {
+            self.projects
+                .iter()
+                .flat_map(|project| project.threads.iter())
+                .filter(|thread| thread.read(cx).status == ThreadStatus::NeedsApproval)
+                .count()
+        } else {
+            0
+        };
+        self.notifier.show_waiting(waiting);
     }
 
     fn thread(&self, id: ThreadId, cx: &App) -> Option<Entity<ThreadModel>> {
@@ -902,6 +1079,7 @@ impl Workspace {
         }
         // The workers' worktrees are gone, and their tabs with them.
         self.forget_unused_folders(cx);
+        self.sync_badge(cx);
         cx.notify();
     }
 
@@ -950,6 +1128,9 @@ impl Workspace {
             // So a new thread's model and settings can be chosen first.
             thread.learn_settings(cx);
         });
+        if notify::in_front(window) {
+            self.notifier.opened(id, cx);
+        }
         view.update(cx, |view, cx| view.focus_composer(window, cx));
         let root = thread.read(cx).root.clone();
         self.refresh_branch(root, cx);
@@ -1329,6 +1510,7 @@ impl Workspace {
             }
         }
         self.forget_unused_folders(cx);
+        self.sync_badge(cx);
         cx.notify();
     }
 
@@ -1353,6 +1535,7 @@ impl Workspace {
             }
         }
         self.forget_unused_folders(cx);
+        self.sync_badge(cx);
         cx.notify();
     }
 

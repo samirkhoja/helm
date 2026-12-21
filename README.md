@@ -231,7 +231,12 @@ state shows in the sidebar: each thread has its agent's lettered tile, with a
 dot while it runs (blue), needs you (amber), finished unread (clay) or failed
 (red). Permission requests from all threads, sign-ins and merge approvals
 collect in the **Waiting on you** tab, which the item at the top of the sidebar
-opens and counts. Pick the
+opens and counts. While Helm is in the background, a notification tells you
+when a thread finishes, fails or asks for approval (in a swarm: the lead, and
+any agent's approvals; a burst becomes one notification), clicking it opens
+the thread, and the Dock icon counts the threads waiting on an approval.
+**Agents and settings → Notifications** turns both off. Notifications need the
+app bundle; run with `cargo run`, only the Dock count shows. Pick the
 agent from the tile in the composer. You can switch agents in the middle of a
 thread too (when it isn't mid-turn): the new agent gets a summary of the
 conversation and the plan with your next message, is told the folder already

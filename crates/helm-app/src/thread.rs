@@ -28,6 +28,7 @@ use helm_store::{Store, ThreadRecord, now_ms};
 use crate::app_state::{self, AppState};
 use crate::logging;
 use crate::login_terminal::LoginRequest;
+use crate::notify::Moment;
 use crate::swarms::{self, Membership};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +81,9 @@ pub enum ThreadModelEvent {
     Status,
     /// Open the sign-in terminal for this thread's agent.
     LoginRequested(LoginRequest),
+    /// Something the human may want to hear about while away: a turn ended,
+    /// the agent failed, or it asks for an approval.
+    Attention(Moment),
 }
 
 /// Why an agent can't see the thread's history.
@@ -1079,6 +1083,9 @@ impl ThreadModel {
     ) {
         let mut events = Vec::new();
         let mut save = false;
+        // What the human may want to hear about.
+        let mut failure = None;
+        let mut asked = None;
         for output in outputs {
             match output {
                 AgentOutput::NeedsAuth { methods, error } => {
@@ -1166,6 +1173,7 @@ impl ThreadModel {
                             });
                         }
                         None => {
+                            asked = Some(request.title.clone());
                             events.push(ThreadEvent::PermissionRequested(request));
                             self.permissions
                                 .insert(pending.request.request_id, (pending, Instant::now()));
@@ -1178,6 +1186,7 @@ impl ThreadModel {
                     stderr_tail,
                 } => {
                     self.handle = None;
+                    failure = Some(message.clone());
                     events.push(ThreadEvent::Notice {
                         severity: NoticeSeverity::Error,
                         text: with_stderr(message, &stderr_tail),
@@ -1189,15 +1198,14 @@ impl ThreadModel {
                     if self.status != ThreadStatus::Failed {
                         let clean = code == Some(0) || code.is_none();
                         if !clean || self.status.is_busy() {
+                            let message = format!(
+                                "The agent exited unexpectedly (code {}).",
+                                code.map(|c| c.to_string()).unwrap_or("unknown".into())
+                            );
+                            failure = Some(message.clone());
                             events.push(ThreadEvent::Notice {
                                 severity: NoticeSeverity::Error,
-                                text: with_stderr(
-                                    format!(
-                                        "The agent exited unexpectedly (code {}).",
-                                        code.map(|c| c.to_string()).unwrap_or("unknown".into())
-                                    ),
-                                    &stderr_tail,
-                                ),
+                                text: with_stderr(message, &stderr_tail),
                             });
                             self.status = ThreadStatus::Failed;
                         } else {
@@ -1210,6 +1218,12 @@ impl ThreadModel {
 
         let ended_turn = events.iter().find_map(|event| match event {
             ThreadEvent::TurnEnded { turn, .. } => Some(*turn),
+            _ => None,
+        });
+        let turn_end = events.iter().find_map(|event| match event {
+            ThreadEvent::TurnEnded {
+                stop_reason, error, ..
+            } => Some(Moment::turn_ended(stop_reason, error.as_deref())),
             _ => None,
         });
         let turn_ended = ended_turn.is_some();
@@ -1268,6 +1282,18 @@ impl ThreadModel {
         }
         self.last_activity = Instant::now();
         cx.emit(ThreadModelEvent::Status);
+        // A failure says the most; a turn that ended is news only if no
+        // queued prompt took its place; an approval asked for in a turn that
+        // has since ended no longer waits.
+        let moment = match (failure, turn_end, asked) {
+            (Some(failure), _, _) => Some(Moment::Failed(failure)),
+            (None, Some(_), _) if self.status.is_busy() => None,
+            (None, Some(turn_end), _) => Some(turn_end),
+            (None, None, asked) => asked.map(Moment::NeedsApproval),
+        };
+        if let Some(moment) = moment {
+            cx.emit(ThreadModelEvent::Attention(moment));
+        }
         cx.notify();
     }
 
@@ -1370,12 +1396,13 @@ impl ThreadModel {
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
         let mut events = vec![ThreadEvent::Notice {
             severity: NoticeSeverity::Error,
-            text: message,
+            text: message.clone(),
         }];
         events.extend(self.drop_unsent(StopReason::Error));
         self.queued.clear();
         self.apply(events, cx);
         self.set_status(ThreadStatus::Failed, cx);
+        cx.emit(ThreadModelEvent::Attention(Moment::Failed(message)));
     }
 
     /// Rebuilds the transcript from saved events without saving them again.

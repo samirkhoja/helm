@@ -16,6 +16,7 @@ mod harness_settings;
 mod items;
 mod logging;
 mod login_terminal;
+mod notify;
 mod secrets;
 mod simulator;
 mod swarm_view;
@@ -51,8 +52,15 @@ fn main() {
             terminal::init(cx);
             simulator::init(cx);
 
+            // A dev run can start out of sight, as if the human had switched away.
+            #[cfg(feature = "dev-tools")]
+            let in_front = !dev::starts_hidden();
+            #[cfg(not(feature = "dev-tools"))]
+            let in_front = true;
             let bounds = Bounds::centered(None, size(px(1440.), px(920.)), cx);
             let options = WindowOptions {
+                show: in_front,
+                focus: in_front,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.), px(620.))),
                 // The toolbar is 44 px tall: centre the traffic lights in it.
@@ -70,7 +78,9 @@ fn main() {
             dev::install(window, workspace, cx);
             #[cfg(not(feature = "dev-tools"))]
             let _ = (window, workspace);
-            cx.activate(true);
+            if in_front {
+                cx.activate(true);
+            }
         });
 }
 

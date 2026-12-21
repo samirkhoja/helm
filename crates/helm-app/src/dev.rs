@@ -57,6 +57,10 @@
 //! - `HELM_DEV_SIM_DEVICE=<udid>`: the Simulator tab shows that device first.
 //! - `HELM_DEV_INSTALL=<ms>`: the fake agent needs downloading first, and the
 //!   pretend download takes that long.
+//! - `HELM_DEV_BACKGROUND=1`: open the window hidden and leave Helm behind
+//!   the app in front, as if the human had switched away, to try
+//!   notifications and the Dock badge. Notifications post only from an app
+//!   bundle; `HELM_LOG=helm=debug` logs what would be posted.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +69,11 @@ use std::time::Duration;
 use gpui_kit::{AnyWindowHandle, App, Context, Entity, Window};
 
 use crate::workspace::Workspace;
+
+/// Whether Helm starts out of sight (`HELM_DEV_BACKGROUND=1`).
+pub fn starts_hidden() -> bool {
+    std::env::var("HELM_DEV_BACKGROUND").is_ok_and(|value| value == "1")
+}
 
 pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut App) {
     let flag = |name: &str| std::env::var(name).is_ok_and(|value| value == "1");

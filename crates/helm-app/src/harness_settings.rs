@@ -568,8 +568,8 @@ impl HarnessSettings {
             .into_any_element()
     }
 
-    /// The agents in the pickers, the ones taken out, Xcode's tools and
-    /// custom agents.
+    /// The agents in the pickers, the ones taken out, Xcode's tools,
+    /// notifications and custom agents.
     fn render_yours(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = AppState::global(cx);
         let listed = state.listed();
@@ -582,6 +582,7 @@ impl HarnessSettings {
             .collect();
         let overrides_error = state.overrides_error.clone();
         let (xcode_tools, xcode_bridge) = (state.xcode_tools(), helm_sim::xcode::tools_known());
+        let notifications = state.notifications();
         let listed_cards: Vec<AnyElement> = listed
             .iter()
             .map(|harness| self.render_listed(harness, cx))
@@ -650,6 +651,27 @@ impl HarnessSettings {
                                 )),
                         )
                     })
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(section("Notifications"))
+                            .child(
+                                Checkbox::new("notifications")
+                                    .text_sm()
+                                    .label("Tell me when a thread needs me while Helm is in the background")
+                                    .checked(notifications)
+                                    .on_click(|checked: &bool, _, cx| {
+                                        cx.global_mut::<AppState>().set_notifications(*checked);
+                                        cx.refresh_windows();
+                                    }),
+                            )
+                            .child(div().pl_6().text_xs().text_color(palette::subtle()).child(
+                                "A notification when a thread finishes, fails or asks for \
+                                 approval (for a swarm: its lead, and any agent's approvals), \
+                                 and the number of threads waiting on an approval on Helm's \
+                                 Dock icon. Clicking a notification opens its thread.",
+                            )),
+                    )
                     .child(
                         v_flex()
                             .gap_2()
