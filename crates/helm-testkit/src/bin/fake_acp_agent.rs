@@ -510,6 +510,10 @@ async fn respond_to_prompt(
         return review(connection).await;
     }
 
+    if text.contains(helm_testkit::keywords::THINK) {
+        return think_it_over(connection).await;
+    }
+
     if text.contains(helm_testkit::keywords::PLAIN) {
         for word in format!("You said: {text}").split_inclusive(' ') {
             say(connection, word)?;
@@ -707,6 +711,60 @@ async fn review(
         ),
     )?;
     say(connection, "All passes are done. Nothing blocks a release.")?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// Thinks in numbered steps, each with an id of its own: three in a row,
+/// then one before every tool call, then a reply.
+async fn think_it_over(
+    connection: &ConnectionTo<Client>,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let step = |number: usize, text: &str| {
+        let chunk = acp::ContentChunk::new(format!("{text}\n").into())
+            .message_id(acp::MessageId::new(format!("step-{number}")));
+        update(connection, acp::SessionUpdate::AgentThoughtChunk(chunk))
+    };
+    for (number, text) in [
+        "**Reading the request**\n\nThey want to know how settings are stored.",
+        "**Finding the code**\n\nThe store is the likely place to look first.",
+        "**Planning**\n\nI'll read the store, then whatever calls it.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        step(number, text)?;
+        sleep(500).await;
+    }
+    let calls = [
+        ("Read store.rs", acp::ToolKind::Read, Some("src/store.rs")),
+        ("rg -n settings src", acp::ToolKind::Execute, None),
+        ("Read main.rs", acp::ToolKind::Read, Some("src/main.rs")),
+    ];
+    for (index, (title, kind, path)) in calls.into_iter().enumerate() {
+        let id = format!("think-{index}");
+        let mut call = acp::ToolCall::new(id.clone(), title)
+            .kind(kind)
+            .status(acp::ToolCallStatus::InProgress);
+        if let Some(path) = path {
+            call = call.locations(vec![acp::ToolCallLocation::new(PathBuf::from(path))]);
+        }
+        update(connection, acp::SessionUpdate::ToolCall(call))?;
+        sleep(500).await;
+        update(
+            connection,
+            acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                id,
+                acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Completed),
+            )),
+        )?;
+        step(
+            index + 3,
+            "**Weighing what that showed**\n\nOne more place to check.",
+        )?;
+        sleep(500).await;
+    }
+    say(connection, "Settings live in one table, keyed by name.")?;
+    sleep(500).await;
     Ok(acp::StopReason::EndTurn)
 }
 

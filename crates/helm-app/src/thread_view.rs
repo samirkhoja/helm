@@ -16,7 +16,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use helm_core::{
     ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
-    PermissionOutcome, PlanStatus, StopReason, ToolCall, ToolContent, ToolStatus, TurnOrigin,
+    PermissionOutcome, PlanStatus, StopReason, ToolCall, ToolContent, ToolKind, ToolStatus,
+    TurnOrigin,
 };
 
 use crate::app_state::AppState;
@@ -182,17 +183,25 @@ impl ThreadView {
         cx.notify();
     }
 
+    /// Whether the row at `index` is what the agent is thinking right now.
+    /// The working indicator is that row's header then, so there's one line
+    /// about thinking, not two.
+    fn is_thinking(&self, index: usize, cx: &App) -> bool {
+        let transcript = &self.thread.read(cx).transcript;
+        self.working_shown
+            && index + 1 == transcript.len()
+            && matches!(
+                transcript.item(index),
+                Some(Item::Thought { done: false, .. })
+            )
+    }
+
     /// The working indicator, under the row at `index` when that's the last
-    /// one and the agent is at work.
+    /// one and the agent is at work (unless it heads the row itself).
     fn working_under(&self, index: usize, cx: &App) -> Option<AnyElement> {
         let last = index + 1 == self.thread.read(cx).transcript.len();
-        (last && self.working_shown).then(|| {
-            div()
-                .pt_2()
-                .pb_2()
-                .child(self.working.clone())
-                .into_any_element()
-        })
+        (last && self.working_shown && !self.is_thinking(index, cx))
+            .then(|| div().pb_2().child(self.working.clone()).into_any_element())
     }
 
     /// Brings the virtual list and cached Markdown in line with the transcript.
@@ -202,6 +211,7 @@ impl ThreadView {
         // cached Markdown belongs to items that are gone.
         if len < self.scroller.read(cx).item_count() {
             self.markdown.clear();
+            self.toggled.clear();
             self.open_groups.clear();
             self.groups.clear();
         }
@@ -211,7 +221,13 @@ impl ThreadView {
         // group that only grew at its end needs nothing: new rows are
         // measured as they come.
         let groups = thread.transcript.tool_groups();
-        let regrouped = regrouped_rows(&self.groups, &groups);
+        let mut regrouped = regrouped_rows(&self.groups, &groups);
+        // What the human opened to read stays in view when it joins a group.
+        for group in groups_to_open(&self.groups, &groups, &self.toggled) {
+            if self.open_groups.insert(group.start) {
+                regrouped.push(group);
+            }
+        }
         let mut grown: Vec<(usize, String)> = Vec::new();
         for (&index, cache) in &self.markdown {
             if let Some(text) = item_markdown(thread.transcript.item(index))
@@ -318,7 +334,8 @@ impl ThreadView {
         let Some(item) = self.thread.read(cx).transcript.item(index).cloned() else {
             return div().into_any_element();
         };
-        // A run of tool calls shows as one row until it's opened.
+        // A run of tool calls, and the thinking around them, shows as one
+        // row until it's opened.
         let group = self.thread.read(cx).transcript.tool_group(index);
         let open = group
             .as_ref()
@@ -333,6 +350,8 @@ impl ThreadView {
                     .w_full()
                     .justify_center()
                     .px_6()
+                    // The group's row has space under it already.
+                    .pt_1()
                     .child(div().w_full().max_w(px(780.)).child(working))
                     .into_any_element(),
                 None => div().into_any_element(),
@@ -349,22 +368,8 @@ impl ThreadView {
                     .child(TextView::new(&state))
                     .into_any_element()
             }
-            Item::Thought { text, done, .. } => self.render_thought(index, text, done, cx),
-            Item::Tool(call) => {
-                let row = self.render_tool(index, call, window, cx);
-                match group.clone() {
-                    Some(group) if index == group.start => {
-                        let header = self.render_tool_group(group, open, cx);
-                        v_flex()
-                            .w_full()
-                            .child(header)
-                            .when(open, |el| el.child(in_group(row)))
-                            .into_any_element()
-                    }
-                    Some(_) => in_group(row),
-                    None => row,
-                }
-            }
+            Item::Thought { text, .. } => self.render_thought(index, text, group.is_some(), cx),
+            Item::Tool(call) => self.render_tool(index, call, window, cx),
             Item::Permission { request, outcome } => self.render_permission(request, outcome, cx),
             Item::TurnEnd {
                 stop_reason,
@@ -396,6 +401,18 @@ impl ThreadView {
                     .into_any_element()
             }
         };
+        let body = match &group {
+            Some(group) if index == group.start => {
+                let header = self.render_tool_group(group.clone(), open, cx);
+                v_flex()
+                    .w_full()
+                    .child(header)
+                    .when(open, |el| el.child(in_group(body)))
+                    .into_any_element()
+            }
+            Some(_) => in_group(body),
+            None => body,
+        };
         // An open group's rows touch, so the line down their side is
         // unbroken.
         let (top, bottom) = match &group {
@@ -415,7 +432,7 @@ impl ThreadView {
                     .w_full()
                     .max_w(px(780.))
                     .child(body)
-                    .children(working),
+                    .children(working.map(|working| div().pt_2().child(working))),
             )
             .into_any_element()
     }
@@ -462,18 +479,24 @@ impl ThreadView {
             .into_any_element()
     }
 
+    /// What the agent thought, folded under one line until it's opened:
+    /// the working indicator while it's still at it, else "Thought". In an
+    /// open group it lines up with the tool calls around it.
     fn render_thought(
         &mut self,
         index: usize,
         text: String,
-        done: bool,
+        in_group: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let thinking = self.is_thinking(index, cx);
         let expanded = self.is_expanded(index, false);
         let state = expanded.then(|| self.markdown_state(index, &text, cx));
         v_flex()
             .w_full()
             .gap_1()
+            .when(thinking, |el| el.pb_2())
+            .when(in_group && expanded, |el| el.pb_1())
             .child(
                 h_flex()
                     .id(SharedString::from(format!("thought-{index}")))
@@ -485,8 +508,20 @@ impl ThreadView {
                     .on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(index, cx)),
                     )
-                    .when(!done, |row| row.child(Spinner::new().with_size(px(12.))))
-                    .child(if done { "Thought" } else { "Thinking" })
+                    .when(in_group, |row| {
+                        row.gap_2().px_2().py_1().text_sm().child(
+                            icon(items::tool_icon(ToolKind::Think))
+                                .with_size(px(14.))
+                                .text_color(palette::subtle()),
+                        )
+                    })
+                    .map(|row| {
+                        if thinking {
+                            row.child(self.working.clone())
+                        } else {
+                            row.child("Thought")
+                        }
+                    })
                     .child(
                         icon(if expanded {
                             IconName::ChevronDown
@@ -499,7 +534,7 @@ impl ThreadView {
             .when_some(state, |el, state| {
                 el.child(
                     div()
-                        .ml(px(2.))
+                        .ml(px(if in_group { 14. } else { 2. }))
                         .pl_3()
                         .border_l_1()
                         .border_color(palette::hairline())
@@ -1587,7 +1622,23 @@ fn regrouped_rows(old: &[Range<usize>], new: &[Range<usize>]) -> Vec<Range<usize
     rows
 }
 
-/// A tool call's row inside an open group, set in under the group's row.
+/// The groups that took in a row the human had opened or closed by hand.
+fn groups_to_open(
+    old: &[Range<usize>],
+    new: &[Range<usize>],
+    toggled: &HashSet<usize>,
+) -> Vec<Range<usize>> {
+    new.iter()
+        .filter(|group| {
+            let before = old.iter().find(|before| before.start == group.start);
+            let joined = before.map_or(group.start, |before| before.end)..group.end;
+            joined.into_iter().any(|index| toggled.contains(&index))
+        })
+        .cloned()
+        .collect()
+}
+
+/// A step's row inside an open group, set in under the group's row.
 fn in_group(row: AnyElement) -> AnyElement {
     div()
         .ml(px(9.))
@@ -1858,7 +1909,8 @@ fn render_from_helm(text: String) -> AnyElement {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the GPUI glob import brings its own `test` macro.
-    use super::regrouped_rows;
+    use super::{groups_to_open, regrouped_rows};
+    use std::collections::HashSet;
 
     #[test]
     // Lists of row ranges, which may hold just one.
@@ -1873,5 +1925,17 @@ mod tests {
         assert_eq!(regrouped_rows(&[2..9], &[2..5, 6..9]), vec![2..9, 6..9]);
         // A group that went away.
         assert_eq!(regrouped_rows(&[2..4], &[]), vec![2..4]);
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn a_group_that_takes_in_an_opened_row_opens() {
+        let opened = HashSet::from([2]);
+        // The group forms around it, or grows to take it in.
+        assert_eq!(groups_to_open(&[], &[2..5], &opened), vec![2..5]);
+        assert_eq!(groups_to_open(&[0..2], &[0..4], &opened), vec![0..4]);
+        // It was in there already: the human may have closed the group since.
+        assert!(groups_to_open(&[2..5], &[2..7], &opened).is_empty());
+        assert!(groups_to_open(&[], &[3..6], &opened).is_empty());
     }
 }

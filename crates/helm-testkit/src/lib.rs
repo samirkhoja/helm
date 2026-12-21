@@ -6,6 +6,8 @@
 //! - `plain`: reply with a streamed echo and end the turn.
 //! - `slow`: stream slowly until cancelled (answers `cancelled`).
 //! - `crash`: exit the process mid-turn.
+//! - `think it over`: think in several numbered steps, some in a row and some
+//!   between tool calls, then reply.
 //! - `show setup`: say which MCP servers and system prompt the session got.
 //! - `Start the swarm` (a swarm kickoff): plan three tasks on the board through
 //!   Helm's MCP tools, do the first one, and tell everyone. A lead's kickoff
@@ -41,6 +43,9 @@ pub mod keywords {
     pub const PLAIN: &str = "plain";
     /// A reply streamed while subagents read files, as Antigravity does.
     pub const REVIEW: &str = "review it";
+    /// Thinking in numbered steps, in a row and between tool calls, as
+    /// Antigravity does.
+    pub const THINK: &str = "think it over";
     pub const SLOW: &str = "slow";
     pub const CRASH: &str = "crash";
     pub const SETUP: &str = "show setup";
