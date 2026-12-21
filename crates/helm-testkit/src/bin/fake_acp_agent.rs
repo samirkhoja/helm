@@ -245,7 +245,12 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                     value
                 } else {
                     let mut settings = SETTINGS.lock().unwrap_or_else(|error| error.into_inner());
-                    settings.insert(id, value);
+                    // The fast model lists Plan mode but stays put, the way
+                    // Claude Code lists Auto mode with Haiku 4.5.
+                    let fast = settings.get("model").is_none_or(|model| model == "fast");
+                    if !(fast && id == "mode" && value == "plan") {
+                        settings.insert(id, value);
+                    }
                     settings
                         .get("model")
                         .cloned()
@@ -322,7 +327,8 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
 
 /// `FAKE_ACP_OPTIONS=full`: also offer effort, mode and fast-mode settings,
 /// like Claude Code does. Their values live here for the session. The smart
-/// model thinks harder: it adds a Max effort, which the fast one lacks.
+/// model thinks harder: it adds a Max effort, which the fast one lacks. The
+/// fast one lists Plan mode but doesn't switch to it.
 fn extra_options(model: &str) -> Vec<acp::SessionConfigOption> {
     if std::env::var("FAKE_ACP_OPTIONS").as_deref() != Ok("full") {
         return Vec::new();

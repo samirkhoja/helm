@@ -665,6 +665,7 @@ impl ThreadModel {
         let command = AgentCommand::SetConfig {
             option_id: option_id.clone(),
             value: value.clone(),
+            shown: self.shown_setting(&option_id, cx),
         };
         if self
             .handle
@@ -707,6 +708,14 @@ impl ThreadModel {
             self.learning_watch =
                 Some(cx.observe_global::<AppState>(|this, cx| this.after_learning(cx)));
         }
+    }
+
+    /// The setting `option_id` as this thread shows it.
+    fn shown_setting(&self, option_id: &str, cx: &App) -> Option<ConfigOption> {
+        self.config(cx)
+            .iter()
+            .find(|option| option.id == option_id)
+            .cloned()
     }
 
     /// Before the agent runs: shows what it offers with `model` chosen, such
@@ -1023,9 +1032,20 @@ impl ThreadModel {
             if this
                 .update(cx, |this, _| {
                     // The agent takes these in order once its session is up,
-                    // ahead of any prompt.
-                    for (option_id, value) in this.pending_config.drain(..) {
-                        handle.send(AgentCommand::SetConfig { option_id, value });
+                    // ahead of any prompt, checking each against what it
+                    // offers then.
+                    for (option_id, value) in std::mem::take(&mut this.pending_config) {
+                        let shown = this
+                            .transcript
+                            .config
+                            .iter()
+                            .find(|option| option.id == option_id)
+                            .cloned();
+                        handle.send(AgentCommand::SetConfig {
+                            option_id,
+                            value,
+                            shown,
+                        });
                     }
                     this.handle = Some(handle)
                 })
@@ -1080,11 +1100,18 @@ impl ThreadModel {
                     self.agent_name = ready.agent.name.clone();
                     let state = cx.global_mut::<AppState>();
                     state.note_sign_out(&self.harness.id, ready.agent.can_sign_out);
+                    // An agent updated since Helm learned its models (while
+                    // Helm ran) is learned again: its options may have changed.
+                    let updated =
+                        state.note_version(&self.harness.id, ready.agent.version.as_deref());
                     // What a new session offers, before anything is chosen,
                     // is what the next new thread with this agent shows.
                     if ready.origin == SessionOrigin::New {
                         state.remember_settings(&self.harness.id, &ready.config);
                         state.remember_model_settings(&self.harness.id, &ready.config);
+                    }
+                    if updated {
+                        app_state::learn_settings(&self.harness, &self.root, cx);
                     }
                     self.acp_session_id = Some(ready.session_id.clone());
                     // A new session that couldn't take the briefing as a

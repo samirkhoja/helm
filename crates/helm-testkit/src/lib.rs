@@ -27,7 +27,8 @@
 //! removes a `file:` sign-in), `FAKE_ACP_WRITE=1` (swarm tasks write a file
 //! in the session's folder), `FAKE_ACP_LINGER=<ms>` (a worker's turn goes on
 //! that long after it completes its task), `FAKE_ACP_OPTIONS=full` (also offer
-//! effort, mode and fast-mode settings; the smart model adds a Max effort) and
+//! effort, mode and fast-mode settings; the smart model adds a Max effort,
+//! and the fast one quietly stays out of Plan mode) and
 //! `FAKE_ACP_WORKER_MODEL=<model>` and
 //! `FAKE_ACP_WORKER_REASONING=<level>` (a lead lists the harnesses and starts
 //! its last worker on them, or without them if Helm refuses) and

@@ -406,24 +406,112 @@ pub fn learn_model_settings(learned: &mut ModelSettings, options: &[ConfigOption
     true
 }
 
-/// An agent's settings with `model` chosen, as it offered them: the model
+/// An agent's settings once a new session switches to `model`: the model
 /// setting from `offered` (what a new session offers), and the rest from
-/// `learned`. None when Helm hasn't seen the agent with that model.
+/// `learned`. Agents keep a setting's value when the new model offers it
+/// (Neon on High stays on High with Carbon), so `offered`'s values carry
+/// over where they can; elsewhere the model's own value shows. None when
+/// Helm hasn't seen the agent with that model.
 pub fn settings_for_model(
     offered: &[ConfigOption],
     learned: &ModelSettings,
     model: &str,
 ) -> Option<Vec<ConfigOption>> {
     let mut setting = model_setting(offered)?.clone();
-    let rest = learned.get(model)?;
+    let mut rest = learned.get(model)?.clone();
     if !setting.select(model) {
         return None;
     }
-    Some(
-        std::iter::once(setting)
-            .chain(rest.iter().cloned())
-            .collect(),
-    )
+    for option in &mut rest {
+        if let Some(value) = offered
+            .iter()
+            .find(|before| before.id == option.id)
+            .and_then(ConfigOption::current_value)
+        {
+            option.select(value);
+        }
+    }
+    Some(std::iter::once(setting).chain(rest).collect())
+}
+
+/// The setting among `offered` (what an agent's session offers now) that a
+/// choice for `option_id` goes to: that one, or, when the agent renamed it
+/// (a new version), the only one in the same `category`.
+pub fn find_setting<'a>(
+    offered: &'a [ConfigOption],
+    option_id: &str,
+    category: Option<&ConfigCategory>,
+) -> Option<&'a ConfigOption> {
+    if let Some(option) = offered.iter().find(|option| option.id == option_id) {
+        return Some(option);
+    }
+    let category = category?;
+    let mut same = offered
+        .iter()
+        .filter(|option| option.category.as_ref() == Some(category));
+    let only = same.next()?;
+    same.next().is_none().then_some(only)
+}
+
+/// Checks a choice of `value` for `option_id` before it goes to an agent,
+/// against `offered`, what its session offers now. `shown` is the setting
+/// as Helm showed it when the choice was made, which can be out of date:
+/// an agent's options change between versions and models. Gives the
+/// setting to send it to, or, when the agent doesn't offer it, a note
+/// saying so.
+pub fn check_choice<'a>(
+    offered: &'a [ConfigOption],
+    option_id: &str,
+    value: &str,
+    shown: Option<&ConfigOption>,
+) -> Result<&'a ConfigOption, String> {
+    let category = shown.and_then(|shown| shown.category.as_ref());
+    let Some(option) = find_setting(offered, option_id, category) else {
+        let name = shown.map_or(option_id, |shown| shown.name.as_str());
+        return Err(format!(
+            "{name}: the agent doesn't have this setting now, so Helm left it out."
+        ));
+    };
+    if matches!(option.kind, ConfigKind::Select { .. }) && !option.offers(value) {
+        return Err(format!(
+            "{}: the agent doesn't offer {} now, so it stays on {}.",
+            option.name,
+            choice_name(shown, option, value),
+            option.current_label()
+        ));
+    }
+    Ok(option)
+}
+
+/// After an agent answered a choice of `value` for `option_id` with its
+/// settings (`options`): a note when it set another value without saying
+/// why. Claude Code lists Auto mode with Haiku 4.5, say, but sets Accept
+/// edits.
+pub fn check_applied(
+    options: &[ConfigOption],
+    option_id: &str,
+    value: &str,
+    shown: Option<&ConfigOption>,
+) -> Option<String> {
+    let option = options.iter().find(|option| option.id == option_id)?;
+    let current = option.current_value()?;
+    (current != value).then(|| {
+        format!(
+            "{}: the agent set {} instead of {}.",
+            option.name,
+            option.current_label(),
+            choice_name(shown, option, value)
+        )
+    })
+}
+
+/// A choice's name, from the setting as Helm showed it or as the agent
+/// offers it now, or the value itself.
+fn choice_name(shown: Option<&ConfigOption>, option: &ConfigOption, value: &str) -> String {
+    shown
+        .filter(|shown| shown.offers(value))
+        .unwrap_or(option)
+        .choice_label(value)
 }
 
 /// Applies the choices made before an agent runs (`chosen`, as option id
@@ -665,5 +753,93 @@ mod tests {
             Some("high")
         );
         assert_eq!(flash[1].current_value(), Some("yolo"));
+    }
+
+    #[test]
+    fn a_new_model_keeps_the_values_it_offers_too() {
+        // Learned while switching from other models: what they left behind.
+        let mut learned = ModelSettings::new();
+        learn_model_settings(&mut learned, &settings("flash", "high", &["low", "high"]));
+        learn_model_settings(
+            &mut learned,
+            &settings("neon", "low", &["low", "high", "extra_high"]),
+        );
+
+        // A new session on Flash thinking at High, in YOLO mode: Neon offers
+        // High too, so it stays.
+        let mut offered = settings("flash", "high", &["low", "high"]);
+        offered[1].select("yolo");
+        let neon = settings_for_model(&offered, &learned, "neon").unwrap();
+        assert_eq!(
+            reasoning_setting(&neon).unwrap().current_value(),
+            Some("high")
+        );
+        assert_eq!(neon[1].current_value(), Some("yolo"));
+
+        // A new session on Neon at Extra High: Flash has no such level, so
+        // Flash's own shows.
+        let offered = settings("neon", "extra_high", &["low", "high", "extra_high"]);
+        let flash = settings_for_model(&offered, &learned, "flash").unwrap();
+        assert_eq!(
+            reasoning_setting(&flash).unwrap().current_value(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn choices_are_checked_against_what_the_agent_offers_now() {
+        // What Helm showed, from an older version of the agent.
+        let shown = settings("neon", "high", &["low", "high"]);
+        let mut offered = settings("neon", "high", &["low", "high", "extra_high"]);
+        offered[1] = select(
+            "mode",
+            ConfigCategory::Mode,
+            "default",
+            &["default", "accept_edits", "plan"],
+        );
+        offered[2].id = "thought_level".into();
+
+        assert_eq!(
+            check_choice(&offered, "mode", "yolo", Some(&shown[1])),
+            Err("mode: the agent doesn't offer YOLO now, so it stays on DEFAULT.".into())
+        );
+        assert_eq!(
+            check_choice(&offered, "mode", "plan", Some(&shown[1])).map(|option| &option.id),
+            Ok(&"mode".to_string())
+        );
+        // A renamed setting is found by what it's for.
+        assert_eq!(
+            check_choice(&offered, "thinking_level", "high", Some(&shown[2]))
+                .map(|option| &option.id),
+            Ok(&"thought_level".to_string())
+        );
+        // Without knowing what it was for, a setting the agent lacks is left out.
+        assert_eq!(
+            check_choice(&offered, "thinking_level", "high", None),
+            Err(
+                "thinking_level: the agent doesn't have this setting now, so Helm left it out."
+                    .into()
+            )
+        );
+        let switch = ConfigOption {
+            id: "fast".into(),
+            name: "Fast".into(),
+            description: None,
+            category: None,
+            kind: ConfigKind::Boolean { current: false },
+        };
+        assert!(check_choice(&[switch], "fast", "true", None).is_ok());
+    }
+
+    #[test]
+    fn a_choice_the_agent_quietly_ignores_is_noticed() {
+        let shown = settings("haiku", "high", &["low", "high"]);
+        let answer = settings("haiku", "high", &["low", "high"]);
+        assert_eq!(
+            check_applied(&answer, "mode", "yolo", Some(&shown[1])),
+            Some("mode: the agent set DEFAULT instead of YOLO.".into())
+        );
+        assert_eq!(check_applied(&answer, "mode", "default", None), None);
+        assert_eq!(check_applied(&answer, "elsewhere", "on", None), None);
     }
 }

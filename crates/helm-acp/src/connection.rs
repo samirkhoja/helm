@@ -31,8 +31,16 @@ pub enum AgentCommand {
     Prompt { turn: u32, text: String },
     /// Cancel the running turn, if any.
     Cancel,
-    /// Change a configuration option (model, mode, …). Applied between turns.
-    SetConfig { option_id: String, value: String },
+    /// Change a configuration option (model, mode, …). Applied between turns,
+    /// once checked against what the session offers then: a value it doesn't
+    /// offer isn't sent, and the thread gets a note instead. `shown` is the
+    /// option as the user saw it, if Helm showed it: it finds a renamed option
+    /// and names the choice in that note.
+    SetConfig {
+        option_id: String,
+        value: String,
+        shown: Option<ConfigOption>,
+    },
     /// Sign in with one of the methods from [`AgentOutput::NeedsAuth`].
     Authenticate { method_id: String },
     /// Close the session and stop the agent process.
@@ -378,26 +386,25 @@ pub fn start(
     let (command_tx, command_rx) = async_channel::unbounded();
     let (output_tx, output_rx) = async_channel::unbounded();
     let cwd = launch.cwd.clone();
-    // Set while `session/load` replays history Helm already has.
-    let replaying = Arc::new(AtomicBool::new(false));
+    let shared = Shared::default();
 
-    let driver =
-        async move {
-            let transport = ByteStreams::new(Unblock::new(pipes.stdin), Unblock::new(pipes.stdout));
-            let permission_ids = Arc::new(AtomicU64::new(1));
+    let driver = async move {
+        let transport = ByteStreams::new(Unblock::new(pipes.stdin), Unblock::new(pipes.stdout));
+        let permission_ids = Arc::new(AtomicU64::new(1));
 
-            let result = Client
+        let result = Client
             .v1()
             .name(CLIENT_NAME)
             .on_receive_notification(
                 {
                     let output = output_tx.clone();
-                    let replaying = replaying.clone();
+                    let shared = shared.clone();
                     async move |notification: acp::SessionNotification, _cx| {
-                        if replaying.load(Ordering::SeqCst) {
+                        if shared.replaying.load(Ordering::SeqCst) {
                             return Ok(());
                         }
                         let events = normalize_update(notification.update);
+                        shared.offered.follow(&events);
                         if !events.is_empty() {
                             let _ = output.try_send(AgentOutput::Events(events));
                         }
@@ -457,26 +464,26 @@ pub fn start(
             .connect_with(transport, {
                 let output = output_tx.clone();
                 move |connection: ConnectionTo<Agent>| {
-                    run_session(connection, cwd, resume, setup, replaying, command_rx, output)
+                    run_session(connection, cwd, resume, setup, shared, command_rx, output)
                 }
             })
             .await;
 
-            process.terminate();
-            let status = process.wait().await;
-            let stderr_tail = process.stderr_tail(40);
-            let message = match result {
-                Ok(()) => AgentOutput::Exited {
-                    code: status.and_then(|status| status.code()),
-                    stderr_tail,
-                },
-                Err(error) => AgentOutput::Failed {
-                    message: error.to_string(),
-                    stderr_tail,
-                },
-            };
-            let _ = output_tx.send(message).await;
+        process.terminate();
+        let status = process.wait().await;
+        let stderr_tail = process.stderr_tail(40);
+        let message = match result {
+            Ok(()) => AgentOutput::Exited {
+                code: status.and_then(|status| status.code()),
+                stderr_tail,
+            },
+            Err(error) => AgentOutput::Failed {
+                message: error.to_string(),
+                stderr_tail,
+            },
         };
+        let _ = output_tx.send(message).await;
+    };
 
     Ok((
         AgentHandle {
@@ -497,7 +504,7 @@ async fn run_session(
     cwd: PathBuf,
     resume: Option<String>,
     setup: SessionSetup,
-    replaying: Arc<AtomicBool>,
+    shared: Shared,
     commands: Receiver<AgentCommand>,
     output: Sender<AgentOutput>,
 ) -> Result<(), agent_client_protocol::Error> {
@@ -555,7 +562,7 @@ async fn run_session(
                         servers: &servers,
                         system_prompt: &system_prompt,
                     },
-                    &replaying,
+                    &shared.replaying,
                 )
                 .await
             }
@@ -637,6 +644,7 @@ async fn run_session(
     {
         config.push(legacy_modes(modes));
     }
+    shared.offered.set(config.clone());
     let _ = output.try_send(AgentOutput::Ready(SessionReady {
         session_id: session_id.0.to_string(),
         agent,
@@ -745,45 +753,157 @@ async fn run_session(
                     }
                 }
             }
-            AgentCommand::SetConfig { option_id, value } => {
-                let events = if option_id == LEGACY_MODE_OPTION_ID {
-                    connection
-                        .send_request(acp::SetSessionModeRequest::new(
-                            session_id.clone(),
-                            value.clone(),
-                        ))
-                        .block_task()
-                        .await
-                        .map(|_| {
-                            vec![ThreadEvent::ConfigValueChanged {
-                                option_id: option_id.clone(),
-                                value: value.clone(),
-                            }]
-                        })
-                } else {
-                    connection
-                        .send_request(acp::SetSessionConfigOptionRequest::new(
-                            session_id.clone(),
-                            option_id.clone(),
-                            value.as_str(),
-                        ))
-                        .block_task()
-                        .await
-                        .map(|response| {
-                            vec![ThreadEvent::ConfigOptions {
-                                options: config_options(response.config_options),
-                            }]
-                        })
-                };
-                let events = events.unwrap_or_else(|error| {
-                    vec![ThreadEvent::Notice {
-                        severity: helm_core::NoticeSeverity::Warning,
-                        text: format!("Could not change {option_id}: {}", error.message),
-                    }]
-                });
+            AgentCommand::SetConfig {
+                option_id,
+                value,
+                shown,
+            } => {
+                let events = set_config(
+                    &connection,
+                    &session_id,
+                    &shared.offered,
+                    &option_id,
+                    &value,
+                    shown.as_ref(),
+                )
+                .await;
                 let _ = output.try_send(AgentOutput::Events(events));
             }
             AgentCommand::Shutdown => return Ok(()),
+        }
+    }
+}
+
+/// Chooses `value` for `option_id`, if the session offers it, and says how
+/// that went: the agent's settings as they are now, and a note when the
+/// choice wasn't made.
+async fn set_config(
+    connection: &ConnectionTo<Agent>,
+    session_id: &acp::SessionId,
+    offered: &Offered,
+    option_id: &str,
+    value: &str,
+    shown: Option<&ConfigOption>,
+) -> Vec<ThreadEvent> {
+    let warning = |text: String| ThreadEvent::Notice {
+        severity: helm_core::NoticeSeverity::Warning,
+        text,
+    };
+    let now = offered.get();
+    let option_id = match helm_core::check_choice(&now, option_id, value, shown) {
+        Ok(option) => option.id.clone(),
+        Err(note) => {
+            tracing::info!(option_id, value, "the agent doesn't offer that; not sent");
+            // Puts back what the agent has, in place of the choice shown.
+            let mut events = Vec::new();
+            if !now.is_empty() {
+                events.push(ThreadEvent::ConfigOptions { options: now });
+            }
+            events.push(warning(note));
+            return events;
+        }
+    };
+    if option_id == LEGACY_MODE_OPTION_ID {
+        return match connection
+            .send_request(acp::SetSessionModeRequest::new(
+                session_id.clone(),
+                value.to_string(),
+            ))
+            .block_task()
+            .await
+        {
+            Ok(_) => {
+                let event = ThreadEvent::ConfigValueChanged {
+                    option_id,
+                    value: value.to_string(),
+                };
+                offered.follow(std::slice::from_ref(&event));
+                vec![event]
+            }
+            Err(error) => vec![warning(format!(
+                "Could not change the mode: {}",
+                error.message
+            ))],
+        };
+    }
+    match connection
+        .send_request(acp::SetSessionConfigOptionRequest::new(
+            session_id.clone(),
+            option_id.clone(),
+            value,
+        ))
+        .block_task()
+        .await
+    {
+        Ok(response) => {
+            let options = config_options(response.config_options);
+            let ignored = helm_core::check_applied(&options, &option_id, value, shown);
+            offered.set(options.clone());
+            let mut events = vec![ThreadEvent::ConfigOptions { options }];
+            events.extend(ignored.map(warning));
+            events
+        }
+        Err(error) => {
+            let name = now
+                .iter()
+                .find(|option| option.id == option_id)
+                .map_or(option_id.as_str(), |option| option.name.as_str());
+            vec![warning(format!(
+                "Could not change {name}: {}",
+                error.message
+            ))]
+        }
+    }
+}
+
+/// What a connection's notification handler and its command loop share.
+#[derive(Clone, Default)]
+struct Shared {
+    /// Set while `session/load` replays history Helm already has.
+    replaying: Arc<AtomicBool>,
+    /// What the session offers now: choices are checked against it.
+    offered: Offered,
+}
+
+/// What an agent's session offers as settings now, as it last said.
+#[derive(Clone, Default)]
+struct Offered(Arc<std::sync::Mutex<Vec<ConfigOption>>>);
+
+impl Offered {
+    fn get(&self) -> Vec<ConfigOption> {
+        self.0
+            .lock()
+            .map(|options| options.clone())
+            .unwrap_or_default()
+    }
+
+    fn set(&self, options: Vec<ConfigOption>) {
+        if let Ok(mut now) = self.0.lock() {
+            *now = options;
+        }
+    }
+
+    /// Keeps up with the agent's own changes to its settings.
+    fn follow(&self, events: &[ThreadEvent]) {
+        let Ok(mut now) = self.0.lock() else {
+            return;
+        };
+        let mut transcript = helm_core::Transcript::new();
+        let mut changed = false;
+        for event in events {
+            if matches!(
+                event,
+                ThreadEvent::ConfigOptions { .. } | ThreadEvent::ConfigValueChanged { .. }
+            ) {
+                if !changed {
+                    transcript.config = std::mem::take(&mut *now);
+                    changed = true;
+                }
+                transcript.apply(event);
+            }
+        }
+        if changed {
+            *now = transcript.config;
         }
     }
 }

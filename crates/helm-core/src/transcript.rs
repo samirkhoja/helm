@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::{
-    ConfigKind, ConfigOption, NoticeSeverity, PermissionOutcome, PermissionRequest, PlanEntry,
-    SlashCommand, StopReason, ThreadEvent, ToolCall, ToolKind, ToolStatus, TurnOrigin, TurnUsage,
-    Usage,
+    ConfigCategory, ConfigKind, ConfigOption, NoticeSeverity, PermissionOutcome, PermissionRequest,
+    PlanEntry, SlashCommand, StopReason, ThreadEvent, ToolCall, ToolKind, ToolStatus, TurnOrigin,
+    TurnUsage, Usage,
 };
 
 /// One renderable entry in a thread.
@@ -324,10 +324,15 @@ impl Transcript {
                 Change::Meta
             }
             ThreadEvent::ConfigValueChanged { option_id, value } => {
+                // An agent that switches modes itself (leaving Plan mode, say)
+                // reports it as a legacy mode change, even when its mode is
+                // one of its settings.
+                let legacy = option_id == crate::LEGACY_MODE_OPTION_ID
+                    && !self.config.iter().any(|option| &option.id == option_id);
                 for option in &mut self.config {
-                    if &option.id == option_id
-                        && let ConfigKind::Select { current, .. } = &mut option.kind
-                    {
+                    let matches = &option.id == option_id
+                        || (legacy && option.category == Some(ConfigCategory::Mode));
+                    if matches && let ConfigKind::Select { current, .. } = &mut option.kind {
                         *current = value.clone();
                     }
                 }
@@ -906,5 +911,37 @@ mod tests {
         let json = serde_json::to_string(&events).unwrap();
         let back: Vec<ThreadEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(events, back);
+    }
+
+    #[test]
+    fn a_mode_the_agent_switches_to_itself_shows() {
+        let mode = ConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            description: None,
+            category: Some(ConfigCategory::Mode),
+            kind: ConfigKind::Select {
+                current: "plan".into(),
+                choices: ["default", "plan"]
+                    .into_iter()
+                    .map(|value| crate::ConfigChoice {
+                        value: value.into(),
+                        name: value.into(),
+                        description: None,
+                        group: None,
+                    })
+                    .collect(),
+            },
+        };
+        let mut t = Transcript::new();
+        t.apply(&ThreadEvent::ConfigOptions {
+            options: vec![mode],
+        });
+        // Leaving Plan mode, reported the legacy way.
+        t.apply(&ThreadEvent::ConfigValueChanged {
+            option_id: crate::LEGACY_MODE_OPTION_ID.into(),
+            value: "default".into(),
+        });
+        assert_eq!(t.config[0].current_value(), Some("default"));
     }
 }

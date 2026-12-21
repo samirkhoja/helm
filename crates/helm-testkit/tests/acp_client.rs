@@ -3,10 +3,10 @@
 use std::time::Duration;
 
 use helm_acp::{
-    AgentCommand, AgentLaunch, AgentOutput, McpServerSpec, SessionOrigin, SessionSetup, SignOut,
-    learn_models, sign_out, start,
+    AgentCommand, AgentHandle, AgentLaunch, AgentOutput, McpServerSpec, SessionOrigin,
+    SessionSetup, SignOut, learn_models, sign_out, start,
 };
-use helm_core::{ConfigKind, StopReason, ThreadEvent, Transcript};
+use helm_core::{ConfigKind, ConfigOption, StopReason, ThreadEvent, Transcript};
 
 fn launch() -> AgentLaunch {
     AgentLaunch {
@@ -213,6 +213,7 @@ fn config_option_changes_round_trip() {
     handle.send(helm_acp::AgentCommand::SetConfig {
         option_id: "model".into(),
         value: "smart".into(),
+        shown: None,
     });
     let mut transcript = Transcript::new();
     futures::executor::block_on(drive(
@@ -231,7 +232,7 @@ fn config_option_changes_round_trip() {
 }
 
 #[test]
-fn learns_each_models_reasoning_levels_and_returns_to_the_first() {
+fn learns_each_models_reasoning_levels_and_keeps_the_first_as_offered() {
     let (handle, outputs, driver) = start(
         launch_with(&[("FAKE_ACP_OPTIONS", "full")]),
         None,
@@ -253,21 +254,133 @@ fn learns_each_models_reasoning_levels_and_returns_to_the_first() {
     };
     assert_eq!(levels("fast"), ["low", "medium", "high"]);
     assert_eq!(levels("smart"), ["low", "medium", "high", "max"]);
+    // The first model is kept as the new session offered it, not as it
+    // would come back after the others.
+    assert_eq!(
+        helm_core::settings_for_model(&offered, &learned, "fast").as_deref(),
+        Some(offered.as_slice())
+    );
 
-    // The session is back on the model it started on.
-    handle.send(AgentCommand::SetConfig {
-        option_id: "effort".into(),
-        value: "low".into(),
-    });
-    let mut transcript = Transcript::new();
-    futures::executor::block_on(drive(
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+/// Sends `command` and gathers what comes back until a note arrives, or the
+/// agent's settings when `settings` says they're the answer.
+fn answer(
+    handle: &AgentHandle,
+    outputs: &async_channel::Receiver<AgentOutput>,
+    command: AgentCommand,
+    settings: bool,
+) -> Vec<ThreadEvent> {
+    handle.send(command);
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Ok(AgentOutput::Events(batch)) = futures::executor::block_on(outputs.recv()) {
+            let done = batch.iter().any(|event| match event {
+                ThreadEvent::Notice { .. } => true,
+                ThreadEvent::ConfigOptions { .. } => settings,
+                _ => false,
+            });
+            events.extend(batch);
+            if done {
+                return events;
+            }
+        }
+    }
+    panic!("no answer: {events:?}");
+}
+
+fn notes(events: &[ThreadEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ThreadEvent::Notice { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn choices_the_agent_doesnt_offer_or_take_are_explained() {
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_OPTIONS", "full")]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    let offered = ready(&outputs).config;
+    let mut shown = offered
+        .iter()
+        .find(|option| option.id == "mode")
+        .expect("a mode setting")
+        .clone();
+    // As an older version showed it: with a YOLO mode, under another id.
+    if let ConfigKind::Select { choices, .. } = &mut shown.kind {
+        choices.push(helm_core::ConfigChoice {
+            value: "yolo".into(),
+            name: "YOLO".into(),
+            description: None,
+            group: None,
+        });
+    }
+    shown.id = "approval_mode".into();
+
+    // Not sent: the agent doesn't offer it. Its settings come back as they are.
+    let events = answer(
+        &handle,
         &outputs,
-        &mut transcript,
-        |_| {},
-        |event| matches!(event, ThreadEvent::ConfigOptions { .. }),
+        AgentCommand::SetConfig {
+            option_id: "approval_mode".into(),
+            value: "yolo".into(),
+            shown: Some(shown.clone()),
+        },
+        false,
+    );
+    assert_eq!(
+        notes(&events),
+        ["Mode: the agent doesn't offer YOLO now, so it stays on Auto."]
+    );
+    assert!(events.iter().any(
+        |event| matches!(event, ThreadEvent::ConfigOptions { options } if options == &offered)
     ));
-    let model = helm_core::model_setting(&transcript.config).expect("a model setting");
-    assert_eq!(model.current_value(), Some("fast"));
+
+    // Found under its new id, offered, and taken.
+    let events = answer(
+        &handle,
+        &outputs,
+        AgentCommand::SetConfig {
+            option_id: "approval_mode".into(),
+            value: "default".into(),
+            shown: Some(shown.clone()),
+        },
+        true,
+    );
+    assert!(notes(&events).is_empty(), "{events:?}");
+    let mut transcript = Transcript::new();
+    for event in &events {
+        transcript.apply(event);
+    }
+    let mode = transcript.config.iter().find(|option| option.id == "mode");
+    assert_eq!(mode.and_then(ConfigOption::current_value), Some("default"));
+
+    // Offered, but the fast model stays out of Plan mode without a word.
+    let events = answer(
+        &handle,
+        &outputs,
+        AgentCommand::SetConfig {
+            option_id: "mode".into(),
+            value: "plan".into(),
+            shown: None,
+        },
+        false,
+    );
+    assert_eq!(
+        notes(&events),
+        ["Mode: the agent set Default instead of Plan."]
+    );
 
     handle.shutdown();
     driver.join().unwrap();
