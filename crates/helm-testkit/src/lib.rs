@@ -21,6 +21,9 @@
 //! - anything else: think, publish a plan, propose a file edit, ask for
 //!   permission, and report whether the edit was applied.
 //!
+//! Before any of these it says `Linked <name> <<uri>>` for each file the
+//! prompt links to (an ACP `resource_link`).
+//!
 //! Environment switches: `FAKE_ACP_SKIP_TESTS=1` (peers don't ask to run
 //! tests), `FAKE_ACP_AUTH=1` (sign-in required; also `key` for an API key in
 //! `OPENAI_API_KEY`, or `file:<path>` for "signed in once the file exists"),
@@ -34,7 +37,8 @@
 //! `FAKE_ACP_WORKER_MODEL=<model>` and
 //! `FAKE_ACP_WORKER_REASONING=<level>` (a lead lists the harnesses and starts
 //! its last worker on them, or without them if Helm refuses) and
-//! `FAKE_ACP_SLOW_START=<ms>` (a new session takes that long to open).
+//! `FAKE_ACP_SLOW_START=<ms>` (a new session takes that long to open) and
+//! `FAKE_ACP_COMMANDS=1` (a new session offers a few slash commands).
 //!
 //! The `test-mcp-bridge` binary is `helm mcp-bridge` without the app, for tests.
 

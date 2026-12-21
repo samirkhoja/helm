@@ -9,6 +9,7 @@ mod app_state;
 mod assets;
 mod changes;
 mod command_palette;
+mod completions;
 #[cfg(feature = "dev-tools")]
 mod dev;
 mod files;

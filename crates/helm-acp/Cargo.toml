@@ -16,6 +16,8 @@ blocking = "1.6"
 futures.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+# `file://` URIs for the files a prompt links to.
+url = "2.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

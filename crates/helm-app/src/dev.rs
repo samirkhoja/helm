@@ -51,7 +51,8 @@
 //!   asking (the confirmation is a native dialog).
 //! - `HELM_DEV_QUIT_AFTER=<ms>`: quit the app after that long.
 //! - `HELM_DEV_TYPE=<text>@<ms>;…`: type that text into whatever has the
-//!   keyboard at that time after launch (`\n` presses Enter).
+//!   keyboard at that time after launch (`\n` presses Enter; `{up}`,
+//!   `{down}`, `{tab}` and `{esc}` press those keys).
 //! - `HELM_DEV_SWITCH=<harness id>@<ms>`: switch the active thread's agent
 //!   then; `HELM_DEV_SEND=<text>@<ms>` sends a message in it then.
 //! - `HELM_DEV_SIM_DEVICE=<udid>`: the Simulator tab shows that device first.
@@ -440,31 +441,15 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
                     .timer(Duration::from_millis(at.saturating_sub(elapsed)))
                     .await;
                 elapsed = at;
-                let _ = window.update(cx, |_, window, cx| {
-                    for ch in text.chars() {
-                        let keystroke = if ch == '\n' {
-                            gpui_kit::Keystroke {
-                                key: "enter".into(),
-                                ..Default::default()
-                            }
-                        } else {
-                            gpui_kit::Keystroke {
-                                key: ch.to_string(),
-                                key_char: Some(ch.to_string()),
-                                ..Default::default()
-                            }
-                        };
-                        window.dispatch_event(
-                            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
-                                keystroke,
-                                is_held: false,
-                                prefer_character_input: false,
-                            }),
-                            cx,
-                        );
-                    }
-                    window.draw(cx).clear(cx);
-                });
+                // As though typed: key bindings first, then text for a text
+                // field when nothing took the key. Each key is its own update,
+                // so what one key sets off is done before the next.
+                for keystroke in typed_keys(&text) {
+                    let _ = window.update(cx, |_, window, cx| {
+                        window.dispatch_keystroke(keystroke, cx);
+                    });
+                    let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+                }
             }
         })
         .detach();
@@ -584,4 +569,41 @@ pub fn pretend_install(id: &str) -> bool {
     std::thread::sleep(delay);
     FAKE_INSTALLED.store(true, Ordering::SeqCst);
     true
+}
+
+/// The keystrokes that type `text`: a key per character, Enter for a line
+/// break, and the named key for `{up}`, `{down}`, `{tab}` or `{esc}`.
+fn typed_keys(text: &str) -> Vec<gpui_kit::Keystroke> {
+    const NAMED: &[(&str, &str)] = &[
+        ("{up}", "up"),
+        ("{down}", "down"),
+        ("{tab}", "tab"),
+        ("{esc}", "escape"),
+    ];
+    let mut keys = Vec::new();
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        if let Some((token, key)) = NAMED.iter().find(|(token, _)| rest.starts_with(token)) {
+            keys.push(gpui_kit::Keystroke {
+                key: (*key).into(),
+                ..Default::default()
+            });
+            rest = &rest[token.len()..];
+            continue;
+        }
+        keys.push(if ch == '\n' {
+            gpui_kit::Keystroke {
+                key: "enter".into(),
+                ..Default::default()
+            }
+        } else {
+            gpui_kit::Keystroke {
+                key: ch.to_string(),
+                key_char: Some(ch.to_string()),
+                ..Default::default()
+            }
+        });
+        rest = &rest[ch.len_utf8()..];
+    }
+    keys
 }

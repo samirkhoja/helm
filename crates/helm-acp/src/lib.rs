@@ -13,7 +13,7 @@ mod normalize;
 mod process;
 
 pub use connection::{
-    AgentCommand, AgentHandle, AgentInfo, AgentOutput, AuthChoice, McpServerSpec,
+    AgentCommand, AgentHandle, AgentInfo, AgentOutput, AuthChoice, FileLink, McpServerSpec,
     PendingPermission, SessionOrigin, SessionReady, SessionSetup, SignOut, provider_variable,
     sign_out, start,
 };

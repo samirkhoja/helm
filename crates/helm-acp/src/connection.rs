@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -28,7 +28,12 @@ use crate::process::{AgentLaunch, AgentProcess};
 #[derive(Clone, Debug)]
 pub enum AgentCommand {
     /// Start a turn. Prompts sent while a turn runs are queued until it ends.
-    Prompt { turn: u32, text: String },
+    /// `files` go with the text as ACP `resource_link` blocks.
+    Prompt {
+        turn: u32,
+        text: String,
+        files: Vec<FileLink>,
+    },
     /// Cancel the running turn, if any.
     Cancel,
     /// Change a configuration option (model, mode, …). Applied between turns,
@@ -45,6 +50,51 @@ pub enum AgentCommand {
     Authenticate { method_id: String },
     /// Close the session and stop the agent process.
     Shutdown,
+}
+
+/// A file sent with a prompt, as an ACP `resource_link` the agent can read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLink {
+    /// Where the file is: absolute.
+    pub path: PathBuf,
+    /// Its size in bytes, when known.
+    pub size: Option<u64>,
+}
+
+impl FileLink {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            size: None,
+        }
+    }
+
+    /// The `file://` URI for the path, or `None` when it isn't absolute.
+    pub fn uri(&self) -> Option<String> {
+        file_uri(&self.path)
+    }
+}
+
+fn file_uri(path: &Path) -> Option<String> {
+    url::Url::from_file_path(path).ok().map(String::from)
+}
+
+/// The content of a prompt: the text, then a link to each file.
+fn prompt_blocks(text: String, files: &[FileLink]) -> Vec<acp::ContentBlock> {
+    let mut blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
+    blocks.extend(files.iter().filter_map(|file| {
+        let uri = file.uri()?;
+        let name = file
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.path.display().to_string());
+        let size = file.size.and_then(|size| i64::try_from(size).ok());
+        Some(acp::ContentBlock::ResourceLink(
+            acp::ResourceLink::new(name, uri).size(size),
+        ))
+    }));
+    blocks
 }
 
 #[derive(Clone, Debug, Default)]
@@ -299,9 +349,20 @@ impl AgentHandle {
     }
 
     pub fn prompt(&self, turn: u32, text: impl Into<String>) -> bool {
+        self.prompt_with_files(turn, text, Vec::new())
+    }
+
+    /// Sends `text` with a link to each of `files`.
+    pub fn prompt_with_files(
+        &self,
+        turn: u32,
+        text: impl Into<String>,
+        files: Vec<FileLink>,
+    ) -> bool {
         self.send(AgentCommand::Prompt {
             turn,
             text: text.into(),
+            files,
         })
     }
 
@@ -667,11 +728,9 @@ async fn run_session(
             },
         };
         match command {
-            AgentCommand::Prompt { turn, text } => {
-                let request = acp::PromptRequest::new(
-                    session_id.clone(),
-                    vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
-                );
+            AgentCommand::Prompt { turn, text, files } => {
+                let request =
+                    acp::PromptRequest::new(session_id.clone(), prompt_blocks(text, &files));
                 let prompt = connection.send_request(request).block_task().fuse();
                 futures::pin_mut!(prompt);
                 let result = loop {
@@ -1016,7 +1075,43 @@ async fn wait_for_sign_in(
 
 #[cfg(test)]
 mod tests {
-    use super::provider_variable;
+    use super::{FileLink, acp, prompt_blocks, provider_variable};
+
+    #[test]
+    fn a_prompt_is_its_text_then_a_link_per_file() {
+        let blocks = prompt_blocks(
+            "look at @src/main.rs".into(),
+            &[
+                FileLink {
+                    path: "/work/my project/src/main.rs".into(),
+                    size: Some(120),
+                },
+                FileLink::new("/work/notes.md"),
+            ],
+        );
+        assert_eq!(blocks.len(), 3);
+        let acp::ContentBlock::Text(text) = &blocks[0] else {
+            panic!("text first: {blocks:?}");
+        };
+        assert_eq!(text.text, "look at @src/main.rs");
+        let acp::ContentBlock::ResourceLink(link) = &blocks[1] else {
+            panic!("then a link: {blocks:?}");
+        };
+        assert_eq!(link.name, "main.rs");
+        assert_eq!(link.uri, "file:///work/my%20project/src/main.rs");
+        assert_eq!(link.size, Some(120));
+        let acp::ContentBlock::ResourceLink(link) = &blocks[2] else {
+            panic!("a link per file: {blocks:?}");
+        };
+        assert_eq!(link.uri, "file:///work/notes.md");
+        assert_eq!(link.size, None);
+    }
+
+    #[test]
+    fn relative_paths_are_not_linked() {
+        let blocks = prompt_blocks("hi".into(), &[FileLink::new("src/main.rs")]);
+        assert_eq!(blocks.len(), 1);
+    }
 
     #[test]
     fn providers_map_to_their_usual_variables() {
