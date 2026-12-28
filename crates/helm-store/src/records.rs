@@ -95,3 +95,42 @@ impl ThreadRecord {
         }))
     }
 }
+
+/// A phone paired for remote access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteDeviceRecord {
+    /// Its endpoint id, as hex.
+    pub id: String,
+    pub name: String,
+    /// The public halves of its signing keys.
+    pub p256: Vec<u8>,
+    pub mldsa: Vec<u8>,
+    pub paired_at: i64,
+    pub last_seen: Option<i64>,
+}
+
+/// Something done from a paired phone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteAuditRecord {
+    pub at: i64,
+    pub device_id: String,
+    /// Kept with the entry, which outlives the pairing.
+    pub device_name: String,
+    /// The human signed it with Face ID.
+    pub signed: bool,
+    pub action: String,
+    /// "done", or why it wasn't.
+    pub outcome: String,
+}
+
+/// An architecture decision an agent recorded through this Helm. What was
+/// decided is in the repository, under the same id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchDecisionRecord {
+    pub id: String,
+    /// The thread that made it, while it exists.
+    pub thread: Option<ThreadId>,
+    pub made_at: i64,
+    /// When the human looked at it.
+    pub reviewed_at: Option<i64>,
+}

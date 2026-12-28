@@ -4,8 +4,8 @@
 //! the store. Threads restored at launch are *not running*; their transcript
 //! loads the first time they are opened, and the next prompt reconnects to the
 //! agent's own session (`session/resume` or `session/load`). When the agent
-//! cannot do that, Helm starts a new session and sends it a summary of the
-//! thread with the next prompt.
+//! cannot do that, Helm starts a new session and sends it the conversation
+//! with the next prompt (see handoff.rs).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,62 +18,24 @@ use helm_acp::{
 };
 use helm_core::{
     Change, ConfigCategory, ConfigOption, Item, NoticeSeverity, PermissionOutcome,
-    PermissionRequest, ProjectId, StopReason, ThreadEvent, ThreadId, ToolKind, ToolStatus,
-    Transcript, TurnOrigin,
+    PermissionRequest, ProjectId, StopReason, ThreadEvent, ThreadId, ToolKind, Transcript,
+    TurnOrigin,
 };
 use helm_harness::{Availability, Harness};
+use helm_remote::sync::{Feed, call_digest, slim_call, unique_stamp};
+use helm_remote_proto::PermissionInfo;
 use helm_sim::xcode;
 use helm_store::{Store, ThreadRecord, now_ms};
 
 use crate::app_state::{self, AppState};
 use crate::completions;
+use crate::handoff;
 use crate::logging;
 use crate::login_terminal::LoginRequest;
 use crate::notify::Moment;
 use crate::swarms::{self, Membership};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ThreadStatus {
-    /// No message sent yet; the agent starts with the first one.
-    Draft,
-    /// Restored from disk; the next prompt reconnects to the agent.
-    Dormant,
-    /// The agent process is starting.
-    Starting,
-    Idle,
-    Running,
-    /// Waiting for the human to answer a permission request.
-    NeedsApproval,
-    /// The agent needs the human to sign in before it can start.
-    NeedsSignIn,
-    /// The agent could not start or crashed.
-    Failed,
-    /// The agent process ended.
-    Exited,
-}
-
-impl ThreadStatus {
-    pub fn is_busy(&self) -> bool {
-        matches!(
-            self,
-            ThreadStatus::Starting | ThreadStatus::Running | ThreadStatus::NeedsApproval
-        )
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            ThreadStatus::Draft => "New",
-            ThreadStatus::Dormant => "Not running",
-            ThreadStatus::Starting => "Starting",
-            ThreadStatus::Idle => "Ready",
-            ThreadStatus::Running => "Working",
-            ThreadStatus::NeedsApproval => "Needs approval",
-            ThreadStatus::NeedsSignIn => "Sign-in required",
-            ThreadStatus::Failed => "Failed",
-            ThreadStatus::Exited => "Ended",
-        }
-    }
-}
+pub use helm_core::ThreadStatus;
 
 /// What a thread view must refresh.
 #[derive(Clone, Debug)]
@@ -85,6 +47,14 @@ pub enum ThreadModelEvent {
     /// Something the human may want to hear about while away: a turn ended,
     /// the agent failed, or it asks for an approval.
     Attention(Moment),
+}
+
+/// A permission request waiting for the human.
+struct Asked {
+    pending: PendingPermission,
+    at: Instant,
+    /// The same moment by the clock, to show elsewhere.
+    at_ms: i64,
 }
 
 /// Why an agent can't see the thread's history.
@@ -110,10 +80,15 @@ pub struct ThreadModel {
     pub last_activity: Instant,
     /// Set for an agent in a swarm.
     pub membership: Option<Membership>,
-    /// The swarm briefing, for agents that can't take a system prompt.
+    /// Helm's briefing, for agents that can't take a system prompt.
     preamble: Option<String>,
     /// Send `preamble` ahead of the next prompt.
     preamble_due: bool,
+    /// The agent has the tools to keep its repository's architecture map.
+    keeps_arch: bool,
+    /// Its last turn changed files and recorded nothing: say so ahead of the
+    /// next prompt.
+    arch_reminder: bool,
     /// The agent's own session id, used to reconnect after a restart.
     acp_session_id: Option<String>,
     /// The thread has a row in the store (true from its first prompt).
@@ -122,7 +97,7 @@ pub struct ThreadModel {
     deleted: bool,
     /// The transcript has been read from the store (always true for new threads).
     loaded: bool,
-    /// The agent can't see the conversation; it gets a summary with the next
+    /// The agent can't see the conversation; it goes along with the next
     /// prompt.
     handoff: Option<Handoff>,
     /// Sign-in methods the agent offered while it waits for one.
@@ -138,14 +113,23 @@ pub struct ThreadModel {
     installing: Option<String>,
     created_at: i64,
     handle: Option<AgentHandle>,
-    /// Requests waiting for the human, with when they arrived.
-    permissions: HashMap<u64, (PendingPermission, Instant)>,
+    /// Which run of the agent this is: its permission requests are numbered
+    /// from the start each time, so an answer from a phone says both.
+    agent_run: u64,
+    /// Requests waiting for the human.
+    permissions: HashMap<u64, Asked>,
+    /// The latest events, once a paired phone has followed this thread.
+    feed: Option<Feed>,
     queued: VecDeque<(String, TurnOrigin)>,
     /// The turn the first queued prompt already shows as: it went into the
     /// transcript when it was sent, while the agent was still starting.
     shown: Option<u32>,
     next_turn: u32,
     turn_started: Option<Instant>,
+    /// The same moment by the clock, to show elsewhere.
+    turn_started_ms: Option<i64>,
+    /// When the agent got to the step of its plan that it's on.
+    step_started: Option<Instant>,
     _load_task: Option<Task<()>>,
     _output_task: Option<Task<()>>,
 }
@@ -174,6 +158,8 @@ impl ThreadModel {
             membership: None,
             preamble: None,
             preamble_due: false,
+            keeps_arch: false,
+            arch_reminder: false,
             acp_session_id: None,
             persisted: false,
             deleted: false,
@@ -186,11 +172,15 @@ impl ThreadModel {
             installing: None,
             created_at: now_ms(),
             handle: None,
+            agent_run: 0,
             permissions: HashMap::new(),
+            feed: None,
             queued: VecDeque::new(),
             shown: None,
             next_turn: 1,
             turn_started: None,
+            turn_started_ms: None,
+            step_started: None,
             _load_task: None,
             _output_task: None,
         }
@@ -214,6 +204,8 @@ impl ThreadModel {
             membership: None,
             preamble: None,
             preamble_due: false,
+            keeps_arch: false,
+            arch_reminder: false,
             acp_session_id: record.acp_session_id,
             persisted: true,
             deleted: false,
@@ -226,11 +218,15 @@ impl ThreadModel {
             installing: None,
             created_at: record.created_at,
             handle: None,
+            agent_run: 0,
             permissions: HashMap::new(),
+            feed: None,
             queued: VecDeque::new(),
             shown: None,
             next_turn: record.next_turn,
             turn_started: None,
+            turn_started_ms: None,
+            step_started: None,
             _load_task: None,
             _output_task: None,
         }
@@ -357,14 +353,19 @@ impl ThreadModel {
         self.turn_started.map(|started| started.elapsed())
     }
 
+    /// How long the agent has been on this step of its plan.
+    pub fn step_elapsed(&self) -> Option<Duration> {
+        self.step_started.map(|started| started.elapsed())
+    }
+
     /// Permission requests waiting for the human, oldest first. Agents often
     /// leave the tool kind out of the request, so it comes from the tool call.
     pub fn pending_requests(&self) -> Vec<(PermissionRequest, Instant)> {
         let mut pending: Vec<_> = self
             .permissions
             .values()
-            .map(|(pending, at)| {
-                let mut request = pending.request.clone();
+            .map(|asked| {
+                let mut request = asked.pending.request.clone();
                 if request.tool_kind == ToolKind::Other
                     && let Some(call) = request
                         .tool_call_id
@@ -373,7 +374,7 @@ impl ThreadModel {
                 {
                     request.tool_kind = call.kind;
                 }
-                (request, *at)
+                (request, asked.at)
             })
             .collect();
         pending.sort_by_key(|(_, at)| *at);
@@ -427,7 +428,7 @@ impl ThreadModel {
 
     /// Changes the thread's agent. A new thread just starts over with it; a
     /// thread with history hands the conversation to the new agent, which
-    /// gets a summary of it with the next prompt and carries on. Either way
+    /// gets it with the next prompt and carries on. Either way
     /// the agent starts with the next message.
     pub fn set_harness(&mut self, harness: Harness, cx: &mut Context<Self>) {
         // Choosing the same agent again retries one that failed to start.
@@ -440,6 +441,7 @@ impl ThreadModel {
         }
         self.reset_agent(harness);
         self.transcript = Transcript::new();
+        self.reset_feed();
         self.queued.clear();
         self.shown = None;
         self.retry_prompt = None;
@@ -465,7 +467,7 @@ impl ThreadModel {
         }
         self.turn_started = None;
         // A reopened thread whose history is still loading has some: a thread
-        // is saved from its first message. The summary itself is written when
+        // is saved from its first message. What the agent is told is written when
         // the next message goes out, by which time the history is in.
         let has_history = !self.loaded || self.has_history(self.shown);
         self.handoff = has_history.then(|| {
@@ -484,8 +486,8 @@ impl ThreadModel {
                 severity: NoticeSeverity::Info,
                 text: if has_history {
                     format!(
-                        "Switched from {previous} to {}. Helm sends {} a summary of this thread \
-                         with your next message, so it can carry on.",
+                        "Switched from {previous} to {}. Helm sends {} this conversation, with \
+                         what its tools returned, along with your next message.",
                         self.harness.name, self.harness.name
                     )
                 } else {
@@ -519,6 +521,8 @@ impl ThreadModel {
         self.harness = harness;
         self.acp_session_id = None;
         self.agent_name = None;
+        // It was about what the agent before did.
+        self.arch_reminder = false;
         self.pending_config.clear();
         self.learning_watch = None;
         self.installing = None;
@@ -578,7 +582,7 @@ impl ThreadModel {
         if text.is_empty() {
             return;
         }
-        if self.title.is_none() && origin == TurnOrigin::User {
+        if self.title.is_none() && origin.is_human() {
             self.title = Some(summarize_title(&text).into());
         }
         self.persist(cx);
@@ -823,7 +827,7 @@ impl ThreadModel {
         option_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some((pending, _)) = self.permissions.remove(&request_id) else {
+        let Some(Asked { pending, .. }) = self.permissions.remove(&request_id) else {
             return;
         };
         let outcome = match &option_id {
@@ -956,12 +960,16 @@ impl ThreadModel {
         let root = self.root.clone();
         // Reconnect to the agent's session whenever this thread has had one.
         let resume = self.acp_session_id.clone();
-        let (id, in_swarm) = (self.id, self.membership.is_some());
+        let id = self.id;
         self._output_task = Some(cx.spawn(async move |this, cx| {
             let env = app_state::environment(cx).await;
-            let (setup, keys) = session_setup(id, in_swarm, &harness, &root, cx).await;
+            let (setup, keys, keeps_arch) = session_setup(id, &harness, &root, cx).await;
             let preamble = setup.system_prompt.clone();
-            let _ = this.update(cx, |this, _| this.preamble = preamble);
+            let _ = this.update(cx, |this, _| {
+                this.preamble = preamble;
+                this.keeps_arch = keeps_arch;
+                this.arch_reminder &= keeps_arch;
+            });
             let launch = match app_state::agent_launch(&harness, &env, &root) {
                 Ok(launch) => launch,
                 Err(Availability::Installable { version }) => {
@@ -1026,6 +1034,9 @@ impl ThreadModel {
             let resuming = resume.is_some();
             // Saved API keys go straight into the agent's environment.
             let mut launch = app_state::with_api_keys(launch, &keys);
+            if let Some(cli) = app_state::find_cli(&harness, &env, cx).await {
+                cli.give(&mut launch);
+            }
             launch.stderr_log = logging::agent_log(id);
             let (handle, outputs, driver) = match helm_acp::start(launch, resume, setup) {
                 Ok(started) => started,
@@ -1055,6 +1066,7 @@ impl ThreadModel {
                             shown,
                         });
                     }
+                    this.agent_run = unique_stamp();
                     this.handle = Some(handle)
                 })
                 .is_err()
@@ -1127,8 +1139,7 @@ impl ThreadModel {
                     self.acp_session_id = Some(ready.session_id.clone());
                     // A new session that couldn't take the briefing as a
                     // system prompt gets it ahead of its first prompt.
-                    self.preamble_due = self.membership.is_some()
-                        && !ready.system_prompt_applied
+                    self.preamble_due = !ready.system_prompt_applied
                         && ready.origin == SessionOrigin::New
                         && self.preamble.is_some();
                     if resuming && ready.origin == SessionOrigin::New {
@@ -1137,7 +1148,7 @@ impl ThreadModel {
                             severity: NoticeSeverity::Info,
                             text: format!(
                                 "{} couldn't reopen its earlier session, so this is a new one. \
-                                 Helm will send it a summary of this thread with your message.",
+                                 Helm sends it this conversation along with your message.",
                                 self.harness.name
                             ),
                         });
@@ -1148,11 +1159,23 @@ impl ThreadModel {
                     self.status = ThreadStatus::Idle;
                     save = true;
                 }
-                AgentOutput::Events(batch) => events.extend(batch),
-                AgentOutput::Permission(pending) => {
+                AgentOutput::Events(batch) => {
+                    for event in &batch {
+                        if let ThreadEvent::Usage(usage) = event {
+                            let state = cx.global::<AppState>();
+                            if state.context_window(&self.harness.id) != Some(usage.context_size) {
+                                let state = cx.global_mut::<AppState>();
+                                state.note_context_window(&self.harness.id, usage.context_size);
+                            }
+                        }
+                    }
+                    events.extend(batch)
+                }
+                AgentOutput::Permission(mut pending) => {
                     // The tool call it is about arrived just before; apply it
                     // so the policy can see its kind and paths.
                     self.apply(std::mem::take(&mut events), cx);
+                    name_request(&mut pending.request, &self.transcript);
                     let request = pending.request.clone();
                     match self.policy_choice(&request) {
                         Some(option) => {
@@ -1176,8 +1199,13 @@ impl ThreadModel {
                         None => {
                             asked = Some(request.title.clone());
                             events.push(ThreadEvent::PermissionRequested(request));
+                            let asked = Asked {
+                                pending,
+                                at: Instant::now(),
+                                at_ms: now_ms(),
+                            };
                             self.permissions
-                                .insert(pending.request.request_id, (pending, Instant::now()));
+                                .insert(asked.pending.request.request_id, asked);
                             self.status = ThreadStatus::NeedsApproval;
                         }
                     }
@@ -1261,6 +1289,12 @@ impl ThreadModel {
         self.apply(events, cx);
 
         if turn_ended {
+            let recorded =
+                crate::arch::architecture(cx).update(cx, |arch, _| arch.take_recorded(self.id));
+            // One that still waits (see `dispatch_next`) goes on waiting.
+            self.arch_reminder = self.keeps_arch
+                && !recorded
+                && (self.arch_reminder || self.transcript.last_turn_edited_files());
             self.turn_started = None;
             self.permissions.clear();
             self.status = ThreadStatus::Idle;
@@ -1298,10 +1332,10 @@ impl ThreadModel {
         cx.notify();
     }
 
-    /// The option Helm picks for a swarm agent's request when the swarm
-    /// policy allows it without asking; `None` means ask the human.
+    /// The option Helm picks for a request it allows without asking: what the
+    /// policy allows a swarm agent, and any agent's use of the architecture
+    /// tools. `None` means ask the human.
     fn policy_choice(&self, request: &PermissionRequest) -> Option<String> {
-        self.membership.as_ref()?;
         let call = request
             .tool_call_id
             .as_deref()
@@ -1327,6 +1361,13 @@ impl ThreadModel {
         let title = call
             .map(|call| call.title.as_str())
             .unwrap_or(&request.title);
+        if self.membership.is_none()
+            && !(self.keeps_arch
+                && kind == ToolKind::Other
+                && helm_core::swarm::is_arch_tool(title))
+        {
+            return None;
+        }
         let decision = helm_core::swarm::decide(&helm_core::swarm::PolicyInput {
             kind,
             title,
@@ -1357,27 +1398,42 @@ impl ThreadModel {
             self.next_turn += 1;
             self.next_turn - 1
         });
+        // An agent's own command has to come first in the prompt, so what Helm
+        // has to say waits for the next one.
+        let command = text.starts_with('/');
         // The transcript shows the prompt; the agent may also get context.
-        let handoff = self.handoff.take().filter(|_| self.has_history(Some(turn)));
+        let handoff = (!command)
+            .then(|| self.handoff.take())
+            .flatten()
+            .filter(|_| self.has_history(Some(turn)));
         let mut for_agent = match handoff {
             Some(handoff) => {
                 let from = match &handoff {
                     Handoff::From(agent) => Some(agent.as_str()),
                     Handoff::LostSession => None,
                 };
-                format!("{}{text}", handoff_context(&self.transcript, from, turn))
+                let window = AppState::global(cx).context_window(&self.harness.id);
+                let budget = handoff::budget(window);
+                let context = handoff::context(&self.transcript, from, turn, budget);
+                format!("{context}{text}")
             }
             None => text.clone(),
         };
-        if std::mem::take(&mut self.preamble_due)
+        if !command
+            && std::mem::take(&mut self.preamble_due)
             && let Some(preamble) = &self.preamble
         {
-            for_agent =
-                format!("<helm-swarm-briefing>\n{preamble}\n</helm-swarm-briefing>\n\n{for_agent}");
+            for_agent = format!("<helm-briefing>\n{preamble}\n</helm-briefing>\n\n{for_agent}");
+        }
+        if !command && std::mem::take(&mut self.arch_reminder) {
+            for_agent = format!(
+                "<helm-reminder>\n{}\n</helm-reminder>\n\n{for_agent}",
+                helm_core::arch::REMINDER
+            );
         }
         // Files the human mentioned go along as links; the transcript keeps
         // the text as typed.
-        let files = if origin == TurnOrigin::User {
+        let files = if origin.is_human() {
             completions::mentioned_files(&self.root, &text)
         } else {
             Vec::new()
@@ -1387,6 +1443,7 @@ impl ThreadModel {
         }
         if handle.prompt_with_files(turn, for_agent, files) {
             self.turn_started = Some(Instant::now());
+            self.turn_started_ms = Some(now_ms());
             self.set_status(ThreadStatus::Running, cx);
         } else {
             self.apply(
@@ -1423,6 +1480,7 @@ impl ThreadModel {
         for item_events in replay_tail(&live) {
             self.transcript.apply(&item_events);
         }
+        self.reset_feed();
         if let Some(turn) = self.transcript.open_turn() {
             self.apply(
                 vec![ThreadEvent::TurnEnded {
@@ -1446,11 +1504,25 @@ impl ThreadModel {
         if events.is_empty() {
             return;
         }
+        let step = |transcript: &Transcript| {
+            let at = helm_core::plan_step(&transcript.plan)?;
+            Some((at, transcript.plan[at].content.clone()))
+        };
+        let before = events
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::Plan { .. }))
+            .then(|| step(&self.transcript));
         let changes: Vec<Change> = events
             .iter()
             .map(|event| self.transcript.apply(event))
             .filter(|change| *change != Change::None)
             .collect();
+        if before.is_some_and(|before| before != step(&self.transcript)) {
+            self.step_started = Some(Instant::now());
+        }
+        if let Some(feed) = &mut self.feed {
+            events.iter().for_each(|event| feed.push(event));
+        }
         if self.persisted
             && !self.deleted
             && let Some(store) = store(cx)
@@ -1460,6 +1532,60 @@ impl ThreadModel {
         if !changes.is_empty() {
             cx.emit(ThreadModelEvent::Transcript);
             cx.notify();
+        }
+    }
+
+    /// What this thread's agent waits on the human for, as a paired phone
+    /// sees it, oldest first.
+    pub fn permission_infos(&self) -> Vec<PermissionInfo> {
+        self.pending_requests()
+            .into_iter()
+            .map(|(request, _)| {
+                let call = request
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| self.transcript.tool_call(id));
+                PermissionInfo {
+                    thread: self.id,
+                    title: self.display_title().to_string(),
+                    harness: self.harness.name.clone(),
+                    generation: self.agent_run,
+                    digest: call.map(call_digest),
+                    call: call.map(slim_call),
+                    since: self
+                        .permissions
+                        .get(&request.request_id)
+                        .map_or(0, |asked| asked.at_ms),
+                    request,
+                }
+            })
+            .collect()
+    }
+
+    /// When the turn under way started, in ms since 1970.
+    pub fn turn_since(&self) -> Option<i64> {
+        self.turn_started_ms.filter(|_| self.turn_started.is_some())
+    }
+
+    /// Whether the transcript is all here (see [`Self::ensure_loaded`]).
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// The thread's latest events, kept from now on.
+    pub fn feed(&mut self) -> &Feed {
+        self.feed.get_or_insert_default()
+    }
+
+    /// Stops keeping events for paired phones.
+    pub fn drop_feed(&mut self) {
+        self.feed = None;
+    }
+
+    /// The transcript was replaced rather than added to.
+    fn reset_feed(&mut self) {
+        if let Some(feed) = &mut self.feed {
+            feed.reset();
         }
     }
 
@@ -1490,24 +1616,23 @@ pub struct SignInOptions {
     pub api_key: Option<String>,
 }
 
-/// What Helm adds to a session: a swarm agent's MCP server and briefing,
-/// Xcode's tools in an Xcode project, and the saved API keys the agent may
-/// sign in with (returned too, for its environment). The Xcode check and
-/// the credential store are read side by side, in the background.
+/// What Helm adds to a session: its MCP server and briefing, for a swarm
+/// agent or in a repository with an architecture map, Xcode's tools in an
+/// Xcode project, and the saved API keys the agent may sign in with (returned
+/// too, for its environment), with whether it keeps the map. The checks on
+/// the folder and the credential store are read side by side, in the
+/// background.
 async fn session_setup(
     id: ThreadId,
-    in_swarm: bool,
     harness: &Harness,
     root: &Path,
     cx: &mut AsyncApp,
-) -> (SessionSetup, Vec<(String, String)>) {
-    // Asked for here, outside the thread's update, so the coordinator is free.
-    let mut setup = if in_swarm {
-        cx.update(|cx| swarms::swarms(cx).and_then(|swarms| swarms.read(cx).session_setup(id)))
-            .unwrap_or_default()
-    } else {
-        SessionSetup::default()
-    };
+) -> (SessionSetup, Vec<(String, String)>, bool) {
+    let arch = cx.update(|cx| AppState::global(cx).arch_tools()).then(|| {
+        let root = root.to_path_buf();
+        cx.background_executor()
+            .spawn(async move { crate::arch::kept_by(&root) })
+    });
     let keys = cx.update(|cx| app_state::api_keys(&harness.id, cx));
     let xcode = cx.update(|cx| AppState::global(cx).xcode_tools()).then(|| {
         let root = root.to_path_buf();
@@ -1515,6 +1640,19 @@ async fn session_setup(
             .spawn(async move { xcode::tools_for(&root) })
     });
     let keys = keys.await;
+    let arch = match arch {
+        Some(arch) => arch.await,
+        None => None,
+    };
+    let tracked = arch.is_some();
+    // Asked for here, outside the thread's update, so the coordinator is free.
+    let mut setup = cx
+        .update(|cx| {
+            let swarms = swarms::swarms(cx)?;
+            Some(swarms.read(cx).session_setup(id, &harness.name, arch))
+        })
+        .unwrap_or_default();
+    let keeps_arch = tracked && !setup.mcp_servers.is_empty();
     if let Some(xcode) = xcode
         && xcode.await
     {
@@ -1529,7 +1667,7 @@ async fn session_setup(
         });
     }
     setup.api_keys = keys.iter().map(|(variable, _)| variable.clone()).collect();
-    (setup, keys)
+    (setup, keys, keeps_arch)
 }
 
 fn store(cx: &Context<ThreadModel>) -> Option<Store> {
@@ -1549,69 +1687,6 @@ fn replay_tail(live: &Transcript) -> Vec<ThreadEvent> {
             _ => None,
         })
         .collect()
-}
-
-const HANDOFF_BUDGET: usize = 8000;
-const HANDOFF_ITEM_LIMIT: usize = 1200;
-
-/// A summary of the thread for an agent that can't see its history: one
-/// whose session was lost, or one taking over from `from` after a switch.
-fn handoff_context(transcript: &Transcript, from: Option<&str>, turn: u32) -> String {
-    let lines: Vec<String> = transcript
-        .items()
-        .iter()
-        .filter_map(|item| match item {
-            // The prompt for `turn` follows the summary, so it isn't in it.
-            Item::User { turn: prompt, .. } if *prompt == turn => None,
-            Item::User { text, .. } => Some(format!("User: {}", clip(text, HANDOFF_ITEM_LIMIT))),
-            Item::Agent { text, .. } => {
-                Some(format!("Assistant: {}", clip(text, HANDOFF_ITEM_LIMIT)))
-            }
-            Item::Tool(call) if call.status == ToolStatus::Completed => {
-                Some(format!("(Assistant used a tool: {})", call.title))
-            }
-            _ => None,
-        })
-        .collect();
-    let mut kept = Vec::new();
-    let mut used = 0;
-    for line in lines.iter().rev() {
-        used += line.len();
-        if used > HANDOFF_BUDGET {
-            break;
-        }
-        kept.push(line.as_str());
-    }
-    kept.reverse();
-    let opening = match from {
-        Some(agent) => format!(
-            "You're taking over this conversation from {agent}, another coding agent, working \
-             in the same folder. Its files already include that agent's changes: check `git \
-             status` and `git diff` before redoing anything. Pick up where it left off."
-        ),
-        None => "This conversation began in an earlier session you can no longer see.".into(),
-    };
-    let plan = if transcript.plan.is_empty() {
-        String::new()
-    } else {
-        let steps: Vec<String> = transcript
-            .plan
-            .iter()
-            .map(|entry| {
-                let mark = match entry.status {
-                    helm_core::PlanStatus::Completed => "[x]",
-                    helm_core::PlanStatus::InProgress => "[~]",
-                    helm_core::PlanStatus::Pending => "[ ]",
-                };
-                format!("{mark} {}", clip(&entry.content, 200))
-            })
-            .collect();
-        format!("\n\nThe plan so far:\n{}", steps.join("\n"))
-    };
-    format!(
-        "<helm-context>\n{opening} Its recent history, oldest first:\n\n{}{plan}\n</helm-context>\n\n",
-        kept.join("\n\n")
-    )
 }
 
 /// `path` (relative to `root` when not absolute) with its deepest existing
@@ -1643,15 +1718,20 @@ fn resolve_existing(root: &std::path::Path, path: &std::path::Path) -> PathBuf {
     }
 }
 
-fn clip(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
+/// Names a request after its tool call when the agent sent it without a
+/// title: the human has to see what they're asked about.
+fn name_request(request: &mut PermissionRequest, transcript: &Transcript) {
+    if !request.title.trim().is_empty() {
+        return;
     }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
+    request.title = request
+        .tool_call_id
+        .as_deref()
+        .and_then(|id| transcript.tool_call(id))
+        .map(|call| call.title.trim())
+        .filter(|title| !title.is_empty() && *title != helm_core::ToolCall::UNTITLED)
+        .unwrap_or("Permission requested")
+        .to_string();
 }
 
 fn with_stderr(message: String, stderr_tail: &str) -> String {
@@ -1674,78 +1754,34 @@ fn summarize_title(prompt: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip, handoff_context, resolve_existing};
-    use helm_core::{ThreadEvent, Transcript, TurnOrigin};
+    use super::{name_request, resolve_existing};
+    use helm_core::{PermissionRequest, ThreadEvent, ToolCallPatch, ToolKind, Transcript};
 
     #[test]
-    fn handoff_summarizes_the_conversation_before_the_prompt_it_goes_with() {
+    fn a_request_without_a_title_is_named_after_its_call() {
         let mut transcript = Transcript::new();
-        transcript.apply(&ThreadEvent::UserPrompt {
-            turn: 1,
-            text: "Fix the login bug".into(),
-            origin: TurnOrigin::User,
-        });
-        transcript.apply(&ThreadEvent::AgentMessageChunk {
-            message_id: None,
-            text: "Fixed it in auth.rs".into(),
-        });
-        // The next prompt already shows; it follows the summary.
-        transcript.apply(&ThreadEvent::UserPrompt {
-            turn: 2,
-            text: "Now add a test for it".into(),
-            origin: TurnOrigin::User,
-        });
-        let context = handoff_context(&transcript, None, 2);
-        assert!(context.starts_with("<helm-context>"));
-        assert!(context.contains("User: Fix the login bug"));
-        assert!(context.contains("Assistant: Fixed it in auth.rs"));
-        assert!(!context.contains("Now add a test"));
-    }
-
-    #[test]
-    fn a_new_agent_hears_who_it_takes_over_from_and_the_plan() {
-        let mut transcript = Transcript::new();
-        transcript.apply(&ThreadEvent::UserPrompt {
-            turn: 1,
-            text: "Add dark mode".into(),
-            origin: TurnOrigin::User,
-        });
-        transcript.apply(&ThreadEvent::Plan {
-            entries: vec![
-                helm_core::PlanEntry {
-                    content: "Add the theme switch".into(),
-                    status: helm_core::PlanStatus::Completed,
-                    priority: "medium".into(),
-                },
-                helm_core::PlanEntry {
-                    content: "Restyle the settings page".into(),
-                    status: helm_core::PlanStatus::Pending,
-                    priority: "medium".into(),
-                },
-            ],
-        });
-        let context = handoff_context(&transcript, Some("Claude Code"), 2);
-        assert!(context.contains("taking over this conversation from Claude Code"));
-        assert!(context.contains("git diff"));
-        assert!(context.contains("[x] Add the theme switch"));
-        assert!(context.contains("[ ] Restyle the settings page"));
-        assert!(context.contains("User: Add dark mode"));
-    }
-
-    #[test]
-    fn handoff_keeps_the_most_recent_lines_within_budget() {
-        let mut transcript = Transcript::new();
-        for turn in 0..200 {
-            transcript.apply(&ThreadEvent::UserPrompt {
-                turn,
-                text: format!("message {turn} {}", "x".repeat(200)),
-                origin: TurnOrigin::User,
-            });
+        for (id, title) in [("a", Some("mcp.github.delete_repo")), ("b", None)] {
+            transcript.apply(&ThreadEvent::ToolCallUpdate(ToolCallPatch {
+                id: id.into(),
+                title: title.map(str::to_string),
+                ..ToolCallPatch::default()
+            }));
         }
-        let context = handoff_context(&transcript, None, 200);
-        assert!(context.len() < super::HANDOFF_BUDGET + 400);
-        assert!(context.contains("message 199"));
-        assert!(!context.contains("message 0 "));
+        let named = |title: &str, call: &str| {
+            let mut request = PermissionRequest {
+                request_id: 1,
+                tool_call_id: Some(call.into()),
+                title: title.into(),
+                tool_kind: ToolKind::Execute,
+                options: Vec::new(),
+            };
+            name_request(&mut request, &transcript);
+            request.title
+        };
+        assert_eq!(named("", "a"), "mcp.github.delete_repo");
+        assert_eq!(named("Run it?", "a"), "Run it?");
+        assert_eq!(named("", "b"), "Permission requested");
+        assert_eq!(named(" ", "gone"), "Permission requested");
     }
 
     #[cfg(unix)]
@@ -1769,11 +1805,5 @@ mod tests {
         assert!(is_within(&root, &absolute));
         let dotted = resolve_existing(&worktree, std::path::Path::new("src/../escape/x"));
         assert!(!is_within(&root, &dotted));
-    }
-
-    #[test]
-    fn clip_respects_character_boundaries() {
-        assert_eq!(clip("héllo", 2), "h…");
-        assert_eq!(clip("short", 10), "short");
     }
 }

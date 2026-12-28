@@ -7,21 +7,30 @@ default-members = ["crates/helm-app"]
 version = "0.2.3"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.91"
 
 [workspace.dependencies]
 # Internal crates
 helm-core = { path = "crates/helm-core" }
 helm-acp = { path = "crates/helm-acp" }
+helm-arch = { path = "crates/helm-arch" }
 helm-harness = { path = "crates/helm-harness" }
 helm-store = { path = "crates/helm-store" }
 helm-git = { path = "crates/helm-git" }
 helm-mcp = { path = "crates/helm-mcp" }
 helm-sim = { path = "crates/helm-sim" }
+helm-remote = { path = "crates/helm-remote", default-features = false }
+helm-remote-proto = { path = "crates/helm-remote-proto" }
+helm-remote-client = { path = "crates/helm-remote-client" }
 
 # Fast-moving dependencies are pinned exactly; upgrade them deliberately.
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["component", "assets"] }
 agent-client-protocol = { version = "=5.6.1", features = ["stdio", "unstable_end_turn_token_usage"] }
+# Remote access. No default features: they'd bring `ring`, which has no
+# post-quantum key exchange. `noq` is iroh's QUIC, for reading which key
+# exchange a connection used; keep it on iroh's own version.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs", "fast-apple-datapath", "portmapper"] }
+noq = { version = "=1.7.0", default-features = false }
 
 anyhow = "1.0.105"
 async-channel = "2.5.0"
@@ -29,6 +38,7 @@ dirs = "7.0.0"
 futures = "0.3.34"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1.55", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 ulid = { version = "3.0.0", features = ["serde"] }

@@ -1,6 +1,8 @@
 //! The main window: sidebar of projects and threads, the active thread, and
 //! the rail with everything that needs you.
 
+pub mod remote;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -24,10 +26,12 @@ use crate::actions::{
     OpenSettings, PreviousThread, StopTurn, ToggleRail, ToggleSidebar,
 };
 use crate::app_state::AppState;
+use crate::arch::architecture;
+use crate::arch_view::{ArchEvent, ArchPanel};
 use crate::changes::ChangesPanel;
 use crate::command_palette::{Palette, PaletteAction, PaletteEvent, PaletteTarget, PaletteThread};
 use crate::files::{FilePreview, FilesEvent, FilesPanel};
-use crate::harness_settings::{HarnessSettings, SettingsEvent};
+use crate::harness_settings::{HarnessSettings, SettingsEvent, SettingsTab};
 use crate::items::{self, icon};
 use crate::login_terminal::{LoginEvent, LoginRequest, LoginTerminal, login_label};
 use crate::notify::{self, Alert, Moment, Notifier, Target};
@@ -149,6 +153,20 @@ struct PendingAsk {
     since: Instant,
 }
 
+/// Something only the human can move along: a card in "Waiting on you", here
+/// and on a paired phone.
+enum Waiting {
+    PausedSwarm {
+        swarm: SwarmId,
+        title: String,
+        reason: String,
+    },
+    SignIn(Entity<ThreadModel>),
+    Ask(PendingAsk),
+    Merge(SwarmId, helm_core::swarm::MergeRequest),
+    Message(SwarmId, helm_core::swarm::SwarmMessage),
+}
+
 pub struct Workspace {
     projects: Vec<Project>,
     views: HashMap<ThreadId, Entity<ThreadView>>,
@@ -195,6 +213,8 @@ impl Workspace {
         let swarms = cx.new(Swarms::new);
         cx.set_global(SwarmsGlobal(swarms.clone()));
         let watch_swarms = cx.observe(&swarms, |_, _, cx| cx.notify());
+        let arch = architecture(cx);
+        let watch_arch = cx.observe(&arch, |_, _, cx| cx.notify());
         let archived = cx.subscribe_in(
             &swarms,
             window,
@@ -229,7 +249,7 @@ impl Workspace {
             notifier: Notifier::default(),
             focus_handle: cx.focus_handle(),
             _clock: clock,
-            _subscriptions: vec![watch_swarms, workers, archived],
+            _subscriptions: vec![watch_swarms, watch_arch, workers, archived],
         };
         workspace.listen_for_notices(window, cx);
         workspace.restore(window, cx);
@@ -388,6 +408,13 @@ impl Workspace {
                 {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
+                // And its map, by a merge or a checkout.
+                if matches!(event, ThreadModelEvent::Status)
+                    && thread.read(cx).status == ThreadStatus::Idle
+                {
+                    let root = thread.read(cx).root.clone();
+                    architecture(cx).update(cx, |arch, cx| arch.refresh(&root, cx));
+                }
                 cx.notify();
             },
         ));
@@ -446,7 +473,7 @@ impl Workspace {
     fn thread_status_changed(&mut self, thread: &Entity<ThreadModel>, cx: &mut Context<Self>) {
         let (id, status) = {
             let thread = thread.read(cx);
-            (thread.id, thread.status.clone())
+            (thread.id, thread.status)
         };
         if status != ThreadStatus::NeedsApproval {
             self.notifier.answered(id, cx);
@@ -642,6 +669,19 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Opens settings at the Remote access tab.
+    pub fn show_remote_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_none() {
+            self.toggle_settings(&OpenSettings, window, cx);
+        }
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |settings, cx| {
+                settings.tab = SettingsTab::Remote;
+                cx.notify();
+            });
+        }
+    }
+
     fn open_login(&mut self, request: LoginRequest, window: &mut Window, cx: &mut Context<Self>) {
         let terminal = cx.new(|cx| LoginTerminal::new(request, window, cx));
         self._subscriptions.push(cx.subscribe_in(
@@ -734,7 +774,7 @@ impl Workspace {
                 SwarmSheetEvent::Start(plan) => {
                     let plan = SwarmPlan::clone(plan);
                     this.close_swarm_sheet(window, cx);
-                    this.start_swarm(plan, window, cx);
+                    this.start_swarm(plan, true, window, cx).detach();
                 }
             },
         ));
@@ -752,10 +792,17 @@ impl Workspace {
     }
 
     /// Creates a swarm's worktrees (off the UI thread), then its agents'
-    /// threads, and starts its first agent: the lead, or the first peer.
-    fn start_swarm(&mut self, plan: SwarmPlan, window: &mut Window, cx: &mut Context<Self>) {
+    /// threads, and starts its first agent: the lead, or the first peer,
+    /// whose thread this returns. With `show`, it opens here.
+    fn start_swarm(
+        &mut self,
+        plan: SwarmPlan,
+        show: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<ThreadId>> {
         let Some(project) = self.projects.iter().find(|p| p.id == plan.project) else {
-            return;
+            return Task::ready(None);
         };
         let (project_name, root) = (project.name.clone(), project.root.clone());
         let mut swarm = Swarm::new(
@@ -799,7 +846,7 @@ impl Workspace {
         // Peers' branches are combined into an integration branch at the
         // end, as a lead's workers are along the way.
         let combine_into = (!led).then(|| format!("helm/{slug}/integration"));
-        let task = cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let made = cx
                 .background_executor()
                 .spawn({
@@ -829,28 +876,29 @@ impl Workspace {
                     }
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_swarm(swarm, plan, handles, made, window, cx)
-            });
-        });
-        task.detach();
+            this.update_in(cx, |this, window, cx| {
+                this.finish_swarm(swarm, plan, handles, made, show, window, cx)
+            })
+            .ok()
+            .flatten()
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_swarm(
         &mut self,
         mut swarm: Swarm,
         plan: SwarmPlan,
         handles: Vec<String>,
         worktrees: (Vec<(PathBuf, String)>, Option<String>, Option<String>),
+        show: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<ThreadId> {
         let (made, error, base) = worktrees;
         // All agents get a worktree, or none do.
         let made = if error.is_some() { Vec::new() } else { made };
-        let Some(project) = self.projects.iter().find(|p| p.id == plan.project) else {
-            return;
-        };
+        let project = self.projects.iter().find(|p| p.id == plan.project)?;
         let (name, root) = (project.name.clone(), project.root.clone());
         let role = if plan.kind == SwarmKind::Orchestrated {
             SwarmRole::Lead
@@ -941,12 +989,15 @@ impl Workspace {
             });
         }
         self.swarms.update(cx, |swarms, cx| swarms.kickoff(id, cx));
-        if let Some(first) = threads.first() {
-            let first = first.read(cx).id;
-            self.activate(first, window, cx);
+        let first = threads.first().map(|first| first.read(cx).id);
+        if show {
+            if let Some(first) = first {
+                self.activate(first, window, cx);
+            }
+            self.open_tab(RailTab::Agents, cx);
         }
-        self.open_tab(RailTab::Agents, cx);
         cx.notify();
+        first
     }
 
     /// A lead started a worker: make its worktree (from the lead's branch)
@@ -1133,6 +1184,8 @@ impl Workspace {
         }
         view.update(cx, |view, cx| view.focus_composer(window, cx));
         let root = thread.read(cx).root.clone();
+        // So the Arch tab can say what's waiting before it's opened.
+        architecture(cx).update(cx, |arch, cx| arch.refresh(&root, cx));
         self.refresh_branch(root, cx);
         cx.notify();
     }
@@ -1485,6 +1538,9 @@ impl Workspace {
         for thread in &project.threads {
             thread.update(cx, |thread, cx| thread.delete(cx));
         }
+        for id in &ids {
+            self.swarms.read(cx).forget(*id);
+        }
         let swarms: Vec<SwarmId> = self
             .swarms
             .read(cx)
@@ -1524,6 +1580,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.views.remove(&id);
+        self.swarms.read(cx).forget(id);
         if self.active == Some(id) {
             self.active = None;
             let remaining = self.ordered_threads(cx);
@@ -1559,6 +1616,7 @@ impl Workspace {
         for tab in tab.iter().flat_map(|tabs| tabs.split(',')) {
             match tab.trim() {
                 "files" => self.open_tab(RailTab::Files, cx),
+                "arch" => self.open_tab(RailTab::Arch, cx),
                 "thread" => self.open_tab(RailTab::Thread, cx),
                 "agents" => self.open_tab(RailTab::Agents, cx),
                 "tasks" => self.open_tab(RailTab::Tasks, cx),
@@ -2465,7 +2523,7 @@ impl Workspace {
         }
 
         let waiting = self.waiting_count(cx);
-        let nav_row = |id: &'static str, name: IconName, label: &'static str| {
+        let nav_row = |id: &'static str, name: IconName, label: SharedString| {
             h_flex()
                 .id(id)
                 .w_full()
@@ -2478,7 +2536,7 @@ impl Workspace {
                 .hover(|style| style.bg(palette::hover()).text_color(palette::text()))
                 .cursor_pointer()
                 .child(icon(name))
-                .child(div().flex_1().child(label))
+                .child(div().flex_1().min_w_0().truncate().child(label))
         };
         let shortcut =
             |keys: &'static str| div().text_xs().text_color(palette::subtle()).child(keys);
@@ -2488,7 +2546,7 @@ impl Workspace {
             .pb_3()
             .gap(px(1.))
             .child(
-                nav_row("nav-new-thread", IconName::SquarePen, "New thread")
+                nav_row("nav-new-thread", IconName::SquarePen, "New thread".into())
                     .text_color(palette::text())
                     .child(shortcut("⌘N"))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2496,14 +2554,14 @@ impl Workspace {
                     })),
             )
             .child(
-                nav_row("nav-search", IconName::Search, "Search")
+                nav_row("nav-search", IconName::Search, "Search".into())
                     .child(shortcut("⌘K"))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.toggle_palette(&OpenPalette, window, cx)
                     })),
             )
             .child(
-                nav_row("nav-waiting", IconName::Inbox, "Waiting on you")
+                nav_row("nav-waiting", IconName::Inbox, "Waiting on you".into())
                     .when(waiting > 0, |row| {
                         row.child(
                             div()
@@ -2545,16 +2603,39 @@ impl Workspace {
                         this.open_project(&OpenProject, window, cx)
                     })),
             );
-        let footer = div()
+        let phones = crate::remote::remote(cx)
+            .map(|remote| remote.read(cx).connected())
+            .unwrap_or_default();
+        let footer = v_flex()
             .p_2()
             .border_t_1()
             .border_color(palette::hairline())
+            // Whoever sits here should know someone is following along.
+            .when(!phones.is_empty(), |footer| {
+                footer.child(
+                    nav_row(
+                        "nav-phones",
+                        IconName::Smartphone,
+                        match &phones[..] {
+                            [phone] => format!("{phone} is connected").into(),
+                            phones => format!("{} phones are connected", phones.len()).into(),
+                        },
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.show_remote_settings(window, cx),
+                    )),
+                )
+            })
             .child(
-                nav_row("nav-settings", IconName::Settings2, "Agents and settings")
-                    .child(shortcut("⌘,"))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.toggle_settings(&OpenSettings, window, cx)
-                    })),
+                nav_row(
+                    "nav-settings",
+                    IconName::Settings2,
+                    "Agents and settings".into(),
+                )
+                .child(shortcut("⌘,"))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.toggle_settings(&OpenSettings, window, cx)
+                })),
             );
 
         v_flex()
@@ -2677,13 +2758,38 @@ impl Workspace {
             .collect()
     }
 
-    fn waiting_count(&self, cx: &App) -> usize {
+    /// Everything waiting for the human, in the order it's shown.
+    fn waiting(&self, cx: &App) -> Vec<Waiting> {
         let swarms = self.swarms.read(cx);
-        self.pending_asks(cx).len()
-            + self.pending_sign_ins(cx).len()
-            + swarms.paused().len()
-            + swarms.human_inbox().len()
-            + swarms.merge_requests().len()
+        let paused =
+            swarms
+                .paused()
+                .into_iter()
+                .map(|(swarm, title, reason)| Waiting::PausedSwarm {
+                    swarm,
+                    title,
+                    reason,
+                });
+        let sign_ins = self.pending_sign_ins(cx).into_iter().map(Waiting::SignIn);
+        let asks = self.pending_asks(cx).into_iter().map(Waiting::Ask);
+        let merges = swarms
+            .merge_requests()
+            .into_iter()
+            .map(|(swarm, request)| Waiting::Merge(swarm, request));
+        let inbox = swarms
+            .human_inbox()
+            .into_iter()
+            .map(|(swarm, message)| Waiting::Message(swarm, message));
+        paused
+            .chain(sign_ins)
+            .chain(asks)
+            .chain(merges)
+            .chain(inbox)
+            .collect()
+    }
+
+    fn waiting_count(&self, cx: &App) -> usize {
+        self.waiting(cx).len()
     }
 
     fn render_merge_request(
@@ -2714,6 +2820,7 @@ impl Workspace {
             .thread(swarm, &request.handle)
             .map(|thread| thread.read(cx).id);
         let merging = swarms.is_merging(swarm, &request.handle);
+        let started = swarms.merge_started(swarm, &request.handle);
         let notice = swarms.notices.get(&swarm).cloned();
         let handle = request.handle.clone();
         v_flex()
@@ -2765,7 +2872,7 @@ impl Workspace {
                                 move |this, _: &ClickEvent, _, cx| {
                                     let handle = handle.clone();
                                     this.swarms.update(cx, |swarms, cx| {
-                                        swarms.approve_merge(swarm, &handle, cx)
+                                        swarms.approve_merge(swarm, &handle, None, cx)
                                     })
                                 }
                             })),
@@ -2789,6 +2896,7 @@ impl Workspace {
                         .label("Decline")
                         .ghost()
                         .small()
+                        .disabled(started)
                         .on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 let handle = handle.clone();
@@ -3054,9 +3162,14 @@ impl Workspace {
             .entry(root.to_path_buf())
             .or_insert_with(|| Folder {
                 tabs: if in_swarm {
-                    vec![RailTab::Agents, RailTab::Tasks, RailTab::Changes]
+                    vec![
+                        RailTab::Agents,
+                        RailTab::Tasks,
+                        RailTab::Changes,
+                        RailTab::Arch,
+                    ]
                 } else {
-                    vec![RailTab::Changes]
+                    vec![RailTab::Changes, RailTab::Arch]
                 },
                 ..Folder::default()
             })
@@ -3115,8 +3228,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// A tab coming into view catches up: Changes looks at the folder again.
+    /// A tab coming into view catches up: Changes and Arch look at the folder
+    /// again.
     fn tab_shown(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if let Some(folder) = self.folders.get(root)
+            && matches!(folder.tabs.get(folder.active), Some(RailTab::Arch))
+        {
+            architecture(cx).update(cx, |arch, cx| arch.refresh(root, cx));
+        }
         if let Some(folder) = self.folders.get(root)
             && matches!(folder.tabs.get(folder.active), Some(RailTab::Changes))
             && let Some(panel) = &folder.changes
@@ -3198,11 +3317,17 @@ impl Workspace {
 
     /// The palette, already searching files.
     fn open_file_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_file_search_at("", window, cx);
+    }
+
+    /// The palette, already searching files for `query`.
+    fn open_file_search_at(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.is_none() {
             self.open_palette(window, cx);
         }
         if let Some(palette) = &self.palette {
-            palette.update(cx, |palette, cx| palette.type_query("/".into(), window, cx));
+            let query = format!("/{query}");
+            palette.update(cx, |palette, cx| palette.type_query(query, window, cx));
         }
     }
 
@@ -3268,11 +3393,101 @@ impl Workspace {
                 self.folder(&root, cx).files = Some(panel.clone());
                 Some(panel.into())
             }
+            RailTab::Arch => {
+                let panel = match &self.folder(&root, cx).arch {
+                    Some(panel) => panel.clone(),
+                    None => self.arch_panel(&root, window, cx),
+                };
+                let threads: HashSet<ThreadId> = self
+                    .projects
+                    .iter()
+                    .flat_map(|project| &project.threads)
+                    .map(|thread| thread.read(cx).id)
+                    .collect();
+                panel.update(cx, |panel, cx| panel.set_threads(threads, cx));
+                Some(panel.into())
+            }
             RailTab::Thread => None,
             RailTab::File { view, .. } => Some(view.into()),
             RailTab::Terminal { view, .. } => Some(view.into()),
             RailTab::Simulator => Some(simulator::view(cx).into()),
         }
+    }
+
+    /// The Arch tab's panel for a folder.
+    fn arch_panel(
+        &mut self,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ArchPanel> {
+        let own = self.projects.iter().any(|project| project.root == root);
+        let folder = root.to_path_buf();
+        let panel = cx.new(|cx| ArchPanel::new(folder.clone(), own, cx));
+        self._subscriptions.push(cx.subscribe_in(
+            &panel,
+            window,
+            move |this, _, event: &ArchEvent, window, cx| match event {
+                ArchEvent::Map => this.map_repository(folder.clone(), window, cx),
+                ArchEvent::OpenFile(path) => {
+                    this.open_preview(folder.clone(), path.clone(), None, cx)
+                }
+                ArchEvent::OpenFolder(path) => {
+                    this.open_file_search_at(&format!("{path}/"), window, cx)
+                }
+                ArchEvent::OpenThread(thread) => this.activate(*thread, window, cx),
+                ArchEvent::Write { thread, text } => {
+                    if let Some(thread) = thread {
+                        this.activate(*thread, window, cx);
+                    }
+                    if let Some(view) = this.active.and_then(|id| this.views.get(&id)) {
+                        view.update(cx, |view, cx| view.add_to_draft(text, window, cx));
+                    }
+                }
+            },
+        ));
+        self.folder(root, cx).arch = Some(panel.clone());
+        panel
+    }
+
+    /// Starts tracking a project's architecture, and a thread that maps it.
+    fn map_repository(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let start = architecture(cx).update(cx, |arch, cx| arch.start(&root, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = start.await {
+                tracing::error!(%error, "could not start an architecture map");
+                let answer = this.update_in(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        "Helm couldn't start the map",
+                        Some(&format!("Making .helm/arch failed: {error}")),
+                        &["OK"],
+                        cx,
+                    )
+                });
+                if let Ok(answer) = answer {
+                    let _ = answer.await;
+                }
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(project) = this
+                    .projects
+                    .iter()
+                    .find(|project| project.root == root)
+                    .map(|project| project.id)
+                else {
+                    return;
+                };
+                this.new_thread_in(project, window, cx);
+                if let Some(thread) = this.active_thread(cx) {
+                    thread.update(cx, |thread, cx| {
+                        thread.send_prompt(helm_core::arch::MAP_PROMPT.into(), cx)
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     /// Shows a file in a rail tab of its own; a file already open is shown
@@ -3397,6 +3612,7 @@ impl Workspace {
                 }
                 PaletteAction::ShowChanges => self.open_tab(RailTab::Changes, cx),
                 PaletteAction::ShowFiles => self.open_tab(RailTab::Files, cx),
+                PaletteAction::ShowArch => self.open_tab(RailTab::Arch, cx),
                 PaletteAction::StopTurn => {
                     if let Some(thread) = self.active_thread(cx) {
                         thread.update(cx, |thread, cx| thread.cancel(cx));
@@ -3474,9 +3690,11 @@ impl Workspace {
                     helm_core::swarm::MergePolicy::AskHuman
                 },
             },
+            true,
             window,
             cx,
-        );
+        )
+        .detach();
     }
 
     /// Opens the Agents page, on the registry tab with `query` when given
@@ -3712,36 +3930,21 @@ impl Workspace {
 
     /// Everything waiting on the human, across threads and swarms.
     fn render_waiting(&self, cx: &mut Context<Self>) -> AnyElement {
-        let asks = self.pending_asks(cx);
-        let sign_ins = self.pending_sign_ins(cx);
-        let (paused, inbox, merges) = {
-            let swarms = self.swarms.read(cx);
-            (
-                swarms.paused(),
-                swarms.human_inbox(),
-                swarms.merge_requests(),
-            )
-        };
-        let mut cards: Vec<AnyElement> = paused
+        let cards: Vec<AnyElement> = self
+            .waiting(cx)
             .into_iter()
-            .map(|(swarm, title, reason)| self.render_paused_swarm(swarm, title, reason, cx))
+            .map(|waiting| match waiting {
+                Waiting::PausedSwarm {
+                    swarm,
+                    title,
+                    reason,
+                } => self.render_paused_swarm(swarm, title, reason, cx),
+                Waiting::SignIn(thread) => self.render_sign_in_ask(thread, cx),
+                Waiting::Ask(ask) => self.render_ask(ask, cx),
+                Waiting::Merge(swarm, request) => self.render_merge_request(swarm, request, cx),
+                Waiting::Message(swarm, message) => self.render_human_message(swarm, message, cx),
+            })
             .collect();
-        cards.extend(
-            sign_ins
-                .into_iter()
-                .map(|thread| self.render_sign_in_ask(thread, cx)),
-        );
-        cards.extend(asks.into_iter().map(|ask| self.render_ask(ask, cx)));
-        cards.extend(
-            merges
-                .into_iter()
-                .map(|(swarm, request)| self.render_merge_request(swarm, request, cx)),
-        );
-        cards.extend(
-            inbox
-                .into_iter()
-                .map(|(swarm, message)| self.render_human_message(swarm, message, cx)),
-        );
         if cards.is_empty() {
             return v_flex()
                 .items_center()
@@ -3842,6 +4045,16 @@ impl Workspace {
                     )
                     .child(
                         add(
+                            "rail-empty-arch",
+                            RailTab::Arch.label(),
+                            RailTab::Arch.icon(),
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.open_tab(RailTab::Arch, cx),
+                        )),
+                    )
+                    .child(
+                        add(
                             "rail-empty-files",
                             RailTab::Files.label(),
                             RailTab::Files.icon(),
@@ -3899,6 +4112,11 @@ impl Workspace {
                     RailTab::File { path, .. } => Some(SharedString::from(path.clone())),
                     _ => None,
                 };
+                // Decisions agents made that nobody has looked at.
+                let count = match tab {
+                    RailTab::Arch => architecture(cx).read(cx).unreviewed(&root),
+                    _ => 0,
+                };
                 let (select, close) = (this.clone(), this.clone());
                 let (select_root, close_root) = (root.clone(), root.clone());
                 let (select_tab, close_tab) = (tab.clone(), tab.clone());
@@ -3908,7 +4126,7 @@ impl Workspace {
                     tab.label(),
                     tooltip,
                     selected,
-                    0,
+                    count,
                     move |window, cx| {
                         select.update(cx, |this, cx| {
                             this.select_tab(select_root.clone(), &select_tab, window, cx)
@@ -3949,6 +4167,7 @@ impl Workspace {
                 }
                 menu = menu
                     .item(item(RailTab::Changes))
+                    .item(item(RailTab::Arch))
                     .item(item(RailTab::Files))
                     .item({
                         let this = this.clone();
@@ -4279,6 +4498,8 @@ enum RailTab {
     Tasks,
     /// The folder's uncommitted changes, as diffs.
     Changes,
+    /// The architecture of the folder's repository.
+    Arch,
     /// The folder's file tree.
     Files,
     /// The active thread's agent, settings and usage.
@@ -4313,6 +4534,7 @@ impl RailTab {
             Self::Agents => "Agents".into(),
             Self::Tasks => "Tasks".into(),
             Self::Changes => "Changes".into(),
+            Self::Arch => "Arch".into(),
             Self::Files => "Files".into(),
             Self::Thread => "Thread".into(),
             Self::File { path, .. } => path.rsplit('/').next().unwrap_or(path).to_string().into(),
@@ -4327,6 +4549,7 @@ impl RailTab {
             Self::Agents => IconName::UsersRound,
             Self::Tasks => IconName::ListChecks,
             Self::Changes => IconName::GitCompare,
+            Self::Arch => IconName::Network,
             Self::Files => IconName::Folder,
             Self::Thread => IconName::Info,
             Self::File { .. } => IconName::FileText,
@@ -4337,8 +4560,8 @@ impl RailTab {
 }
 
 /// What the workspace keeps for one folder (a project's root or a
-/// worktree): its rail tabs, its Changes and Files panels once shown, and
-/// the branch checked out there.
+/// worktree): its rail tabs, its Changes, Arch and Files panels once shown,
+/// and the branch checked out there.
 #[derive(Default)]
 struct Folder {
     tabs: Vec<RailTab>,
@@ -4346,6 +4569,7 @@ struct Folder {
     /// Terminals opened here so far, for naming the next one.
     terminals: usize,
     changes: Option<Entity<ChangesPanel>>,
+    arch: Option<Entity<ArchPanel>>,
     files: Option<Entity<FilesPanel>>,
     branch: Option<String>,
     branch_checked: Option<Instant>,

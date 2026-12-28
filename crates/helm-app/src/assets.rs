@@ -9,16 +9,19 @@ use gpui_kit::{AssetSource, Result, SharedString};
 icon_assets!(
     pub ExtraIcons,
     [
+        AppWindow,
         Archive,
         ArchiveRestore,
         ArrowRightLeft,
         Blocks,
+        Box,
         Brain,
         Circle,
         CircleDashed,
         CircleDot,
         CircleStop,
         Clock,
+        Database,
         Download,
         FilePen,
         FilePenLine,
@@ -37,7 +40,9 @@ icon_assets!(
         Move,
         Package,
         Pencil,
+        Route,
         Send,
+        Server,
         ShieldAlert,
         ShieldCheck,
         SlidersHorizontal,
@@ -48,6 +53,7 @@ icon_assets!(
         TextSearch,
         Trash,
         UsersRound,
+        Workflow,
         Wrench,
     ]
 );

@@ -273,7 +273,14 @@ pub struct ToolReply {
 }
 
 impl ToolReply {
-    fn error(text: impl Into<String>) -> Self {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            is_error: false,
+            text: text.into(),
+        }
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
         Self {
             is_error: true,
             text: text.into(),

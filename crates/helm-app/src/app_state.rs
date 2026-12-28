@@ -13,13 +13,14 @@ use gpui_kit::{App, AsyncApp, Global, Task};
 use helm_acp::{AgentLaunch, AgentOutput, SessionReady, SessionSetup, SignOut};
 use helm_core::{ConfigOption, ModelSettings};
 use helm_harness::{
-    Availability, Catalog, Environment, FetchOutcome, Harness, HarnessPrefs, RegistryCache,
+    Availability, Catalog, Cli, Environment, FetchOutcome, Harness, HarnessPrefs, RegistryCache,
     RegistryEntry, load_overrides, overrides_path, resolve_login_shell_env,
 };
 use helm_store::Store;
 
 /// The setting that turns Xcode's tools for agents off ("off").
 const XCODE_TOOLS_KEY: &str = "tools.xcode";
+const ARCH_TOOLS_KEY: &str = "tools.architecture";
 /// The setting that turns notifications and the Dock badge off ("off").
 const NOTIFICATIONS_KEY: &str = "notifications";
 /// The setting that holds [`HarnessPrefs`].
@@ -32,6 +33,8 @@ const MODEL_SETTINGS_KEY: &str = "agent-model-settings";
 const SIGN_OUT_KEY: &str = "agent-sign-out";
 /// The setting that holds the version of each agent Helm last saw.
 const VERSIONS_KEY: &str = "agent-versions";
+/// The setting that holds the size of each agent's context window.
+const WINDOWS_KEY: &str = "agent-context-windows";
 /// How long Helm waits for an agent it starts only to learn its settings,
 /// or to sign out.
 const LEARN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,6 +51,10 @@ pub struct AppState {
     /// Each harness's state on this machine (every harness Helm knows), once
     /// the environment is known.
     status: HashMap<String, HarnessStatus>,
+    /// The agent each adapter runs, as last looked up (see [`find_cli`]).
+    clis: HashMap<String, Cli>,
+    /// How many tokens each agent's context holds, as its last session said.
+    windows: HashMap<String, u64>,
     /// Where threads are saved; `None` if the database could not be opened.
     store: Option<Store>,
     registry: Vec<RegistryEntry>,
@@ -82,6 +89,8 @@ pub struct AppState {
     can_sign_out: HashSet<String>,
     /// Whether agents in Xcode projects get Xcode's tools.
     xcode_tools: bool,
+    /// Whether agents keep the architecture map of repositories that have one.
+    arch_tools: bool,
     /// Whether Helm tells the human, while it's in the background, when a
     /// thread finishes or needs approval (see notify.rs).
     notifications: bool,
@@ -110,11 +119,34 @@ impl AppState {
         self.xcode_tools
     }
 
+    pub fn arch_tools(&self) -> bool {
+        self.arch_tools
+    }
+
+    /// Takes effect for agents started from now on.
+    pub fn set_arch_tools(&mut self, on: bool) {
+        self.arch_tools = on;
+        if let Some(store) = &self.store {
+            store.set_setting(ARCH_TOOLS_KEY, if on { "on" } else { "off" });
+        }
+    }
+
     /// Turns Xcode's tools for agents on or off, for agents started from now on.
     pub fn set_xcode_tools(&mut self, on: bool) {
         self.xcode_tools = on;
         if let Some(store) = &self.store {
             store.set_setting(XCODE_TOOLS_KEY, if on { "on" } else { "off" });
+        }
+    }
+
+    /// A setting as it was saved.
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.store.as_ref()?.setting(key).ok().flatten()
+    }
+
+    pub fn save_setting(&self, key: &str, value: &str) {
+        if let Some(store) = &self.store {
+            store.set_setting(key, value);
         }
     }
 
@@ -175,6 +207,26 @@ impl AppState {
         helm_core::reasoning_setting(&self.settings_for_model(harness, model)).cloned()
     }
 
+    /// The agent `harness`'s adapter runs, and its version, once it's known.
+    pub fn cli(&self, harness: &str) -> Option<&Cli> {
+        self.clis.get(harness)
+    }
+
+    /// How many tokens `harness`'s context holds, once a session has said.
+    pub fn context_window(&self, harness: &str) -> Option<u64> {
+        self.windows.get(harness).copied()
+    }
+
+    pub fn note_context_window(&mut self, harness: &str, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        self.windows.insert(harness.to_string(), tokens);
+        if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.windows)) {
+            store.set_setting(WINDOWS_KEY, &json);
+        }
+    }
+
     /// Whether Helm is starting `harness` to learn its settings.
     pub fn is_learning(&self, harness: &str) -> bool {
         self.learning.contains(harness)
@@ -217,14 +269,15 @@ impl AppState {
         }
     }
 
-    /// Notes the version of `harness` a session of it reported. When it
-    /// differs from the version Helm saw before (it was updated while Helm
-    /// ran, say), what Helm learned about its models is forgotten, and true
-    /// says to learn it again.
+    /// Notes the version of `harness` a session of it reported, and of the
+    /// agent behind it when it's an adapter. When they differ from what Helm
+    /// saw before (one was updated while Helm ran, say), what Helm learned
+    /// about its models is forgotten, and true says to learn it again.
     pub fn note_version(&mut self, harness: &str, version: Option<&str>) -> bool {
-        let Some(version) = version else {
+        let Some(version) = full_version(version, self.cli(harness)) else {
             return false;
         };
+        let version = version.as_str();
         let before = self
             .versions
             .insert(harness.to_string(), version.to_string());
@@ -528,6 +581,8 @@ pub fn init(cx: &mut App) {
         prefs,
         listed: Rc::from([]),
         status: HashMap::new(),
+        clis: HashMap::new(),
+        windows: HashMap::new(),
         store,
         registry: cached.entries,
         registry_checked: cached.checked_at,
@@ -543,11 +598,17 @@ pub fn init(cx: &mut App) {
         refreshed: HashSet::new(),
         can_sign_out: HashSet::new(),
         xcode_tools: true,
+        arch_tools: true,
         notifications: true,
     };
     if let Some(store) = &state.store {
         state.xcode_tools = store
             .setting(XCODE_TOOLS_KEY)
+            .ok()
+            .flatten()
+            .is_none_or(|value| value != "off");
+        state.arch_tools = store
+            .setting(ARCH_TOOLS_KEY)
             .ok()
             .flatten()
             .is_none_or(|value| value != "off");
@@ -580,6 +641,12 @@ pub fn init(cx: &mut App) {
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
+        state.windows = store
+            .setting(WINDOWS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
     }
     state.rebuild();
     let stale = state
@@ -607,6 +674,7 @@ pub fn init(cx: &mut App) {
         }
         cx.update(|cx| {
             cx.global_mut::<AppState>().set_env(env);
+            look_up_clis(cx);
             cx.refresh_windows();
         });
     })
@@ -770,6 +838,63 @@ pub fn agent_launch(
     harness.launch(env, root)
 }
 
+/// Looks up which copy of the agent `harness`'s adapter should run, in the
+/// background, for its next launch (see [`Harness::find_cli`]).
+pub async fn find_cli(harness: &Harness, env: &Environment, cx: &mut AsyncApp) -> Option<Cli> {
+    harness.cli?;
+    let id = harness.id.clone();
+    let (harness, env) = (harness.clone(), env.clone());
+    let found = cx
+        .background_executor()
+        .spawn(async move { harness.find_cli(&env) })
+        .await;
+    cx.update(|cx| {
+        if cx.global::<AppState>().cli(&id) == found.as_ref() {
+            return;
+        }
+        let clis = &mut cx.global_mut::<AppState>().clis;
+        match &found {
+            Some(cli) => {
+                tracing::info!(harness = id, runs = %cli, own = cli.own.is_some(), "found its agent");
+                clis.insert(id, cli.clone());
+            }
+            None => {
+                clis.remove(&id);
+            }
+        }
+        cx.refresh_windows();
+    });
+    found
+}
+
+/// Looks them all up, for the settings page.
+pub fn look_up_clis(cx: &mut App) {
+    let state = cx.global::<AppState>();
+    let harnesses: Vec<Harness> = state
+        .harnesses()
+        .iter()
+        .filter(|harness| harness.cli.is_some())
+        .cloned()
+        .collect();
+    cx.spawn(async move |cx| {
+        let env = environment(cx).await;
+        for harness in harnesses {
+            find_cli(&harness, &env, cx).await;
+        }
+    })
+    .detach();
+}
+
+/// An agent's version with that of the agent behind it, such as
+/// `0.118.1, Claude Code 2.1.358`.
+fn full_version(version: Option<&str>, cli: Option<&Cli>) -> Option<String> {
+    let version = version?;
+    Some(match cli.filter(|cli| cli.version.is_some()) {
+        Some(cli) => format!("{version}, {cli}"),
+        None => version.to_string(),
+    })
+}
+
 /// Saves an API key for `harness` in the credential store, in the
 /// background (the store may ask the user to allow it), and records it.
 pub fn save_api_key(
@@ -836,10 +961,15 @@ pub fn with_api_keys(mut launch: AgentLaunch, keys: &[(String, String)]) -> Agen
 /// each of its models, when Helm hasn't seen them yet or not in this run; a
 /// new thread shows them before its own agent starts with the first
 /// message. Nothing is installed for it, and an agent that needs sign-in is
-/// left alone until then.
+/// left alone until then. An adapter's agent can update itself while Helm
+/// runs; it's learned again then.
 pub fn learn_settings(harness: &Harness, root: &Path, cx: &mut App) {
     let state = cx.global_mut::<AppState>();
-    if !state.needs_learning(&harness.id) || !state.learning.insert(harness.id.clone()) {
+    if !state.needs_learning(&harness.id) {
+        learn_if_updated(harness, root, cx);
+        return;
+    }
+    if !state.learning.insert(harness.id.clone()) {
         return;
     }
     state.refreshed.insert(harness.id.clone());
@@ -862,6 +992,30 @@ pub fn learn_settings(harness: &Harness, root: &Path, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Learns `harness`'s settings again if the agent behind it has changed
+/// since they were learned.
+fn learn_if_updated(harness: &Harness, root: &Path, cx: &mut App) {
+    let state = cx.global::<AppState>();
+    let Some(known) = state.cli(&harness.id).cloned() else {
+        return;
+    };
+    let (harness, root) = (harness.clone(), root.to_path_buf());
+    cx.spawn(async move |cx| {
+        let env = environment(cx).await;
+        if find_cli(&harness, &env, cx)
+            .await
+            .is_none_or(|cli| cli == known)
+        {
+            return;
+        }
+        cx.update(|cx| {
+            cx.global_mut::<AppState>().refreshed.remove(&harness.id);
+            learn_settings(&harness, &root, cx);
+        });
+    })
+    .detach();
+}
+
 /// Starts `harness` until its first session opens, and reports that and
 /// what it offers with each of its models.
 async fn first_session(
@@ -870,7 +1024,10 @@ async fn first_session(
     cx: &mut AsyncApp,
 ) -> Option<(SessionReady, ModelSettings)> {
     let env = environment(cx).await;
-    let launch = agent_launch(harness, &env, root).ok()?;
+    let mut launch = agent_launch(harness, &env, root).ok()?;
+    if let Some(cli) = find_cli(harness, &env, cx).await {
+        cli.give(&mut launch);
+    }
     let keys = cx.update(|cx| api_keys(&harness.id, cx)).await;
     let setup = SessionSetup {
         api_keys: keys.iter().map(|(variable, _)| variable.clone()).collect(),
@@ -912,8 +1069,11 @@ pub fn sign_out(harness: &Harness, cx: &mut App) -> Task<Result<SignOut, String>
     let harness = harness.clone();
     cx.spawn(async move |cx| {
         let env = environment(cx).await;
-        let launch = agent_launch(&harness, &env, &std::env::temp_dir())
+        let mut launch = agent_launch(&harness, &env, &std::env::temp_dir())
             .map_err(|_| format!("{} isn't installed.", harness.name))?;
+        if let Some(cli) = find_cli(&harness, &env, cx).await {
+            cli.give(&mut launch);
+        }
         let signing_out = helm_acp::sign_out(launch).map_err(|error| error.to_string())?;
         let signing_out = cx.background_executor().spawn(signing_out);
         let timer = cx.background_executor().timer(LEARN_TIMEOUT);

@@ -9,7 +9,8 @@ use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{ListenerOptions, Stream};
 use serde_json::Value;
 
-use helm_core::swarm::{SwarmRole, ToolReply};
+use helm_core::arch;
+use helm_core::swarm::{SwarmRole, ToolDef, ToolReply, tools_for};
 use helm_core::{SwarmId, ThreadId};
 
 use crate::Shared;
@@ -21,14 +22,40 @@ const MAX_LINE: u64 = 4 * 1024 * 1024;
 /// Who is on the other end of a connection, as their token says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
-    pub swarm: SwarmId,
     pub thread: ThreadId,
+    /// The agent's name ("Claude Code"), noted on what it records.
+    pub agent: String,
+    /// The checkout whose architecture it keeps, when that's tracked.
+    pub arch: Option<PathBuf>,
+    /// Its place in a swarm; `None` for a solo thread.
+    pub member: Option<Member>,
+}
+
+/// An agent's place in a swarm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub swarm: SwarmId,
     pub handle: String,
     pub role: SwarmRole,
 }
 
-/// Runs tools for the hub. Called on hub threads; implementations may block
-/// while the app does the work.
+impl Caller {
+    /// The tools it can call.
+    pub fn tools(&self) -> Vec<ToolDef> {
+        let mut tools = self
+            .member
+            .as_ref()
+            .map(|member| tools_for(member.role))
+            .unwrap_or_default();
+        if self.arch.is_some() {
+            tools.extend(arch::tool_defs());
+        }
+        tools
+    }
+}
+
+/// Runs tools for the hub, each one the caller was offered. Called on hub
+/// threads; implementations may block while the app does the work.
 pub trait Backend: Send + Sync + 'static {
     fn call(&self, caller: &Caller, tool: &str, arguments: Value) -> ToolReply;
 

@@ -16,14 +16,15 @@ use std::time::Duration;
 
 use gpui_kit::{App, Context, Entity, EventEmitter, Global, Subscription, Task};
 use helm_acp::{McpServerSpec, SessionSetup};
+use helm_core::arch;
 use helm_core::swarm::{
     APP_TOOLS, AfterTurn, HELM, HUMAN, MergeDecision, MergeJob, MergeRequest, MergeResult,
     MessageKind, Offered, Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState,
-    ToolReply, WorkerSetting, delivery_prompt, find_choice,
+    ToolReply, WorkSnapshot, WorkerSetting, delivery_prompt, find_choice,
 };
 use helm_core::{ConfigChoice, ConfigOption, reasoning_setting};
 use helm_core::{ProjectId, SwarmId, ThreadId, TurnOrigin};
-use helm_mcp::{Backend, Caller, Hub};
+use helm_mcp::{Backend, Caller, Hub, Member};
 use helm_store::{Store, now_ms};
 use serde_json::Value;
 
@@ -68,7 +69,7 @@ pub struct SwarmRemoved {
     pub threads: Vec<ThreadId>,
 }
 
-/// The `merging` key for combining a peer swarm's branches.
+/// The [`Merges`] key for combining a peer swarm's branches.
 const COMBINE: &str = "*combine";
 
 /// `harness_list`: each harness, whether it's ready, and the models it
@@ -196,6 +197,13 @@ enum Request {
     },
     Connected(Caller),
     Disconnected(Caller),
+    /// An agent changed the architecture map at `home`.
+    ArchChanged {
+        thread: ThreadId,
+        home: PathBuf,
+        /// One it recorded, and whether it's the human's own.
+        decision: Option<(String, bool)>,
+    },
 }
 
 struct AppBackend {
@@ -204,6 +212,20 @@ struct AppBackend {
 
 impl Backend for AppBackend {
     fn call(&self, caller: &Caller, tool: &str, arguments: Value) -> ToolReply {
+        // These only touch files, so they're done here, off the UI thread.
+        if arch::TOOL_NAMES.contains(&tool)
+            && let Some(home) = &caller.arch
+        {
+            let called = helm_arch::call(home, &caller.agent, tool, &arguments);
+            if called.changed {
+                let _ = self.requests.try_send(Request::ArchChanged {
+                    thread: caller.thread,
+                    home: home.clone(),
+                    decision: called.decision,
+                });
+            }
+            return called.reply;
+        }
         let (reply, answer) = async_channel::bounded(1);
         let request = Request::Call {
             caller: caller.clone(),
@@ -257,11 +279,7 @@ pub struct Swarms {
     /// The outcome of the human's last action on each swarm (a merge, a
     /// clean-up), shown in its panel.
     pub notices: HashMap<SwarmId, String>,
-    /// Merges running now, so a double click doesn't merge twice.
-    merging: HashSet<(SwarmId, String)>,
-    /// Merges waiting for the one running in their swarm: they share the
-    /// integration worktree, so they run one after another.
-    queued_merges: HashMap<SwarmId, VecDeque<QueuedMerge>>,
+    merges: Merges,
     /// Workers whose worktree and thread are being made.
     spawning: HashSet<(SwarmId, String)>,
     /// Git work in flight.
@@ -270,9 +288,98 @@ pub struct Swarms {
     _subscriptions: Vec<Subscription>,
 }
 
-/// A merge to run once its swarm's current one ends; with a reply, the lead
-/// is waiting on its result.
-type QueuedMerge = (MergeJob, Option<async_channel::Sender<ToolReply>>);
+/// Where a lead waiting on a merge hears how it went.
+type MergeReply = async_channel::Sender<ToolReply>;
+
+/// The merges Helm has taken on. A swarm's merges share its integration
+/// worktree, so they run one after another, and a worker has at most one
+/// here: asking again while it runs or waits doesn't merge twice.
+#[derive(Default)]
+struct Merges {
+    /// Running now, by swarm and worker, each with the lead's calls waiting
+    /// on its result.
+    running: HashMap<(SwarmId, String), Vec<MergeReply>>,
+    /// Waiting for the one running in their swarm, oldest first.
+    queued: HashMap<SwarmId, VecDeque<(MergeJob, Vec<MergeReply>)>>,
+}
+
+impl Merges {
+    fn is_running(&self, swarm: SwarmId, handle: &str) -> bool {
+        self.running.contains_key(&(swarm, handle.to_string()))
+    }
+
+    /// Whether this worker's merge is running or queued.
+    fn contains(&self, swarm: SwarmId, handle: &str) -> bool {
+        self.is_running(swarm, handle)
+            || self
+                .queued
+                .get(&swarm)
+                .is_some_and(|queued| queued.iter().any(|(job, _)| job.handle == handle))
+    }
+
+    /// Takes on a merge, and returns it if it should run now; otherwise it
+    /// waits its turn. If the worker already has one, there's nothing more
+    /// to run: `reply` gets that one's result.
+    fn add(
+        &mut self,
+        swarm: SwarmId,
+        job: MergeJob,
+        reply: Option<MergeReply>,
+    ) -> Option<MergeJob> {
+        let key = (swarm, job.handle.clone());
+        if let Some(replies) = self.running.get_mut(&key) {
+            replies.extend(reply);
+            return None;
+        }
+        let busy = self.running.keys().any(|(id, _)| *id == swarm);
+        let queued = self.queued.entry(swarm).or_default();
+        if let Some((_, replies)) = queued.iter_mut().find(|(job, _)| job.handle == key.1) {
+            replies.extend(reply);
+            return None;
+        }
+        let replies = Vec::from_iter(reply);
+        if busy {
+            queued.push_back((job, replies));
+            return None;
+        }
+        self.running.insert(key, replies);
+        Some(job)
+    }
+
+    /// A merge ended: the lead's calls waiting on its result.
+    fn finish(&mut self, swarm: SwarmId, handle: &str) -> Vec<MergeReply> {
+        self.running
+            .remove(&(swarm, handle.to_string()))
+            .unwrap_or_default()
+    }
+
+    /// The merge to run once a swarm's last one ended, if one waited.
+    fn next(&mut self, swarm: SwarmId) -> Option<MergeJob> {
+        let (job, replies) = self.queued.get_mut(&swarm)?.pop_front()?;
+        self.running.insert((swarm, job.handle.clone()), replies);
+        Some(job)
+    }
+
+    /// Calls off a queued merge: the lead's calls that waited on it. One
+    /// that's running goes on.
+    fn cancel(&mut self, swarm: SwarmId, handle: &str) -> Vec<MergeReply> {
+        let Some(queued) = self.queued.get_mut(&swarm) else {
+            return Vec::new();
+        };
+        queued
+            .iter()
+            .position(|(job, _)| job.handle == handle)
+            .and_then(|at| queued.remove(at))
+            .map(|(_, replies)| replies)
+            .unwrap_or_default()
+    }
+
+    /// Drops a removed swarm's merges.
+    fn forget(&mut self, swarm: SwarmId) {
+        self.running.retain(|(id, _), _| *id != swarm);
+        self.queued.remove(&swarm);
+    }
+}
 
 impl EventEmitter<SwarmsChanged> for Swarms {}
 impl EventEmitter<WorkerWanted> for Swarms {}
@@ -315,8 +422,7 @@ impl Swarms {
             attached: HashSet::new(),
             deliveries: HashMap::new(),
             notices: HashMap::new(),
-            merging: HashSet::new(),
-            queued_merges: HashMap::new(),
+            merges: Merges::default(),
             spawning: HashSet::new(),
             _jobs: Vec::new(),
             _requests: requests,
@@ -428,25 +534,48 @@ impl Swarms {
         self.attached.contains(&thread)
     }
 
-    /// The MCP server and briefing for a thread's next session. Each call
-    /// issues a fresh token and retires the old one.
-    pub fn session_setup(&self, thread: ThreadId) -> Option<SessionSetup> {
-        let swarm = self
-            .all()
-            .find(|swarm| swarm.agent_by_thread(thread).is_some())?;
-        let agent = swarm.agent_by_thread(thread)?;
+    /// Helm's MCP server and briefing for a thread's next session: for its
+    /// place in a swarm, for keeping the architecture of the checkout at
+    /// `arch`, or both. Each call issues a fresh token and retires the old one.
+    pub fn session_setup(
+        &self,
+        thread: ThreadId,
+        agent_name: &str,
+        arch: Option<PathBuf>,
+    ) -> SessionSetup {
+        let mut briefing = Vec::new();
+        let member = self.all().find_map(|swarm| {
+            let agent = swarm.agent_by_thread(thread)?;
+            briefing.push(swarm.briefing(&agent.handle));
+            Some(Member {
+                swarm: swarm.id,
+                handle: agent.handle.clone(),
+                role: agent.role,
+            })
+        });
+        if arch.is_some() {
+            briefing.push(arch::BRIEFING.into());
+            match member.as_ref().map(|member| member.role) {
+                Some(SwarmRole::Lead) => briefing.push(arch::BRIEFING_LEAD.into()),
+                Some(_) => briefing.push(arch::BRIEFING_MEMBER.into()),
+                None => {}
+            }
+        }
+        if briefing.is_empty() {
+            return SessionSetup::default();
+        }
         let mut setup = SessionSetup {
-            system_prompt: Some(swarm.briefing(&agent.handle)),
+            system_prompt: Some(briefing.join("\n\n")),
             ..SessionSetup::default()
         };
         if let Some(hub) = &self.hub
             && let Ok(command) = std::env::current_exe()
         {
             let caller = Caller {
-                swarm: swarm.id,
                 thread,
-                handle: agent.handle.clone(),
-                role: agent.role,
+                agent: agent_name.to_string(),
+                arch,
+                member,
             };
             match hub.register(caller) {
                 Ok(token) => setup.mcp_servers.push(McpServerSpec {
@@ -461,7 +590,14 @@ impl Swarms {
                 Err(error) => tracing::error!(%error, "could not issue an MCP token"),
             }
         }
-        Some(setup)
+        setup
+    }
+
+    /// Stops answering a thread's agent: the thread is gone.
+    pub fn forget(&self, thread: ThreadId) {
+        if let Some(hub) = &self.hub {
+            hub.revoke(thread);
+        }
     }
 
     /// Messages agents wrote to the human that are still unread, oldest first.
@@ -653,26 +789,50 @@ impl Swarms {
         requests
     }
 
-    /// Whether a merge for this worker is running now.
+    /// Whether a merge for this worker is running, or waits only for another
+    /// merge in its swarm to end.
     pub fn is_merging(&self, swarm: SwarmId, handle: &str) -> bool {
-        self.merging.contains(&(swarm, handle.to_string()))
+        self.merges.contains(swarm, handle)
     }
 
-    /// The human approves a merge the lead asked for.
-    pub fn approve_merge(&mut self, swarm: SwarmId, handle: &str, cx: &mut Context<Self>) {
+    /// Whether this worker's merge has started, so it's too late to decline.
+    pub fn merge_started(&self, swarm: SwarmId, handle: &str) -> bool {
+        self.merges.is_running(swarm, handle)
+    }
+
+    /// Where a merge that waits for the human comes from and goes.
+    pub fn merge_place(&self, swarm: SwarmId, handle: &str) -> Option<MergePlace> {
+        let swarm = self.get(swarm)?;
+        let worker = swarm.agent(handle)?;
+        Some(MergePlace {
+            branch: worker.branch.clone()?,
+            worker: worker.worktree.clone(),
+            integration: swarm.integration.as_ref()?.worktree.clone(),
+        })
+    }
+
+    /// The human approves a merge the lead asked for: with `reviewed`, only
+    /// if the worker's changes are still those.
+    pub fn approve_merge(
+        &mut self,
+        swarm: SwarmId,
+        handle: &str,
+        reviewed: Option<WorkSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(index) = self.index(swarm) else {
             return;
         };
         if self.is_merging(swarm, handle) {
             return;
         }
-        let Some(job) = self.entries[index].swarm.approve_merge(handle) else {
+        let Some(mut job) = self.entries[index].swarm.approve_merge(handle) else {
             return;
         };
         if self.worker_busy(index, handle, cx) {
             if self.entries[index]
                 .swarm
-                .approve_after_turn(handle, now_ms())
+                .approve_after_turn(handle, reviewed, now_ms())
             {
                 self.notices.insert(
                     swarm,
@@ -683,18 +843,34 @@ impl Swarms {
             cx.notify();
             return;
         }
+        job.reviewed = reviewed;
         self.run_merge(index, job, None, cx);
     }
 
+    /// The human declines a merge the lead asked for. If they had approved it
+    /// and it's still queued, it's called off; one that has started goes on.
     pub fn decline_merge(&mut self, swarm: SwarmId, handle: &str, cx: &mut Context<Self>) {
         let Some(index) = self.index(swarm) else {
             return;
         };
+        if self.merge_started(swarm, handle) {
+            return;
+        }
+        self.call_off_merge(swarm, handle);
         let effects = self.entries[index].swarm.decline_merge(handle, now_ms());
         self.persist(index, cx);
         self.apply_effects(index, effects, cx);
         cx.emit(SwarmsChanged);
         cx.notify();
+    }
+
+    /// Drops a worker's queued merge, whose request was taken back.
+    fn call_off_merge(&mut self, swarm: SwarmId, handle: &str) {
+        for reply in self.merges.cancel(swarm, handle) {
+            let _ = reply.try_send(ToolReply::error(format!(
+                "@{handle}'s merge was called off before it ran, so nothing was merged."
+            )));
+        }
     }
 
     /// The human finishes a swarm: its agents stop and nothing new starts.
@@ -712,7 +888,7 @@ impl Swarms {
     }
 
     pub fn is_combining(&self, swarm: SwarmId) -> bool {
-        self.merging.contains(&(swarm, COMBINE.to_string()))
+        self.merges.is_running(swarm, COMBINE)
     }
 
     /// Merges each peer's branch into a finished peer swarm's integration
@@ -737,9 +913,12 @@ impl Swarms {
                 (merge, worktree)
             })
             .collect();
-        if plan.is_empty() || !self.merging.insert((swarm, COMBINE.to_string())) {
+        if plan.is_empty() || self.is_combining(swarm) {
             return;
         }
+        self.merges
+            .running
+            .insert((swarm, COMBINE.to_string()), Vec::new());
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
             let results = {
@@ -751,7 +930,7 @@ impl Swarms {
                     .await
             };
             let _ = this.update(cx, |this, cx| {
-                this.merging.remove(&(swarm, COMBINE.to_string()));
+                this.merges.finish(swarm, COMBINE);
                 let Some(index) = this.index(swarm) else {
                     return;
                 };
@@ -816,8 +995,7 @@ impl Swarms {
         }
         self.deliveries.retain(|(id, _), _| *id != swarm);
         self.spawning.retain(|(id, _)| *id != swarm);
-        self.merging.retain(|(id, _)| *id != swarm);
-        self.queued_merges.remove(&swarm);
+        self.merges.forget(swarm);
         self.notices.remove(&swarm);
         if let Some(store) = store(cx) {
             if delete {
@@ -1060,8 +1238,10 @@ impl Swarms {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 // A worker still finishing its turn is merged when the turn
-                // ends, and the lead is told then.
-                let busy = self.worker_busy(index, &handle, cx);
+                // ends, and the lead is told then. One already being merged
+                // has nothing to wait for: this call gets that merge's result.
+                let busy = self.worker_busy(index, &handle, cx)
+                    && !self.is_merging(self.entries[index].swarm.id, &handle);
                 let decision =
                     self.entries[index]
                         .swarm
@@ -1103,29 +1283,28 @@ impl Swarms {
         }
     }
 
-    /// Runs a merge off the UI thread. With `reply`, the lead is waiting on
-    /// the result; without, the human approved it and the lead gets a message.
+    /// Runs a merge, or queues it behind the one running in its swarm. With
+    /// `reply`, the lead is waiting on the result; without, the human
+    /// approved it and the lead gets a message.
     fn run_merge(
         &mut self,
         index: usize,
         job: MergeJob,
-        reply: Option<async_channel::Sender<ToolReply>>,
+        reply: Option<MergeReply>,
         cx: &mut Context<Self>,
     ) {
-        let swarm_id = self.entries[index].swarm.id;
-        if self.is_merging(swarm_id, &job.handle) {
-            return;
+        let swarm = self.entries[index].swarm.id;
+        if let Some(job) = self.merges.add(swarm, job, reply) {
+            self.start_merge(index, job, cx);
         }
-        if self.merging.iter().any(|(swarm, _)| *swarm == swarm_id) {
-            self.queued_merges
-                .entry(swarm_id)
-                .or_default()
-                .push_back((job, reply));
-            return;
-        }
-        self.merging.insert((swarm_id, job.handle.clone()));
+        // A queued merge shows as busy too.
         cx.notify();
+    }
+
+    /// Merges off the UI thread, then starts the swarm's next queued merge.
+    fn start_merge(&mut self, index: usize, job: MergeJob, cx: &mut Context<Self>) {
         let swarm = &self.entries[index].swarm;
+        let swarm_id = swarm.id;
         let integration = swarm
             .integration
             .as_ref()
@@ -1137,42 +1316,41 @@ impl Swarms {
             let result = {
                 let job = job.clone();
                 cx.background_executor()
-                        .spawn(async move {
-                            merge_worker(&job, worker.as_deref(), integration.as_deref())
-                        })
-                        .await
+                    .spawn(async move {
+                        merge_worker(
+                            &job,
+                            worker.as_deref(),
+                            integration.as_deref(),
+                            helm_git::Repo::discover,
+                        )
+                    })
+                    .await
             };
             let _ = this.update(cx, |this, cx| {
-                this.merging.remove(&(swarm_id, job.handle.clone()));
+                let replies = this.merges.finish(swarm_id, &job.handle);
                 let Some(index) = this.index(swarm_id) else {
                     return;
                 };
-                let tell_lead = reply.is_none();
+                let tell_lead = replies.is_empty();
                 let (text, effects) =
                     this.entries[index]
                         .swarm
                         .finish_merge(&job, &result, tell_lead, now_ms());
-                let failed = !matches!(result, MergeResult::Merged(_) | MergeResult::UpToDate);
-                match reply {
-                    Some(reply) => {
-                        let _ = reply.try_send(ToolReply {
-                            is_error: failed,
-                            text,
-                        });
-                    }
-                    None => {
-                        this.notices.insert(swarm_id, text);
-                    }
+                let failed = !matches!(result, MergeResult::Merged { .. } | MergeResult::UpToDate);
+                for reply in replies {
+                    let _ = reply.try_send(ToolReply {
+                        is_error: failed,
+                        text: text.clone(),
+                    });
+                }
+                if tell_lead {
+                    this.notices.insert(swarm_id, text);
                 }
                 this.persist(index, cx);
                 this.apply_effects(index, effects, cx);
                 // The next merge in this swarm, if one waited.
-                if let Some((job, reply)) = this
-                    .queued_merges
-                    .get_mut(&swarm_id)
-                    .and_then(VecDeque::pop_front)
-                {
-                    this.run_merge(index, job, reply, cx);
+                if let Some(job) = this.merges.next(swarm_id) {
+                    this.start_merge(index, job, cx);
                 }
                 cx.emit(SwarmsChanged);
                 cx.notify();
@@ -1195,16 +1373,16 @@ impl Swarms {
                 arguments,
                 reply,
             } => {
-                let Some(index) = self.index(caller.swarm) else {
-                    let _ = reply.try_send(ToolReply {
-                        is_error: true,
-                        text: "This swarm no longer exists.".into(),
-                    });
+                let place = caller
+                    .member
+                    .and_then(|member| Some((self.index(member.swarm)?, member.handle)));
+                let Some((index, handle)) = place else {
+                    let _ = reply.try_send(ToolReply::error("This swarm no longer exists."));
                     return;
                 };
                 let is_lead = self.entries[index]
                     .swarm
-                    .agent(&caller.handle)
+                    .agent(&handle)
                     .is_some_and(|agent| agent.role == SwarmRole::Lead);
                 if is_lead && APP_TOOLS.contains(&tool.as_str()) {
                     self.app_tool(index, &tool, &arguments, reply, cx);
@@ -1213,7 +1391,7 @@ impl Swarms {
                 let mut arguments = arguments;
                 if is_lead
                     && tool == "worker_spawn"
-                    && let Err(text) = self.check_choices(index, &caller.handle, &mut arguments, cx)
+                    && let Err(text) = self.check_choices(index, &handle, &mut arguments, cx)
                 {
                     let _ = reply.try_send(ToolReply {
                         is_error: true,
@@ -1221,12 +1399,19 @@ impl Swarms {
                     });
                     return;
                 }
-                let (answer, effects) = self.entries[index].swarm.call_tool(
-                    &caller.handle,
-                    &tool,
-                    &arguments,
-                    now_ms(),
-                );
+                let (answer, effects) =
+                    self.entries[index]
+                        .swarm
+                        .call_tool(&handle, &tool, &arguments, now_ms());
+                // Work sent back or stopped isn't to be merged as it was.
+                if is_lead
+                    && !answer.is_error
+                    && matches!(tool.as_str(), "worker_request_changes" | "worker_stop")
+                    && let Some(worker) = arguments.get("worker").and_then(Value::as_str)
+                {
+                    let swarm = self.entries[index].swarm.id;
+                    self.call_off_merge(swarm, worker.trim().trim_start_matches('@'));
+                }
                 let _ = reply.try_send(answer);
                 self.persist(index, cx);
                 self.apply_effects(index, effects, cx);
@@ -1241,6 +1426,12 @@ impl Swarms {
                 self.attached.remove(&caller.thread);
                 cx.notify();
             }
+            Request::ArchChanged {
+                thread,
+                home,
+                decision,
+            } => crate::arch::architecture(cx)
+                .update(cx, |arch, cx| arch.changed(thread, &home, decision, cx)),
         }
     }
 
@@ -1516,12 +1707,7 @@ pub(crate) fn combine_peers(
             {
                 return MergeResult::Failed(format!("committing its leftover work: {error}"));
             }
-            match target.merge(&merge.branch, &merge.message, false) {
-                Ok(helm_git::MergeOutcome::Merged(hash)) => MergeResult::Merged(hash),
-                Ok(helm_git::MergeOutcome::UpToDate) => MergeResult::UpToDate,
-                Ok(helm_git::MergeOutcome::Conflicts(files)) => MergeResult::Conflicts(files),
-                Err(error) => MergeResult::Failed(error.to_string()),
-            }
+            merge_branch(&target, &merge.branch, &merge.message, false)
         })
         .collect()
 }
@@ -1546,22 +1732,29 @@ pub(crate) fn merge_into_checkout(
         });
     }
     let branch = current.unwrap_or_else(|| "your branch".into());
-    match main.merge(&integration.branch, message, false) {
-        Ok(helm_git::MergeOutcome::Merged(hash)) => Ok(format!(
-            "Merged {} into {branch} as {hash}.",
-            integration.branch
-        )),
-        Ok(helm_git::MergeOutcome::UpToDate) => Ok(format!(
+    match merge_branch(main, &integration.branch, message, false) {
+        MergeResult::Merged { commit, taken } => {
+            let mut text = format!("Merged {} into {branch} as {commit}.", integration.branch);
+            if !taken.is_empty() {
+                text.push_str(&format!(
+                    " Both had changed {}, so the swarm's version was kept.",
+                    taken.join(", ")
+                ));
+            }
+            Ok(text)
+        }
+        MergeResult::UpToDate => Ok(format!(
             "{branch} already has everything from {}.",
             integration.branch
         )),
-        Ok(helm_git::MergeOutcome::Conflicts(files)) => Err(format!(
+        MergeResult::Conflicts(files) => Err(format!(
             "Merging into {branch} stopped on conflicts in {}, so it was undone. Merge {} \
              yourself to resolve them.",
             files.join(", "),
             integration.branch
         )),
-        Err(error) => Err(error.to_string()),
+        MergeResult::Changed => Err("The swarm's work changed first.".into()),
+        MergeResult::Failed(error) => Err(error),
     }
 }
 
@@ -1579,14 +1772,50 @@ fn last_notice(thread: &ThreadModel) -> String {
         .unwrap_or_else(|| "The agent stopped.".into())
 }
 
+/// The folders and branch of a merge that waits for the human.
+#[derive(Clone, Debug)]
+pub struct MergePlace {
+    pub branch: String,
+    pub worker: Option<PathBuf>,
+    pub integration: PathBuf,
+}
+
+impl MergePlace {
+    /// What the merge would bring in now, and the repository it goes into.
+    pub fn incoming(&self) -> helm_git::Result<(helm_git::Repo, helm_git::Incoming)> {
+        let repo = helm_git::Repo::discover(&self.integration)
+            .ok_or_else(|| helm_git::Error::Invalid("The lead's worktree is missing.".into()))?;
+        let worker = self.worker.as_deref().and_then(helm_git::Repo::discover);
+        let incoming = repo.incoming(&self.branch, worker.as_ref())?;
+        Ok((repo, incoming))
+    }
+}
+
+/// Whether these are the changes the human reviewed.
+pub fn is_work(now: &helm_git::Incoming, reviewed: &WorkSnapshot) -> bool {
+    now.base == reviewed.base && now.tree == reviewed.tree
+}
+
 /// Commits what the worker left uncommitted, then merges its branch into
-/// the integration worktree.
+/// the integration worktree. A merge that was approved for certain changes
+/// brings in those or nothing.
 fn merge_worker(
     job: &MergeJob,
     worker: Option<&std::path::Path>,
     integration: Option<&std::path::Path>,
+    discover: impl Fn(&std::path::Path) -> Option<helm_git::Repo>,
 ) -> MergeResult {
-    if let Some(repo) = worker.and_then(helm_git::Repo::discover)
+    let worker = worker.and_then(&discover);
+    let target = integration.and_then(&discover);
+    // Before committing: a refused merge leaves the worker's folder alone.
+    if let (Some(repo), Some(reviewed)) = (&target, &job.reviewed) {
+        match repo.incoming(&job.branch, worker.as_ref()) {
+            Ok(now) if is_work(&now, reviewed) => {}
+            Ok(_) => return MergeResult::Changed,
+            Err(error) => return MergeResult::Failed(error.to_string()),
+        }
+    }
+    if let Some(repo) = worker
         && let Err(error) = repo.commit_all(&format!(
             "Uncommitted work by @{} for T{}",
             job.handle, job.task
@@ -1597,13 +1826,40 @@ fn merge_worker(
             job.handle
         ));
     }
-    let Some(repo) = integration.and_then(helm_git::Repo::discover) else {
+    let Some(repo) = target else {
         return MergeResult::Failed("the lead's worktree is missing".into());
     };
-    match repo.merge(&job.branch, &job.message, job.squash) {
-        Ok(helm_git::MergeOutcome::Merged(hash)) => MergeResult::Merged(hash),
-        Ok(helm_git::MergeOutcome::UpToDate) => MergeResult::UpToDate,
-        Ok(helm_git::MergeOutcome::Conflicts(files)) => MergeResult::Conflicts(files),
+    let mut from = job.branch.clone();
+    if let Some(reviewed) = &job.reviewed {
+        // The commit by its hash: the branch could still move.
+        let committed = repo
+            .branch_commit(&job.branch)
+            .and_then(|commit| Ok((repo.incoming_commit(&commit)?, commit)));
+        match committed {
+            Ok((now, commit)) if is_work(&now, reviewed) => from = commit,
+            Ok(_) => return MergeResult::Changed,
+            Err(error) => return MergeResult::Failed(error.to_string()),
+        }
+    }
+    // What the lead recorded on the map since; a merge needs a clean folder,
+    // so nothing more is recorded until it's done.
+    let _still = helm_arch::hold_still();
+    if let Err(error) = repo.commit_only(helm_arch::FOLDER, "Update the architecture map") {
+        return MergeResult::Failed(format!("committing the architecture map: {error}"));
+    }
+    merge_branch(&repo, &from, &job.message, job.squash)
+}
+
+/// Merges a branch. The architecture map never holds up the code: where both
+/// sides changed the same item on it, and nothing else conflicts, the
+/// branch's version is kept.
+fn merge_branch(repo: &helm_git::Repo, branch: &str, message: &str, squash: bool) -> MergeResult {
+    match repo.merge_taking(branch, message, squash, helm_arch::FOLDER) {
+        Ok((helm_git::MergeOutcome::Merged(commit), taken)) => {
+            MergeResult::Merged { commit, taken }
+        }
+        Ok((helm_git::MergeOutcome::UpToDate, _)) => MergeResult::UpToDate,
+        Ok((helm_git::MergeOutcome::Conflicts(files), _)) => MergeResult::Conflicts(files),
         Err(error) => MergeResult::Failed(error.to_string()),
     }
 }
@@ -1705,9 +1961,9 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{combine_peers, merge_into_checkout, slug};
+    use super::{Merges, combine_peers, merge_into_checkout, merge_worker, slug};
     use helm_core::SwarmId;
-    use helm_core::swarm::Integration;
+    use helm_core::swarm::{Integration, MergeJob, MergeResult, WorkSnapshot};
 
     fn hermetic() -> Vec<(OsString, OsString)> {
         vec![
@@ -1738,7 +1994,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn combines_peers_and_undoes_a_conflict() {
-        use helm_core::swarm::{MergeResult, PeerMerge};
+        use helm_core::swarm::PeerMerge;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
@@ -1786,9 +2042,12 @@ mod tests {
         ];
         let discover = |path: &Path| helm_git::Repo::discover_with_env(path, hermetic());
         let results = combine_peers(&integration, &plan, discover);
-        assert!(matches!(results[0], MergeResult::Merged(_)), "{results:?}");
         assert!(
-            matches!(results[1], MergeResult::Merged(_)),
+            matches!(results[0], MergeResult::Merged { .. }),
+            "{results:?}"
+        );
+        assert!(
+            matches!(results[1], MergeResult::Merged { .. }),
             "bo's leftover work is committed and merged"
         );
         assert_eq!(
@@ -1802,6 +2061,126 @@ mod tests {
         );
         let clean = helm_git::Repo::discover_with_env(&integration, hermetic()).unwrap();
         assert!(clean.status().unwrap().is_clean(), "cy's merge was undone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reviewed_merge_brings_in_what_was_reviewed_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "first"]);
+        let bo = dir.path().join("bo");
+        let path = bo.to_str().unwrap();
+        git(&root, &["worktree", "add", "-q", "-b", "helm/bo", path]);
+        std::fs::write(bo.join("done.txt"), "done\n").unwrap();
+        git(&bo, &["add", "-A"]);
+        git(&bo, &["commit", "-q", "-m", "done"]);
+        std::fs::write(bo.join("left.txt"), "left over\n").unwrap();
+
+        let discover = |path: &Path| helm_git::Repo::discover_with_env(path, hermetic());
+        let (main, worker) = (discover(&root).unwrap(), discover(&bo).unwrap());
+        let seen = main.incoming("helm/bo", Some(&worker)).unwrap();
+        let job = MergeJob {
+            handle: "bo".into(),
+            task: 1,
+            branch: "helm/bo".into(),
+            squash: false,
+            message: "T1".into(),
+            reviewed: Some(WorkSnapshot {
+                base: seen.base,
+                tree: seen.tree,
+            }),
+        };
+        let merge = |job: &MergeJob| merge_worker(job, Some(&bo), Some(&root), discover);
+
+        // It wrote something after the human looked.
+        std::fs::write(bo.join("late.txt"), "late\n").unwrap();
+        assert_eq!(merge(&job), MergeResult::Changed);
+        assert!(!root.join("done.txt").exists());
+        assert!(
+            !worker.status().unwrap().is_clean(),
+            "its folder is as it was"
+        );
+
+        // Exactly what they looked at, uncommitted work included.
+        std::fs::remove_file(bo.join("late.txt")).unwrap();
+        assert!(matches!(merge(&job), MergeResult::Merged { .. }));
+        assert!(root.join("done.txt").exists() && root.join("left.txt").exists());
+
+        // Without a review it merges what's there, as before.
+        std::fs::write(bo.join("more.txt"), "more\n").unwrap();
+        let trusted = MergeJob {
+            reviewed: None,
+            ..job
+        };
+        assert!(matches!(merge(&trusted), MergeResult::Merged { .. }));
+        assert!(root.join("more.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_architecture_map_never_holds_up_a_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lead");
+        let bo = dir.path().join("bo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        let record = |folder: &Path, summary: &str| {
+            let args = serde_json::json!({ "components": [
+                { "id": "store", "name": "Store", "summary": summary }
+            ] });
+            let called = helm_arch::call(folder, "Fake", "arch_update", &args);
+            assert!(called.changed, "{}", called.reply.text);
+        };
+        helm_arch::start(&root).unwrap();
+        record(&root, "As it began.");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "first"]);
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "helm/bo",
+                bo.to_str().unwrap(),
+            ],
+        );
+
+        // Both change the same part, and the lead hasn't committed its own.
+        record(&bo, "As bo made it.");
+        std::fs::write(bo.join("done.txt"), "done\n").unwrap();
+        record(&root, "As the lead sees it.");
+        let discover = |path: &Path| helm_git::Repo::discover_with_env(path, hermetic());
+        let job = MergeJob {
+            handle: "bo".into(),
+            task: 1,
+            branch: "helm/bo".into(),
+            message: "Merge bo".into(),
+            squash: false,
+            reviewed: None,
+        };
+        let MergeResult::Merged { taken, .. } =
+            merge_worker(&job, Some(&bo), Some(&root), discover)
+        else {
+            panic!("the map held it up");
+        };
+        assert_eq!(taken, [".helm/arch/components/store.json"]);
+        assert!(root.join("done.txt").exists());
+        let loaded = helm_arch::load(&root).unwrap();
+        assert_eq!(loaded.map.components["store"].summary, "As bo made it.");
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+
+        // Anything else uncommitted there still stops it.
+        std::fs::write(bo.join("more.txt"), "more\n").unwrap();
+        std::fs::write(root.join("done.txt"), "edited\n").unwrap();
+        let result = merge_worker(&job, Some(&bo), Some(&root), discover);
+        assert!(matches!(result, MergeResult::Failed(_)), "{result:?}");
     }
 
     #[cfg(unix)]
@@ -1837,6 +2216,98 @@ mod tests {
             "{merged}"
         );
         assert!(root.join("b.txt").exists());
+    }
+
+    fn job(handle: &str) -> MergeJob {
+        MergeJob {
+            handle: handle.into(),
+            task: 1,
+            branch: format!("helm/{handle}"),
+            squash: false,
+            message: "T1".into(),
+            reviewed: None,
+        }
+    }
+
+    #[test]
+    fn a_queued_merge_approved_twice_runs_once() {
+        let mut merges = Merges::default();
+        let (swarm, other) = (SwarmId::new(), SwarmId::new());
+        assert_eq!(merges.add(swarm, job("bo"), None), Some(job("bo")));
+        assert_eq!(merges.add(swarm, job("cy"), None), None, "waits for bo's");
+        assert!(merges.contains(swarm, "cy"), "its button shows as busy");
+        assert!(!merges.is_running(swarm, "cy"));
+
+        // Approved again while it waits, and bo's while it runs.
+        assert_eq!(merges.add(swarm, job("cy"), None), None);
+        assert_eq!(merges.add(swarm, job("bo"), None), None);
+        assert_eq!(
+            merges.add(other, job("cy"), None),
+            Some(job("cy")),
+            "another swarm has its own worktree and its own cy"
+        );
+
+        merges.finish(swarm, "bo");
+        assert!(!merges.contains(swarm, "bo"));
+        assert_eq!(merges.next(swarm), Some(job("cy")));
+        assert!(merges.is_running(swarm, "cy"));
+        assert_eq!(merges.add(swarm, job("cy"), None), None);
+        merges.finish(swarm, "cy");
+        assert_eq!(merges.next(swarm), None, "it was queued once");
+        assert!(!merges.contains(swarm, "cy"));
+
+        // Done, it can be asked for again (after a conflict, say).
+        assert_eq!(merges.add(swarm, job("cy"), None), Some(job("cy")));
+    }
+
+    #[test]
+    fn a_queued_merge_can_be_called_off() {
+        let mut merges = Merges::default();
+        let swarm = SwarmId::new();
+        let (reply, _answer) = async_channel::bounded(1);
+        merges.add(swarm, job("bo"), None);
+        merges.add(swarm, job("cy"), Some(reply.clone()));
+        merges.add(swarm, job("di"), None);
+
+        assert!(merges.cancel(swarm, "bo").is_empty());
+        assert!(merges.is_running(swarm, "bo"), "it had started");
+        let replies = merges.cancel(swarm, "cy");
+        assert_eq!(replies.len(), 1);
+        assert!(
+            replies[0].same_channel(&reply),
+            "the lead isn't left waiting"
+        );
+        assert!(!merges.contains(swarm, "cy"));
+        assert!(merges.cancel(swarm, "cy").is_empty());
+
+        merges.finish(swarm, "bo");
+        assert_eq!(merges.next(swarm), Some(job("di")), "cy's never runs");
+        // Asked for again, cy's is a new merge.
+        assert_eq!(merges.add(swarm, job("cy"), None), None);
+        merges.finish(swarm, "di");
+        assert_eq!(merges.next(swarm), Some(job("cy")));
+    }
+
+    #[test]
+    fn a_lead_asking_again_gets_the_same_merges_result() {
+        let mut merges = Merges::default();
+        let swarm = SwarmId::new();
+        let (first, _first) = async_channel::bounded(1);
+        let (second, _second) = async_channel::bounded(1);
+        let (third, _third) = async_channel::bounded(1);
+        assert!(merges.add(swarm, job("bo"), None).is_some());
+        assert_eq!(merges.add(swarm, job("bo"), Some(first.clone())), None);
+        assert_eq!(merges.add(swarm, job("cy"), Some(second.clone())), None);
+        assert_eq!(merges.add(swarm, job("cy"), Some(third.clone())), None);
+
+        let replies = merges.finish(swarm, "bo");
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].same_channel(&first));
+        assert_eq!(merges.next(swarm), Some(job("cy")));
+        let replies = merges.finish(swarm, "cy");
+        assert_eq!(replies.len(), 2);
+        assert!(replies[0].same_channel(&second) && replies[1].same_channel(&third));
+        assert_eq!(merges.next(swarm), None);
     }
 
     #[test]

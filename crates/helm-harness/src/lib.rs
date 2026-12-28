@@ -11,6 +11,7 @@
 
 mod builtin;
 mod catalog;
+mod cli;
 mod env;
 mod harness;
 mod install;
@@ -24,6 +25,7 @@ pub use catalog::{
     Catalog, HarnessOverride, HarnessPrefs, OVERRIDES_TEMPLATE, load_overrides, overrides_path,
     parse_overrides, prepare_overrides_file,
 };
+pub use cli::{AdapterCli, Cli, Version};
 pub use env::{Environment, find_program, resolve_login_shell_env};
 pub use harness::{Availability, Harness, HarnessSource, LaunchKind};
 pub use install::{BinaryTarget, current_platform};

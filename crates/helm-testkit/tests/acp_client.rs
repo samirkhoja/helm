@@ -159,7 +159,8 @@ fn permission_round_trip_applies_edit() {
     let request = seen_request.expect("permission requested");
     assert_eq!(request.title, "Edit hello.txt");
     assert_eq!(request.options.len(), 3);
-    assert_eq!(transcript.plan.len(), 2);
+    assert_eq!(transcript.latest_plan().len(), 2);
+    assert_eq!(helm_core::plan_step(transcript.latest_plan()), None);
     assert!(
         transcript
             .last_agent_text()
@@ -843,7 +844,7 @@ mod swarm {
         Swarm, SwarmAgent, SwarmKind, SwarmRole, TaskStatus, ToolReply, delivery_prompt,
     };
     use helm_core::{ProjectId, ThreadId};
-    use helm_mcp::{Backend, Caller, Hub};
+    use helm_mcp::{Backend, Caller, Hub, Member};
     use serde_json::Value;
 
     use super::*;
@@ -855,7 +856,7 @@ mod swarm {
             self.0
                 .lock()
                 .unwrap()
-                .call_tool(&caller.handle, tool, &arguments, 0)
+                .call_tool(&caller.member.as_ref().unwrap().handle, tool, &arguments, 0)
                 .0
         }
     }
@@ -864,10 +865,14 @@ mod swarm {
         let agent = swarm.agent(handle).unwrap();
         let token = hub
             .register(Caller {
-                swarm: swarm.id,
                 thread: agent.thread,
-                handle: handle.into(),
-                role: agent.role,
+                agent: "Fake agent".into(),
+                arch: None,
+                member: Some(Member {
+                    swarm: swarm.id,
+                    handle: handle.into(),
+                    role: agent.role,
+                }),
             })
             .unwrap();
         SessionSetup {
@@ -1024,6 +1029,66 @@ mod swarm {
         let report = &swarm.mail.pending_for("ada")[0];
         assert_eq!(report.kind, MessageKind::Completion);
         assert!(report.body.contains("@bo finished T1"));
+        hub.shutdown();
+    }
+
+    /// A solo agent in a tracked repository, as the app answers it.
+    struct ArchBackend;
+
+    impl Backend for ArchBackend {
+        fn call(&self, caller: &Caller, tool: &str, arguments: Value) -> ToolReply {
+            let home = caller.arch.as_deref().unwrap();
+            helm_arch::call(home, &caller.agent, tool, &arguments).reply
+        }
+    }
+
+    #[test]
+    fn a_fake_agent_maps_a_repository_through_the_real_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        helm_arch::start(dir.path()).unwrap();
+        let hub = Hub::start(Arc::new(ArchBackend)).unwrap();
+        let token = hub
+            .register(Caller {
+                thread: ThreadId::new(),
+                agent: "Fake agent".into(),
+                arch: Some(dir.path().to_path_buf()),
+                member: None,
+            })
+            .unwrap();
+        let setup = SessionSetup {
+            mcp_servers: vec![McpServerSpec {
+                name: "helm".into(),
+                command: env!("CARGO_BIN_EXE_test-mcp-bridge").into(),
+                args: vec![],
+                env: vec![
+                    (helm_mcp::SOCKET_ENV.into(), hub.socket().into()),
+                    (helm_mcp::TOKEN_ENV.into(), token),
+                ],
+            }],
+            system_prompt: Some(helm_core::arch::BRIEFING.into()),
+            ..SessionSetup::default()
+        };
+        // Helm's own prompt for it is one the fake agent knows.
+        let mapped = turn(setup, helm_core::arch::MAP_PROMPT.into());
+        assert_eq!(
+            mapped.last_agent_text(),
+            Some(
+                "I mapped nine parts and two flows, made three diagrams, and noted two decisions."
+            )
+        );
+        let loaded = helm_arch::load(dir.path()).unwrap();
+        assert_eq!(loaded.map.components.len(), 9);
+        assert_eq!(loaded.map.flows.len(), 2);
+        assert_eq!(loaded.map.decisions.len(), 2);
+        assert_eq!(loaded.map.diagrams.len(), 3);
+        assert!(loaded.map.problems().is_empty());
+        assert!(
+            loaded
+                .map
+                .decisions
+                .values()
+                .all(|decision| decision.agent == "Fake agent")
+        );
         hub.shutdown();
     }
 }

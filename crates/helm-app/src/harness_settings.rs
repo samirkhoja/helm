@@ -1,5 +1,6 @@
-//! The Agents settings page: the harnesses Helm offers, their status, the
-//! ACP registry to add more from, and custom agents in `harnesses.json`.
+//! The settings page: the harnesses Helm offers, their status, the ACP
+//! registry to add more from, and custom agents in `harnesses.json`. Its
+//! Remote access tab is in remote_settings.rs.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,6 +17,7 @@ use helm_harness::{
 use crate::app_state::{self, AppState, data_dir};
 use crate::items::{self, icon};
 use crate::login_terminal::LoginRequest;
+use crate::remote_settings::RemoteSettings;
 use crate::theme::palette;
 
 pub enum SettingsEvent {
@@ -32,10 +34,12 @@ pub enum SettingsEvent {
 pub enum SettingsTab {
     Yours,
     Registry,
+    Remote,
 }
 
 pub struct HarnessSettings {
     pub tab: SettingsTab,
+    remote: Entity<RemoteSettings>,
     search: Entity<InputState>,
     query: String,
     /// The harness whose API key is being entered, and the field.
@@ -55,6 +59,7 @@ impl EventEmitter<SettingsEvent> for HarnessSettings {}
 impl HarnessSettings {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search the registry…"));
+        app_state::look_up_clis(cx);
         let subscriptions = vec![
             cx.observe_global::<AppState>(|_, cx| cx.notify()),
             cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
@@ -66,6 +71,7 @@ impl HarnessSettings {
         ];
         Self {
             tab: SettingsTab::Yours,
+            remote: cx.new(|cx| RemoteSettings::new(window, cx)),
             search,
             query: String::new(),
             key_for: None,
@@ -125,6 +131,7 @@ impl HarnessSettings {
                 SettingsTab::Registry,
                 cx,
             ))
+            .child(tab("Remote access".into(), SettingsTab::Remote, cx))
             .into_any_element()
     }
 
@@ -139,6 +146,11 @@ impl HarnessSettings {
         let status = state.status(&id);
         let availability = status.map(|status| status.availability.clone());
         let runs = status.and_then(|status| status.runs.clone());
+        let agent = state.cli(&id).filter(|cli| cli.version.is_some());
+        let agent = agent.map(|cli| match cli.own {
+            Some(_) => format!("your {cli}"),
+            None => cli.to_string(),
+        });
         let older = status
             .map(|status| status.older_versions.clone())
             .unwrap_or_default();
@@ -147,9 +159,10 @@ impl HarnessSettings {
             (_, true) => ("Installing…".to_string(), palette::running()),
             (None, _) => ("Checking…".to_string(), palette::subtle()),
             (Some(Availability::Ready), _) => (
-                match &runs {
-                    Some(runs) => format!("Ready · runs {runs}"),
-                    None => "Ready".to_string(),
+                match (&runs, &agent) {
+                    (Some(runs), Some(agent)) => format!("Ready · {agent} · runs {runs}"),
+                    (Some(runs), None) => format!("Ready · runs {runs}"),
+                    (None, _) => "Ready".to_string(),
                 },
                 palette::success(),
             ),
@@ -582,6 +595,7 @@ impl HarnessSettings {
             .collect();
         let overrides_error = state.overrides_error.clone();
         let (xcode_tools, xcode_bridge) = (state.xcode_tools(), helm_sim::xcode::tools_known());
+        let arch_tools = state.arch_tools();
         let notifications = state.notifications();
         let listed_cards: Vec<AnyElement> = listed
             .iter()
@@ -622,11 +636,30 @@ impl HarnessSettings {
                                 )
                             }),
                     )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(section("Tools"))
+                            .child(
+                                Checkbox::new("arch-tools")
+                                    .text_sm()
+                                    .label("Let agents keep architecture maps")
+                                    .checked(arch_tools)
+                                    .on_click(|checked: &bool, _, cx| {
+                                        cx.global_mut::<AppState>().set_arch_tools(*checked);
+                                        cx.refresh_windows();
+                                    }),
+                            )
+                            .child(div().pl_6().text_xs().text_color(palette::subtle()).child(
+                                "In a repository with a map (start one from the Arch tab), agents \
+                                 keep it and the decisions they make up to date in .helm/arch. \
+                                 Applies to agents started from now on.",
+                            )),
+                    )
                     .when(cfg!(target_os = "macos"), |page| {
                         page.child(
                             v_flex()
                                 .gap_2()
-                                .child(section("Tools"))
                                 .child(
                                     Checkbox::new("xcode-tools")
                                         .text_sm()
@@ -816,7 +849,7 @@ fn source_chip(source: &HarnessSource) -> AnyElement {
 }
 
 /// `npx @scope/pkg@1.2`, or the program's file name and first argument.
-fn section(title: &'static str) -> Div {
+pub fn section(title: &'static str) -> Div {
     div()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
@@ -840,6 +873,18 @@ fn open_overrides(cx: &mut App) {
 impl Render for HarnessSettings {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let registry_total = AppState::global(cx).catalog().registry().len();
+        let (symbol, title, about) = match self.tab {
+            SettingsTab::Yours | SettingsTab::Registry => (
+                IconName::Blocks,
+                "Agents",
+                "The harnesses threads and swarms can run",
+            ),
+            SettingsTab::Remote => (
+                IconName::Smartphone,
+                "Remote access",
+                "Pick up your threads on your iPhone",
+            ),
+        };
         let header = h_flex()
             .w_full()
             .h(px(48.))
@@ -848,20 +893,15 @@ impl Render for HarnessSettings {
             .gap_2()
             .border_b_1()
             .border_color(palette::hairline())
-            .child(icon(IconName::Blocks).text_color(palette::accent()))
+            .child(icon(symbol).text_color(palette::accent()))
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette::text())
-                    .child("Agents"),
+                    .child(title),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette::subtle())
-                    .child("The harnesses threads and swarms can run"),
-            )
+            .child(div().text_xs().text_color(palette::subtle()).child(about))
             .child(div().flex_1())
             .child(
                 Button::new("settings-close")
@@ -878,6 +918,7 @@ impl Render for HarnessSettings {
         let content = match self.tab {
             SettingsTab::Yours => self.render_yours(cx),
             SettingsTab::Registry => self.render_registry(registry_total, cx),
+            SettingsTab::Remote => self.remote.clone().into_any_element(),
         };
         let body = v_flex()
             .id("agents-settings")

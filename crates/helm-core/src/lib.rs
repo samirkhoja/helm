@@ -5,11 +5,14 @@
 //! and a [`Transcript`] folds those events into the items a thread view renders
 //! and the store persists.
 
+pub mod arch;
 mod event;
 mod ids;
+mod status;
 pub mod swarm;
 mod transcript;
 
 pub use event::*;
 pub use ids::*;
+pub use status::*;
 pub use transcript::*;

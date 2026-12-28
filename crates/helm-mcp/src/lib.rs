@@ -1,13 +1,15 @@
-//! Helm's swarm MCP server.
+//! Helm's MCP server.
 //!
-//! Every agent in a swarm gets one MCP server entry in its ACP `session/new`:
+//! Every agent in a swarm, and every one working in a repository whose
+//! architecture is tracked, gets one MCP server entry in its ACP `session/new`:
 //! `helm mcp-bridge`, with a socket name and a token in its environment. The
 //! agent's harness launches that command and speaks MCP (newline-delimited
 //! JSON-RPC) on its stdio. The bridge is a plain pipe: it connects to the
 //! [`Hub`] inside the running Helm app, sends its token, and copies bytes both
 //! ways. The hub knows who is calling from the token alone, answers MCP's
 //! `initialize` and `tools/list` itself, and hands each `tools/call` to a
-//! [`Backend`] (the app's swarm coordinator).
+//! [`Backend`] (the app). Which tools an agent has depends on both: see
+//! [`Caller::tools`].
 //!
 //! No async runtime: the hub uses a thread per connection, which is plenty for
 //! a few dozen agents.
@@ -16,7 +18,7 @@ pub mod bridge;
 mod hub;
 mod protocol;
 
-pub use hub::{Backend, Caller, Hub};
+pub use hub::{Backend, Caller, Hub, Member};
 
 /// The environment variable that names the hub's socket.
 pub const SOCKET_ENV: &str = "HELM_MCP_SOCKET";

@@ -6,18 +6,25 @@ extern crate gpui_kit as gpui;
 mod about;
 mod actions;
 mod app_state;
+mod arch;
+mod arch_canvas;
+mod arch_view;
 mod assets;
 mod changes;
 mod command_palette;
 mod completions;
 #[cfg(feature = "dev-tools")]
 mod dev;
+mod diagram_view;
 mod files;
+mod handoff;
 mod harness_settings;
 mod items;
 mod logging;
 mod login_terminal;
 mod notify;
+mod remote;
+mod remote_settings;
 mod secrets;
 mod simulator;
 mod swarm_view;
@@ -75,10 +82,9 @@ fn main() {
                 cx.new(|cx| Workspace::new(window, cx))
             })
             .expect("failed to open the Helm window");
+            remote::init(window, &workspace, cx);
             #[cfg(feature = "dev-tools")]
             dev::install(window, workspace, cx);
-            #[cfg(not(feature = "dev-tools"))]
-            let _ = (window, workspace);
             if in_front {
                 cx.activate(true);
             }

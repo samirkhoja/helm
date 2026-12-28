@@ -117,6 +117,8 @@ pub fn init(cx: &mut App) {
 
     colors.background = palette::base();
     colors.foreground = palette::text();
+    colors.slider_bar = palette::accent();
+    colors.slider_thumb = palette::text();
     colors.muted = palette::panel_raised();
     colors.muted_foreground = palette::muted();
     colors.border = palette::hairline();

@@ -8,6 +8,15 @@
 //! - `crash`: exit the process mid-turn.
 //! - `think it over`: think in several numbered steps, some in a row and some
 //!   between tool calls, then reply.
+//! - `follow a plan`: work through five steps, marking each on its plan. With
+//!   `half` too, stop to ask something after two; with `long`, there are
+//!   sixteen, and quicker.
+//! - `use the mail tool`: ask to use a connected tool the way Codex does, so
+//!   that only the call says which tool, and only its input what for. With
+//!   `long` too, that's a long message.
+//! - `map it` (or Helm's own prompt to map a repository): record a small
+//!   architecture map, diagrams and two decisions through Helm's MCP tools, asking
+//!   permission for the first call the way Claude Code does.
 //! - `show setup`: say which MCP servers and system prompt the session got.
 //! - `Start the swarm` (a swarm kickoff): plan three tasks on the board through
 //!   Helm's MCP tools, do the first one, and tell everyone. A lead's kickoff
@@ -22,7 +31,8 @@
 //!   permission, and report whether the edit was applied.
 //!
 //! Before any of these it says `Linked <name> <<uri>>` for each file the
-//! prompt links to (an ACP `resource_link`).
+//! prompt links to (an ACP `resource_link`), and `Reminded.` when Helm's
+//! reminder to record architecture came with it.
 //!
 //! Environment switches: `FAKE_ACP_SKIP_TESTS=1` (peers don't ask to run
 //! tests), `FAKE_ACP_AUTH=1` (sign-in required; also `key` for an API key in
@@ -40,6 +50,10 @@
 //! `FAKE_ACP_SLOW_START=<ms>` (a new session takes that long to open) and
 //! `FAKE_ACP_COMMANDS=1` (a new session offers a few slash commands).
 //!
+//! The `helm-remote-cli` binary is a paired phone without the phone: the same
+//! core as the iPhone app, driven by lines on its standard input, with keys
+//! in memory in place of the Secure Enclave's.
+//!
 //! The `test-mcp-bridge` binary is `helm mcp-bridge` without the app, for tests.
 
 /// Keywords understood by the fake agent.
@@ -50,8 +64,20 @@ pub mod keywords {
     /// Thinking in numbered steps, in a row and between tool calls, as
     /// Antigravity does.
     pub const THINK: &str = "think it over";
+    /// Five steps, a couple of seconds each, on a plan that keeps up.
+    pub const PLAN: &str = "follow a plan";
+    pub const CONNECTED_TOOL: &str = "use the mail tool";
+    /// A command that needs the human's word, asked for the way Claude Code
+    /// asks for one.
+    pub const COMMAND: &str = "run a command";
+    /// Two minutes of steps, with a word on them now and then.
+    pub const BUSY: &str = "keep busy";
     pub const SLOW: &str = "slow";
     pub const CRASH: &str = "crash";
+    pub const MAP: &str = "map it";
+    /// How Helm's own prompt to map a repository starts.
+    pub const MAP_REPOSITORY: &str = "Map this repository";
+    pub const REMINDER: &str = "<helm-reminder>";
     pub const SETUP: &str = "show setup";
     pub const SWARM_KICKOFF: &str = "Start the swarm";
     pub const TASKS_READY: &str = "Tasks ready to claim";

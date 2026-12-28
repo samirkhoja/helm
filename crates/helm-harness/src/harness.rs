@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use helm_acp::AgentLaunch;
 
+use crate::cli::AdapterCli;
 use crate::env::{Environment, find_program};
 use crate::install::{self, BinaryTarget, current_platform, safe_join};
 
@@ -56,6 +57,8 @@ pub struct Harness {
     pub login_note: Option<String>,
     /// The environment variable an API key for this agent goes in.
     pub api_key_env: Option<String>,
+    /// The agent behind it, when this is an adapter (see [`crate::cli`]).
+    pub cli: Option<AdapterCli>,
     pub source: HarnessSource,
     pub website: Option<String>,
 }
@@ -92,6 +95,7 @@ impl Harness {
             login_command: None,
             login_note: None,
             api_key_env: None,
+            cli: None,
             source: HarnessSource::BuiltIn,
             website: None,
         }
@@ -111,6 +115,11 @@ impl Harness {
 
     pub fn api_key_env(mut self, name: &str) -> Self {
         self.api_key_env = Some(name.into());
+        self
+    }
+
+    pub fn cli(mut self, cli: AdapterCli) -> Self {
+        self.cli = Some(cli);
         self
     }
 
@@ -256,7 +265,7 @@ impl Harness {
             }))
     }
 
-    fn resolve_one(
+    pub(crate) fn resolve_one(
         &self,
         launch: &LaunchKind,
         env: &Environment,

@@ -63,7 +63,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("About")),
     ]);
 
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| crate::remote::quit(cx));
     cx.on_action(|_: &About, cx| crate::about::open(cx));
     cx.on_action(|_: &RevealLogs, cx| crate::logging::reveal(cx));
     cx.on_window_closed(|cx, _| {

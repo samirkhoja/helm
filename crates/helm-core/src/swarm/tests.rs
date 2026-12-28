@@ -5,9 +5,16 @@ use serde_json::{Value, json};
 use super::{
     Actor, BoardError, MessageKind, PolicyDecision, PolicyInput, Recipient, Swarm, SwarmAgent,
     SwarmEffect, SwarmKind, SwarmRole, SwarmState, TaskBoard, TaskStatus, decide, delivery_prompt,
-    is_helm_tool, is_within, parse_delivery, validate_handle,
+    is_arch_tool, is_helm_tool, is_within, parse_delivery, validate_handle,
 };
 use crate::{ProjectId, ThreadId, ToolKind};
+
+fn merged(commit: &str) -> super::MergeResult {
+    super::MergeResult::Merged {
+        commit: commit.into(),
+        taken: Vec::new(),
+    }
+}
 
 fn mesh(handles: &[&str]) -> Swarm {
     let mut swarm = Swarm::new(ProjectId::new(), SwarmKind::Mesh, "Test", "Build it", 0);
@@ -510,6 +517,11 @@ fn helm_tools_are_recognized() {
     assert!(is_helm_tool("helm/summary_set (MCP)"));
     assert!(is_helm_tool("Calling helm: worker_merge"));
     assert!(is_helm_tool("MCP__HELM__TASK_CLAIM"));
+    // The architecture tools are Helm's too, and told apart from the swarm's.
+    assert!(is_helm_tool("mcp__helm__arch_update"));
+    assert!(is_arch_tool("helm.arch_decide"));
+    assert!(!is_arch_tool("mcp__helm__task_list"));
+    assert!(!is_arch_tool("mcp__other__arch_update"));
     assert!(!is_helm_tool("task_list"));
     assert!(!is_helm_tool("mcp__helm__task_listing"));
     assert!(!is_helm_tool("mcp__other__task_list_helmet"));
@@ -606,7 +618,8 @@ mod orchestrated {
     use super::call;
     use crate::swarm::{
         AfterTurn, AgentPhase, MergeDecision, MergePolicy, MergeResult, MessageKind, Swarm,
-        SwarmAgent, SwarmEffect, SwarmKind, SwarmRole, SwarmState, TaskStatus, tools_for,
+        SwarmAgent, SwarmEffect, SwarmKind, SwarmRole, SwarmState, TaskStatus, WorkSnapshot,
+        tools_for,
     };
     use crate::{ProjectId, ThreadId};
 
@@ -764,8 +777,7 @@ mod orchestrated {
         assert_eq!(job.branch, "helm/parser/bo");
         assert_eq!(job.message, "T1: Lexer (@bo)");
 
-        let (text, effects) =
-            swarm.finish_merge(&job, &MergeResult::Merged("abc123".into()), true, 3);
+        let (text, effects) = swarm.finish_merge(&job, &super::merged("abc123"), true, 3);
         assert!(text.contains("Merged @bo's T1"));
         assert_eq!(swarm.board.get(1).unwrap().status, TaskStatus::Done);
         assert_eq!(swarm.agent("bo").unwrap().phase, AgentPhase::Merged);
@@ -946,17 +958,40 @@ mod orchestrated {
             swarm.request_merge("bo", false, true, 1),
             Ok(MergeDecision::AwaitingHuman)
         );
-        assert!(swarm.approve_after_turn("bo", 2));
+        let reviewed = Some(WorkSnapshot {
+            base: "b".into(),
+            tree: "t".into(),
+        });
+        assert!(swarm.approve_after_turn("bo", reviewed.clone(), 2));
         let Some(AfterTurn::Run(job)) = swarm.merge_after_turn("bo", 3) else {
             panic!("the approved merge runs");
         };
-        assert_eq!(job.handle, "bo");
+        assert_eq!((job.handle.as_str(), &job.reviewed), ("bo", &reviewed));
+
+        // The worker changed something after the human looked: it asks again.
+        let (text, effects) = swarm.finish_merge(&job, &MergeResult::Changed, true, 3);
+        assert!(text.contains("Review it again"), "{text}");
+        assert!(effects.is_empty(), "the lead isn't told");
+        assert_eq!(swarm.pending_merges().len(), 1);
+        assert_eq!(swarm.board.get(1).unwrap().status, TaskStatus::Review);
 
         // Declined before the turn ended: nothing runs.
-        assert!(swarm.approve_after_turn("bo", 4));
+        assert!(swarm.approve_after_turn("bo", None, 4));
         swarm.decline_merge("bo", 5);
         assert_eq!(swarm.merge_after_turn("bo", 6), None);
-        assert!(!swarm.approve_after_turn("bo", 7), "nothing to approve");
+        assert!(
+            !swarm.approve_after_turn("bo", None, 7),
+            "nothing to approve"
+        );
+
+        // Declined, then asked for again in the same turn: the earlier
+        // approval doesn't count.
+        swarm.request_merge("bo", false, true, 8).unwrap();
+        assert!(swarm.approve_after_turn("bo", None, 9));
+        swarm.decline_merge("bo", 10);
+        swarm.request_merge("bo", false, true, 11).unwrap();
+        assert_eq!(swarm.merge_after_turn("bo", 12), None);
+        assert_eq!(swarm.pending_merges().len(), 1, "it waits for the human");
     }
 
     #[test]
@@ -1335,7 +1370,7 @@ mod wrapup {
         assert_eq!(plan[0].message, "Merge @ada's work (T1)");
         assert_eq!(plan[1].branch, "helm/s/bo");
 
-        let said = swarm.record_peer_merge(&plan[0], &MergeResult::Merged("abc".into()), 1);
+        let said = swarm.record_peer_merge(&plan[0], &super::merged("abc"), 1);
         assert_eq!(said, "@ada merged as abc.");
         swarm.record_peer_merge(&plan[1], &MergeResult::UpToDate, 1);
         let said =
@@ -1351,7 +1386,7 @@ mod wrapup {
         // Combining again only retries what's left.
         let again = swarm.combine_plan();
         assert_eq!(again.len(), 1);
-        swarm.record_peer_merge(&again[0], &MergeResult::Merged("def".into()), 2);
+        swarm.record_peer_merge(&again[0], &super::merged("def"), 2);
         assert!(swarm.combined());
     }
 }

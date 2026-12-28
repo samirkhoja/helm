@@ -247,6 +247,7 @@ fn apply_override(harness: &mut Harness, entry: &HarnessOverride) {
         harness.launches = vec![command_launch(command, &entry.args)];
         harness.source = HarnessSource::Custom;
         harness.env.clear();
+        harness.cli = None;
     }
     if let Some(name) = &entry.name {
         harness.name = name.clone();
@@ -282,6 +283,7 @@ fn custom(entry: &HarnessOverride) -> Option<Harness> {
         login_command: entry.login.clone().filter(|login| !login.is_empty()),
         login_note: None,
         api_key_env: entry.api_key_env.clone(),
+        cli: None,
         source: HarnessSource::Custom,
         website: None,
     })

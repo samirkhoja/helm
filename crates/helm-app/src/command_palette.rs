@@ -30,6 +30,7 @@ pub enum PaletteAction {
     ToggleRail,
     ShowChanges,
     ShowFiles,
+    ShowArch,
     StopTurn,
     About,
 }
@@ -53,6 +54,11 @@ const ACTIONS: &[(PaletteAction, &str, IconName)] = &[
         IconName::GitBranch,
     ),
     (PaletteAction::ShowFiles, "Show files", IconName::FolderOpen),
+    (
+        PaletteAction::ShowArch,
+        "Show architecture",
+        IconName::Network,
+    ),
     (
         PaletteAction::ToggleSidebar,
         "Toggle sidebar",

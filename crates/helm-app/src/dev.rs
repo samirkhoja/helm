@@ -4,8 +4,8 @@
 //!   launch; the first uses the initial thread.
 //! - `HELM_DEV_ALLOW=1`: answer permission requests with the first allow option.
 //! - `HELM_DEV_RAIL=1`: open the rail; `HELM_DEV_RAIL_TAB=<tab>,<tab>,…` opens
-//!   those tabs in order (`changes`, `files`, `thread`, `agents`, `tasks`,
-//!   `terminal`, `simulator`, `waiting`), so the last one shows.
+//!   those tabs in order (`changes`, `arch`, `files`, `thread`, `agents`,
+//!   `tasks`, `terminal`, `simulator`, `waiting`), so the last one shows.
 //! - `HELM_DEV_EXPAND=1`: open every diff in the Changes tab.
 //! - `HELM_DEV_OPEN_FILE=<relative path>[:line]`: preview a file.
 //! - `HELM_DEV_SWARM=<goal>` and `HELM_DEV_SWARM_AGENTS=<n>`: start a swarm of
@@ -33,6 +33,14 @@
 //!   combine a peer swarm's branches, and merge it into the project's branch.
 //! - `HELM_DEV_SETTINGS=1`: open the Agents settings page; any other value
 //!   opens its registry tab searching for that text (`*` for everything).
+//! - `HELM_DEV_REMOTE=<file>`: turn remote access on for this run, write a
+//!   pairing code to that file (a new one after each phone), and pair
+//!   whatever uses it without asking. Phones connect on the same network
+//!   only, unless `HELM_DEV_REMOTE_RELAY=public` or a relay's address says
+//!   otherwise. Use it with `HELM_SECRETS_IN_MEMORY=1`.
+//! - `HELM_DEV_REMOTE_ASK=1`: ask before pairing after all, as usual.
+//! - `HELM_DEV_REMOTE_REMOVE_AT=<ms>`: remove every paired phone then.
+//! - `HELM_DEV_REMOTE_SETTINGS=1`: open the Remote access settings.
 //! - `HELM_DEV_PALETTE=<query>`: open the command palette with that query
 //!   (use `HELM_DEV_PALETTE=` for an empty one).
 //! - `HELM_DEV_SNAPSHOT=<dir>` and `HELM_DEV_SNAPSHOT_AT=<ms,ms,…>`: render the
@@ -44,12 +52,16 @@
 //!   only moves the mouse (to show hover states or open a submenu), and
 //!   `<x>,<y>#<ms>` right-clicks. `<x>,<y>><ms>` presses the left button and
 //!   holds it, so the moves after it drag, and `<x>,<y><<ms>` lets go.
-//!   `<x>,<y>%<dy>@<ms>` scrolls by `dy` pixels there (negative goes down).
+//!   `<x>,<y>&<ms>` double-clicks, and `<x>,<y>%<dy>@<ms>` scrolls by `dy`
+//!   pixels there (negative goes down).
 //! - `HELM_DEV_DRAFT=<text>@<ms>`: put that text in the active composer at
 //!   that time after launch (`\n` for a line break).
 //! - `HELM_DEV_REMOVE_PROJECT=<name>`: remove that project at launch, without
 //!   asking (the confirmation is a native dialog).
 //! - `HELM_DEV_QUIT_AFTER=<ms>`: quit the app after that long.
+//! - `HELM_DEV_CLOSE_AT=<ms>`: press the window's close button then (macOS),
+//!   and `HELM_DEV_QUIT_AT=<ms>`: choose Quit Helm then. With remote access on
+//!   the first only hides Helm, and the second asks.
 //! - `HELM_DEV_TYPE=<text>@<ms>;…`: type that text into whatever has the
 //!   keyboard at that time after launch (`\n` presses Enter; `{up}`,
 //!   `{down}`, `{tab}` and `{esc}` press those keys).
@@ -136,7 +148,7 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
             };
             for (swarm, request) in requests {
                 swarms.update(cx, |swarms, cx| {
-                    swarms.approve_merge(swarm, &request.handle, cx)
+                    swarms.approve_merge(swarm, &request.handle, None, cx)
                 });
             }
             for swarm in finished {
@@ -273,6 +285,28 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
         });
     }
 
+    if let Ok(file) = std::env::var("HELM_DEV_REMOTE")
+        && let Some(remote) = crate::remote::remote(cx)
+    {
+        use helm_remote::net::Relay;
+        let relay = match std::env::var("HELM_DEV_REMOTE_RELAY").as_deref() {
+            Ok("public") => Relay::Public,
+            Ok(url) => Relay::Own(url.to_string()),
+            Err(_) => Relay::Off,
+        };
+        remote.update(cx, |remote, cx| {
+            remote.dev_start(file.into(), relay, flag("HELM_DEV_REMOTE_ASK"), cx)
+        });
+    }
+
+    if flag("HELM_DEV_REMOTE_SETTINGS") {
+        let _ = window.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_remote_settings(window, cx)
+            })
+        });
+    }
+
     if let Ok(query) = std::env::var("HELM_DEV_PALETTE") {
         let _ = window.update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| workspace.dev_palette(query, window, cx))
@@ -295,6 +329,7 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
         #[derive(Clone, Copy)]
         enum Press {
             Click(gpui_kit::MouseButton),
+            Double,
             Move,
             Hold,
             Release,
@@ -312,6 +347,8 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
                     (point, at, Press::Click(MouseButton::Left))
                 } else if let Some((point, at)) = click.split_once('#') {
                     (point, at, Press::Click(MouseButton::Right))
+                } else if let Some((point, at)) = click.split_once('&') {
+                    (point, at, Press::Double)
                 } else if let Some((point, at)) = click.split_once('>') {
                     (point, at, Press::Hold)
                 } else if let Some((point, at)) = click.split_once('<') {
@@ -343,23 +380,23 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
                         point, px,
                     };
                     let position = point(px(x), px(y));
-                    let down = |button, window: &mut gpui_kit::Window, cx: &mut App| {
+                    let down = |button, count, window: &mut gpui_kit::Window, cx: &mut App| {
                         window.dispatch_event(
                             PlatformInput::MouseDown(MouseDownEvent {
                                 button,
                                 position,
-                                click_count: 1,
+                                click_count: count,
                                 ..Default::default()
                             }),
                             cx,
                         );
                     };
-                    let up = |button, window: &mut gpui_kit::Window, cx: &mut App| {
+                    let up = |button, count, window: &mut gpui_kit::Window, cx: &mut App| {
                         window.dispatch_event(
                             PlatformInput::MouseUp(MouseUpEvent {
                                 button,
                                 position,
-                                click_count: 1,
+                                click_count: count,
                                 ..Default::default()
                             }),
                             cx,
@@ -381,15 +418,22 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
                     }
                     match press {
                         Press::Click(button) => {
-                            down(button, window, cx);
-                            up(button, window, cx);
+                            down(button, 1, window, cx);
+                            up(button, 1, window, cx);
+                        }
+                        Press::Double => {
+                            for count in 1..=2 {
+                                down(MouseButton::Left, count, window, cx);
+                                up(MouseButton::Left, count, window, cx);
+                                window.draw(cx).clear(cx);
+                            }
                         }
                         Press::Hold => {
-                            down(MouseButton::Left, window, cx);
+                            down(MouseButton::Left, 1, window, cx);
                             held = true;
                         }
                         Press::Release => {
-                            up(MouseButton::Left, window, cx);
+                            up(MouseButton::Left, 1, window, cx);
                             held = false;
                         }
                         Press::Move => {}
@@ -496,6 +540,38 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
                     }
                 }
             }
+        })
+        .detach();
+    }
+
+    let at = |name: &str| {
+        let ms = std::env::var(name).ok()?.parse::<u64>().ok()?;
+        Some(Duration::from_millis(ms))
+    };
+    if let Some(at) = at("HELM_DEV_CLOSE_AT") {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(at).await;
+            press_close();
+        })
+        .detach();
+    }
+    if let Some(at) = at("HELM_DEV_REMOTE_REMOVE_AT")
+        && let Some(remote) = crate::remote::remote(cx)
+    {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(at).await;
+            remote.update(cx, |remote, cx| {
+                for device in remote.devices.clone() {
+                    remote.remove_device(&device.id, cx);
+                }
+            });
+        })
+        .detach();
+    }
+    if let Some(at) = at("HELM_DEV_QUIT_AT") {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(at).await;
+            cx.update(crate::remote::quit);
         })
         .detach();
     }
@@ -607,3 +683,28 @@ fn typed_keys(text: &str) -> Vec<gpui_kit::Keystroke> {
     }
     keys
 }
+
+/// Presses the close button of Helm's first window.
+#[cfg(target_os = "macos")]
+fn press_close() {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let none: Option<&AnyObject> = None;
+    // SAFETY: these are the methods' documented signatures, on the main thread.
+    unsafe {
+        let windows: Retained<AnyObject> = msg_send![&*app, windows];
+        let window: Option<Retained<AnyObject>> = msg_send![&*windows, firstObject];
+        if let Some(window) = window {
+            let _: () = msg_send![&*window, performClose: none];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn press_close() {}
