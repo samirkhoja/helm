@@ -210,11 +210,26 @@ impl Signer for Keys {
     }
 }
 
-struct Listener(Mutex<mpsc::Sender<Changed>>);
+struct Listener {
+    changes: Mutex<mpsc::Sender<Changed>>,
+    /// Called once, when it hears that the phone is online.
+    when_online: Mutex<Option<(Arc<HelmClient>, OnlineHook)>>,
+}
+
+type OnlineHook = Box<dyn FnOnce(&HelmClient) + Send>;
 
 impl ClientListener for Listener {
     fn changed(&self, what: Changed) {
-        let _ = self.0.lock().unwrap().send(what);
+        if what == Changed::Link {
+            let mut hook = self.when_online.lock().unwrap();
+            let online = |(client, _): &mut (Arc<HelmClient>, _)| {
+                matches!(client.link(), Link::Online { .. })
+            };
+            if let Some((client, hook)) = hook.take_if(online) {
+                hook(&client);
+            }
+        }
+        let _ = self.changes.lock().unwrap().send(what);
     }
 }
 
@@ -229,6 +244,7 @@ impl PairingListener for Digits {
 struct Phone {
     client: Arc<HelmClient>,
     changed: mpsc::Receiver<Changed>,
+    listener: Arc<Listener>,
     keys: Arc<Keys>,
 }
 
@@ -263,17 +279,17 @@ impl Phone {
         assert_eq!(computer.name, "Test Mac");
         assert!(digits.0.lock().unwrap().is_some());
         let (changes, changed) = mpsc::channel();
-        let client = HelmClient::new(
-            identity,
-            computer.record,
-            keys.clone(),
-            Arc::new(Listener(Mutex::new(changes))),
-        )
-        .unwrap();
+        let listener = Arc::new(Listener {
+            changes: Mutex::new(changes),
+            when_online: Mutex::new(None),
+        });
+        let client =
+            HelmClient::new(identity, computer.record, keys.clone(), listener.clone()).unwrap();
         client.start();
         Self {
             client,
             changed,
+            listener,
             keys,
         }
     }
@@ -382,7 +398,30 @@ fn a_gap_is_asked_for_once() {
         client.entries(thread.clone(), 0).len() == 4
     });
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(mac.calls(is_subscribe).len(), 2);
+    // Once for the connection (a busy machine may lose one), and once more.
+    let connections = mac.with(|world| world.connections);
+    assert_eq!(mac.calls(is_subscribe).len(), connections + 1);
+}
+
+#[test]
+fn a_thread_opened_as_the_connection_comes_up_is_asked_for_once() {
+    let mac = Mac::start();
+    let phone = Phone::paired_with(&mac);
+    let thread = mac.thread();
+    phone.client.stop();
+    phone.until("the end", |client| client.link() == Link::Stopped);
+    mac.with(|world| world.connections = 0);
+
+    let opened = thread.clone();
+    let open: OnlineHook = Box::new(move |client| client.open_thread(opened));
+    *phone.listener.when_online.lock().unwrap() = Some((phone.client.clone(), open));
+    phone.client.start();
+    phone.until("the transcript", |client| {
+        client.thread(thread.clone()).unwrap().loaded
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let connections = mac.with(|world| world.connections);
+    assert_eq!(mac.calls(is_subscribe).len(), connections);
 }
 
 #[test]

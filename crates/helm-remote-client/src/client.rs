@@ -296,8 +296,12 @@ impl HelmClient {
             limit: PAGE,
             ..Open::default()
         });
+        // Looked at while the lock is held: see `Inner::online`.
+        let session = self.inner.session.borrow().clone();
         drop(state);
-        self.inner.subscribe(thread, false);
+        if let Some(session) = session {
+            self.inner.subscribe_on(session, thread, false);
+        }
     }
 
     pub fn close_thread(&self, thread: String) {
@@ -846,21 +850,23 @@ impl Inner {
             state.host.info = session.info.clone();
         }
         self.say(Changed::Computer);
-        self.session.send_replace(Some(session.clone()));
+        // Both at once, so a thread that's opened meanwhile is asked for
+        // once: here, or by `open_thread` if that finds the connection.
+        let open: Vec<ThreadId> = {
+            let mut state = lock(&self.state);
+            self.session.send_replace(Some(session.clone()));
+            let open = state.open.iter_mut().map(|(thread, open)| {
+                open.asked_again = false;
+                *thread
+            });
+            open.collect()
+        };
         self.set_link(Link::Online {
             relayed: session.is_relayed(),
         });
         self.tell(Request::Overview);
-        let open: Vec<ThreadId> = lock(&self.state)
-            .open
-            .iter_mut()
-            .map(|(thread, open)| {
-                open.asked_again = false;
-                *thread
-            })
-            .collect();
         for thread in open {
-            self.subscribe(thread, false);
+            self.subscribe_on(session.clone(), thread, false);
         }
         let watch_path = async {
             loop {
@@ -956,6 +962,13 @@ impl Inner {
     /// (Re)starts following an open thread from where the phone is, or
     /// `whole`, with its transcript again.
     fn subscribe(&self, thread: ThreadId, whole: bool) {
+        let session = self.session.borrow().clone();
+        if let Some(session) = session {
+            self.subscribe_on(session, thread, whole);
+        }
+    }
+
+    fn subscribe_on(&self, session: Arc<Session>, thread: ThreadId, whole: bool) {
         let request = {
             let state = lock(&self.state);
             let Some(open) = state.open.get(&thread) else {
@@ -967,15 +980,19 @@ impl Inner {
                 limit: open.limit.max(PAGE),
             }
         };
-        self.tell(request);
+        self.tell_on(session, request);
     }
 
     /// Asks for something whose answer doesn't matter, if there's a
     /// connection. What a new connection needs is asked for again anyway.
     fn tell(&self, request: Request) {
-        let Some(session) = self.session.borrow().clone() else {
-            return;
-        };
+        let session = self.session.borrow().clone();
+        if let Some(session) = session {
+            self.tell_on(session, request);
+        }
+    }
+
+    fn tell_on(&self, session: Arc<Session>, request: Request) {
         RUNTIME.spawn(async move {
             if let Err(error) = session.request(request, None).await {
                 tracing::debug!(%error, "a request without an answer failed");
