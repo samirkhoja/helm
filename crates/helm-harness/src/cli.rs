@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -197,7 +198,8 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
 }
 
 /// What a program says its version is. It's asked once, and again when the
-/// file changes: an update replaces it, or what a link to it leads to.
+/// file changes: an update replaces it, or what a link to it leads to. One
+/// that couldn't be started is asked again next time.
 fn version_of(program: &Path, env: &Environment) -> Option<Version> {
     type Seen = HashMap<PathBuf, (SystemTime, Option<Version>)>;
     static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
@@ -209,22 +211,45 @@ fn version_of(program: &Path, env: &Environment) -> Option<Version> {
     {
         return *version;
     }
-    let version = ask_version(program, env);
+    let version = match ask_version(program, env) {
+        Ok(version) => version,
+        Err(error) => {
+            tracing::debug!(program = %program.display(), %error, "couldn't ask its version");
+            return None;
+        }
+    };
     seen()
         .get_or_insert_default()
         .insert(real, (changed, version));
     version
 }
 
-fn ask_version(program: &Path, env: &Environment) -> Option<Version> {
-    let mut child = Command::new(program)
-        .arg("--version")
-        .env("PATH", OsStr::new(env.path()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+/// Fails when the program can't be started.
+fn ask_version(program: &Path, env: &Environment) -> io::Result<Option<Version>> {
+    let mut tries = 0;
+    let child = loop {
+        let started = Command::new(program)
+            .arg("--version")
+            .env("PATH", OsStr::new(env.path()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        match started {
+            // Linux doesn't run a file that's open for writing, as at the end
+            // of an update.
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            started => break started?,
+        }
+    };
+    Ok(version_from(child, program))
+}
+
+/// What a program that was asked for its version answers.
+fn version_from(mut child: Child, program: &Path) -> Option<Version> {
     let deadline = Instant::now() + VERSION_TIMEOUT;
     while child.try_wait().ok()?.is_none() {
         if Instant::now() >= deadline {
@@ -358,8 +383,25 @@ mod tests {
             program(Path::new(&own), "2.1.361 (Claude Code)");
             let file = std::fs::File::options().append(true).open(&own).unwrap();
             file.set_modified(later).unwrap();
+            // Linux doesn't run a file that's still open for writing.
+            drop(file);
             let cli = claude.find_cli(&env).unwrap();
             assert_eq!(cli.version, Some(Version(2, 1, 361)));
+        }
+
+        #[test]
+        fn one_that_could_not_start_is_asked_again() {
+            let (dir, env, _) = home("2.1.347");
+            let own = dir.path().join("bin/claude");
+            program(&own, "2.1.358 (Claude Code)");
+            let allow = |mode| {
+                std::fs::set_permissions(&own, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            allow(0o644);
+            assert_eq!(version_of(&own, &env), None);
+            // The same file, as far as its time of change says.
+            allow(0o755);
+            assert_eq!(version_of(&own, &env), Some(Version(2, 1, 358)));
         }
 
         #[test]
