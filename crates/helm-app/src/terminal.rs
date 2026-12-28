@@ -145,9 +145,17 @@ pub fn key_bytes(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     }
 }
 
-/// Text from the clipboard as the program should get it.
+/// Text from the clipboard as the program should get it: without control
+/// characters, which don't show where it was copied. Among them could be the
+/// code that ends a bracketed paste, and what follows that counts as typed, so
+/// a line of it would run at once.
 pub fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
-    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    let text: String = text
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\r' | '\t'))
+        .collect();
     if mode.contains(TermMode::BRACKETED_PASTE) {
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
@@ -1028,7 +1036,8 @@ impl Render for TerminalView {
 // macOS always has zsh, and only there can Helm tell who's in front.
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::{GridSize, Pty, literal_options, same};
+    use super::{GridSize, Pty, literal_options, paste_bytes, same};
+    use alacritty_terminal::term::TermMode;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -1115,6 +1124,33 @@ mod tests {
         pty.write(b"rm ".to_vec());
         wait("the typed text", &pty, |pty| pty.cursor_row() != prompt);
         assert!(pty.at_prompt());
+    }
+
+    #[test]
+    fn a_paste_has_no_control_characters() {
+        let hidden = "a\x1b[201~\r\n\tb\u{9b}201~\x03\x7f\nç";
+        let text = "a[201~\r\tb201~\rç";
+        assert_eq!(paste_bytes(hidden, TermMode::NONE), text.as_bytes());
+        assert_eq!(
+            paste_bytes(hidden, TermMode::BRACKETED_PASTE),
+            format!("\x1b[200~{text}\x1b[201~").into_bytes()
+        );
+    }
+
+    #[test]
+    fn a_paste_that_tries_to_end_itself_does_not_run() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join(".zshrc"), "PS1='here> '\n").unwrap();
+        let pty = shell("/bin/zsh", folder.path());
+        wait("the first prompt", &pty, Pty::at_prompt);
+        pty.write(paste_bytes("echo hi\x1b[201~\n> ran\n", pty.mode()));
+        // Another key shows that the shell has dealt with all of the paste.
+        pty.write(b"#end".to_vec());
+        wait("the paste", &pty, |pty| {
+            screen(pty).iter().any(|line| line.contains("#end"))
+        });
+        assert!(pty.at_prompt());
+        assert!(!folder.path().join("ran").exists(), "{:#?}", screen(&pty));
     }
 
     #[test]
