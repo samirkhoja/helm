@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use helm_core::swarm::{Swarm, SwarmAgent, SwarmKind, SwarmRole, ToolReply};
 use helm_core::{ProjectId, ThreadId};
-use helm_mcp::{Backend, Caller, HANDSHAKE, Hub};
+use helm_mcp::{Backend, Caller, HANDSHAKE, Hub, Member};
 
 /// A backend holding one swarm, the way the app's coordinator does.
 struct SwarmBackend {
@@ -17,24 +17,34 @@ struct SwarmBackend {
     connections: Mutex<Vec<String>>,
 }
 
+fn handle(caller: &Caller) -> &str {
+    caller
+        .member
+        .as_ref()
+        .map_or("solo", |member| &member.handle)
+}
+
 impl Backend for SwarmBackend {
     fn call(&self, caller: &Caller, tool: &str, arguments: Value) -> ToolReply {
+        if helm_core::arch::TOOL_NAMES.contains(&tool) {
+            return ToolReply::ok(format!("{tool} by {}", caller.agent));
+        }
         let mut swarm = self.swarm.lock().unwrap();
-        swarm.call_tool(&caller.handle, tool, &arguments, 0).0
+        swarm.call_tool(handle(caller), tool, &arguments, 0).0
     }
 
     fn connected(&self, caller: &Caller) {
         self.connections
             .lock()
             .unwrap()
-            .push(format!("+{}", caller.handle));
+            .push(format!("+{}", handle(caller)));
     }
 
     fn disconnected(&self, caller: &Caller) {
         self.connections
             .lock()
             .unwrap()
-            .push(format!("-{}", caller.handle));
+            .push(format!("-{}", handle(caller)));
     }
 }
 
@@ -61,10 +71,14 @@ fn setup(handles: &[String]) -> (Hub, Arc<SwarmBackend>, Vec<(Caller, String)>) 
         .agents
         .iter()
         .map(|agent| Caller {
-            swarm: swarm.id,
             thread: agent.thread,
-            handle: agent.handle.clone(),
-            role: agent.role,
+            agent: "Fake agent".into(),
+            arch: None,
+            member: Some(Member {
+                swarm: swarm.id,
+                handle: agent.handle.clone(),
+                role: agent.role,
+            }),
         })
         .collect();
     let backend = Arc::new(SwarmBackend {
@@ -222,6 +236,58 @@ fn speaks_mcp_with_the_caller_from_its_token() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(*backend.connections.lock().unwrap(), vec!["+ada", "-ada"]);
+    hub.shutdown();
+}
+
+#[test]
+fn tools_follow_from_who_is_calling() {
+    let (hub, _backend, tokens) = setup(&["ada".to_string()]);
+    let peer = tokens[0].0.clone();
+    let solo = Caller {
+        thread: ThreadId::new(),
+        agent: "Fake agent".into(),
+        arch: Some("/repo".into()),
+        member: None,
+    };
+    let look = |caller: Caller| {
+        let token = hub.register(caller).unwrap();
+        let mut client = Client::open(hub.socket(), &token).unwrap();
+        let init = client.request("initialize", json!({}));
+        let told = init["result"]["instructions"].as_str().unwrap().to_string();
+        let tools = client.request("tools/list", json!({}))["result"]["tools"].clone();
+        let names: Vec<String> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect();
+        (client, told, names, tools)
+    };
+
+    // On its own in a tracked repository: only the architecture tools.
+    let (mut client, told, names, tools) = look(solo.clone());
+    assert_eq!(names, helm_core::arch::TOOL_NAMES);
+    assert!(told.contains("arch_update") && !told.contains("swarm"));
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    assert_eq!(tools[1]["annotations"], Value::Null);
+    let (ok, text) = client.call("arch_read", json!({}));
+    assert!(ok && text == "arch_read by Fake agent");
+    let (ok, text) = client.call("task_list", json!({}));
+    assert!(!ok && text.contains("no tool called task_list"));
+
+    // In a swarm where nothing is tracked: none of them.
+    let (mut client, told, names, _) = look(peer.clone());
+    assert!(names.iter().all(|name| !name.starts_with("arch_")));
+    assert!(!told.contains("arch_"));
+    assert!(!client.call("arch_read", json!({})).0);
+
+    // Both, when both hold.
+    let (_client, told, names, _) = look(Caller {
+        arch: solo.arch.clone(),
+        ..peer
+    });
+    assert!(names.contains(&"task_list".into()) && names.contains(&"arch_decide".into()));
+    assert!(told.contains("task board") && told.contains("arch_decide"));
     hub.shutdown();
 }
 

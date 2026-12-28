@@ -19,7 +19,9 @@ use helm_core::swarm::{Swarm, SwarmMessage};
 use helm_core::{ProjectId, SwarmId, ThreadEvent, ThreadId};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-pub use records::{ProjectRecord, ThreadRecord, now_ms};
+pub use records::{
+    ArchDecisionRecord, ProjectRecord, RemoteAuditRecord, RemoteDeviceRecord, ThreadRecord, now_ms,
+};
 use writer::Op;
 
 /// A handle to the store. Cheap to clone; writes are asynchronous and ordered.
@@ -226,6 +228,93 @@ impl Store {
 
     pub fn set_setting(&self, key: &str, value: &str) {
         self.send(Op::SetSetting(key.to_string(), value.to_string()));
+    }
+
+    /// Phones paired for remote access, in the order they were paired.
+    pub fn load_remote_devices(&self) -> Result<Vec<RemoteDeviceRecord>> {
+        let conn = open_connection(&self.path)?;
+        let mut statement = conn.prepare(
+            "SELECT id, name, p256, mldsa, paired_at, last_seen
+             FROM remote_devices ORDER BY paired_at, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(RemoteDeviceRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                p256: row.get(2)?,
+                mldsa: row.get(3)?,
+                paired_at: row.get(4)?,
+                last_seen: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_remote_device(&self, device: RemoteDeviceRecord) {
+        self.send(Op::SaveRemoteDevice(device));
+    }
+
+    /// A paired phone connected, or was connected until now.
+    pub fn remote_device_seen(&self, id: &str, at: i64) {
+        self.send(Op::RemoteDeviceSeen(id.to_string(), at));
+    }
+
+    pub fn delete_remote_device(&self, id: &str) {
+        self.send(Op::DeleteRemoteDevice(id.to_string()));
+    }
+
+    /// Notes something done from a paired phone. Only the latest few
+    /// thousand are kept.
+    pub fn add_remote_audit(&self, entry: RemoteAuditRecord) {
+        self.send(Op::AddRemoteAudit(entry));
+    }
+
+    /// The latest things done from paired phones, newest first.
+    pub fn load_remote_audit(&self, limit: usize) -> Result<Vec<RemoteAuditRecord>> {
+        let conn = open_connection(&self.path)?;
+        let mut statement = conn.prepare(
+            "SELECT at, device_id, device_name, signed, action, outcome
+             FROM remote_audit ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit as i64], |row| {
+            Ok(RemoteAuditRecord {
+                at: row.get(0)?,
+                device_id: row.get(1)?,
+                device_name: row.get(2)?,
+                signed: row.get::<_, i64>(3)? != 0,
+                action: row.get(4)?,
+                outcome: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Architecture decisions agents recorded through this Helm.
+    pub fn load_arch_decisions(&self) -> Result<Vec<ArchDecisionRecord>> {
+        let conn = open_connection(&self.path)?;
+        let mut statement = conn.prepare(
+            "SELECT id, thread_id, made_at, reviewed_at FROM arch_decisions ORDER BY made_at, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(ArchDecisionRecord {
+                id: row.get(0)?,
+                thread: row
+                    .get::<_, Option<String>>(1)?
+                    .and_then(|id| id.parse().ok()),
+                made_at: row.get(2)?,
+                reviewed_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_arch_decision(&self, decision: ArchDecisionRecord) {
+        self.send(Op::SaveArchDecision(decision));
+    }
+
+    /// The human looked at a decision.
+    pub fn review_arch_decision(&self, id: &str, at: i64) {
+        self.send(Op::ReviewArchDecision(id.to_string(), at));
     }
 
     fn send(&self, op: Op) {

@@ -69,6 +69,39 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 
     ALTER TABLE threads ADD COLUMN swarm_id TEXT REFERENCES swarms(id) ON DELETE SET NULL;
     "#,
+    // v3: phones paired for remote access, and what was done from them. The
+    // key each one shares with Helm is in the credential store, not here.
+    r#"
+    CREATE TABLE remote_devices (
+        id         TEXT PRIMARY KEY,
+        name       TEXT NOT NULL,
+        p256       BLOB NOT NULL,
+        mldsa      BLOB NOT NULL,
+        paired_at  INTEGER NOT NULL,
+        last_seen  INTEGER
+    );
+
+    CREATE TABLE remote_audit (
+        seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+        at          INTEGER NOT NULL,
+        device_id   TEXT NOT NULL,
+        device_name TEXT NOT NULL,
+        signed      INTEGER NOT NULL,
+        action      TEXT NOT NULL,
+        outcome     TEXT NOT NULL
+    );
+    "#,
+    // v4: architecture decisions agents recorded through this Helm, and which
+    // the human has looked at. What was decided is in the repository; this is
+    // only what's private to the human.
+    r#"
+    CREATE TABLE arch_decisions (
+        id          TEXT PRIMARY KEY,
+        thread_id   TEXT REFERENCES threads(id) ON DELETE SET NULL,
+        made_at     INTEGER NOT NULL,
+        reviewed_at INTEGER
+    );
+    "#,
 ];
 
 #[cfg(test)]

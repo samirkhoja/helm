@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::text::CodeBlock;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
@@ -13,18 +14,19 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use helm_core::{
     ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
-    PermissionOutcome, PlanStatus, StopReason, ToolCall, ToolContent, ToolKind, ToolStatus,
-    TurnOrigin,
+    PermissionOutcome, PlanEntry, PlanStatus, StopReason, ToolCall, ToolContent, ToolKind,
+    ToolStatus, TurnOrigin, plan_outcome, plan_step,
 };
 
 use crate::app_state::AppState;
+use crate::commands::{self, Run};
 use crate::completions::{self, Trigger, TriggerKind};
 use crate::items::{self, display_path, icon};
 use crate::login_terminal::login_label;
@@ -34,6 +36,19 @@ use crate::thread::{ThreadModel, ThreadModelEvent, ThreadStatus};
 /// How long a listing of the project's files serves `@` mentions before the
 /// next `@` lists them again.
 const FILES_FRESH_FOR: Duration = Duration::from_secs(15);
+
+/// How long a Copy button says "Copied".
+const COPIED_FOR: Duration = Duration::from_millis(1500);
+
+pub enum ThreadViewEvent {
+    /// The human pressed Run on a command the agent showed: run it in a
+    /// terminal in the thread's folder.
+    Run(String),
+}
+
+/// A Copy button: the item it's in and, for a code block in a message, where
+/// that starts.
+type CopyButton = (usize, Option<usize>);
 
 /// The menu of completions over the composer, while the word at the caret
 /// starts with `/` (the agent's commands) or `@` (the project's files).
@@ -95,11 +110,22 @@ pub struct ThreadView {
     /// Whether the last row was drawn with it, to measure that row again
     /// when it comes or goes.
     working_shown: bool,
+    /// The step of its plan the agent is on, and whether all of them show.
+    plan_line: Entity<PlanLine>,
+    plan_open: bool,
+    plan_scroll: ScrollHandle,
+    /// The step last brought into view.
+    plan_at: Option<usize>,
     /// The sign-in card's API key field, once opened.
     api_key: Entity<InputState>,
     entering_key: bool,
+    /// The Copy button last pressed, while it says so.
+    copied: Option<CopyButton>,
+    copied_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<ThreadViewEvent> for ThreadView {}
 
 impl ThreadView {
     pub fn new(thread: Entity<ThreadModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -115,6 +141,9 @@ impl ThreadView {
             thread: thread.clone(),
         });
         let working_shown = Working::shows(thread.read(cx));
+        let plan_line = cx.new(|_| PlanLine {
+            thread: thread.clone(),
+        });
 
         let subscriptions = vec![
             cx.subscribe_in(&composer, window, Self::on_composer_event),
@@ -148,8 +177,14 @@ impl ThreadView {
             groups: Vec::new(),
             working,
             working_shown,
+            plan_line,
+            plan_open: false,
+            plan_scroll: ScrollHandle::new(),
+            plan_at: None,
             api_key,
             entering_key: false,
+            copied: None,
+            copied_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -163,6 +198,22 @@ impl ThreadView {
     pub fn dev_set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |composer, cx| {
             composer.set_value(text.replace("\\n", "\n"), window, cx);
+            composer.focus(window, cx);
+        });
+        cx.on_next_frame(window, |_, _, cx| cx.notify());
+    }
+
+    /// Adds a line to what's in the composer, keeping any draft, with the
+    /// cursor at its end.
+    pub fn add_to_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            let draft = composer.value().trim_end().to_string();
+            let draft = if draft.is_empty() {
+                text.to_string()
+            } else {
+                format!("{draft}\n\n{text}")
+            };
+            composer.set_value(draft, window, cx);
             composer.focus(window, cx);
         });
         cx.on_next_frame(window, |_, _, cx| cx.notify());
@@ -721,7 +772,7 @@ impl ThreadView {
                     .w_full()
                     .text_sm()
                     .text_color(palette::text())
-                    .child(TextView::new(&state))
+                    .child(self.render_reply(index, text, &state, cx))
                     .into_any_element()
             }
             Item::Thought { text, .. } => self.render_thought(index, text, group.is_some(), cx),
@@ -732,8 +783,18 @@ impl ThreadView {
                 error,
                 duration_ms,
                 usage,
+                plan,
                 ..
-            } => render_turn_end(index, stop_reason, error, duration_ms, usage),
+            } => {
+                let end = TurnEnded {
+                    stop_reason,
+                    error,
+                    duration_ms,
+                    usage,
+                    plan,
+                };
+                self.render_turn_end(index, end, cx)
+            }
             Item::Notice { severity, text } => {
                 let color = match severity {
                     NoticeSeverity::Error => palette::danger(),
@@ -807,11 +868,12 @@ impl ThreadView {
                 }
             }
             TurnOrigin::System => return render_from_helm(text),
-            TurnOrigin::User => {}
+            TurnOrigin::User | TurnOrigin::Remote { .. } => {}
         }
-        let label = match origin {
-            TurnOrigin::Messages => Some("Incoming messages"),
-            _ => None,
+        let label: Option<SharedString> = match origin {
+            TurnOrigin::Messages => Some("Incoming messages".into()),
+            TurnOrigin::Remote { device } => Some(format!("From {device}").into()),
+            TurnOrigin::User | TurnOrigin::System => None,
         };
         h_flex()
             .w_full()
@@ -833,6 +895,68 @@ impl ThreadView {
                     .child(text),
             )
             .into_any_element()
+    }
+
+    /// The agent's message, with Copy on its code blocks and Run on the ones
+    /// that are commands.
+    fn render_reply(
+        &self,
+        index: usize,
+        text: String,
+        state: &Entity<TextViewState>,
+        cx: &mut Context<Self>,
+    ) -> TextView {
+        let transcript = &self.thread.read(cx).transcript;
+        // The agent may still add to it: it's from the turn under way.
+        let streaming = transcript.open_turn().is_some()
+            && !(index + 1..transcript.len())
+                .any(|later| matches!(transcript.item(later), Some(Item::User { .. })));
+        let copied = self.copied;
+        let view = cx.entity().downgrade();
+        TextView::new(state)
+            .style(TextViewStyle::default().code_block(
+                // Room for the buttons, so they never cover the code.
+                StyleRefinement::default().pt(px(36.)),
+            ))
+            .code_block_actions(move |block, _, cx| {
+                let whole = block
+                    .span
+                    .is_some_and(|span| commands::is_whole(&text, span.start..span.end, streaming));
+                let button = (index, block.span.map(|span| span.start));
+                h_flex()
+                    .gap_1()
+                    .font_family(cx.theme().font_family.clone())
+                    .child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(palette::subtle())
+                            .children(block.lang()),
+                    )
+                    .when(whole || !streaming, |row| {
+                        row.children(block_buttons(
+                            block,
+                            whole,
+                            button,
+                            copied == Some(button),
+                            &view,
+                        ))
+                    })
+            })
+    }
+
+    /// Puts `text` on the clipboard and has the button pressed say so.
+    fn copy(&mut self, text: String, button: CopyButton, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = Some(button);
+        self.copied_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// What the agent thought, folded under one line until it's opened:
@@ -971,6 +1095,27 @@ impl ThreadView {
             }))
             .children(status_word)
             .child(div().flex_1())
+            .children(commands::of_tool(&call).map(|command| {
+                // No Run: the agent ran it already, and the row may not
+                // show all of it.
+                let button = (index, None);
+                let copied = self.copied == Some(button);
+                div()
+                    .flex_shrink_0()
+                    .when(!expanded && !copied, |copy| {
+                        copy.invisible()
+                            .group_hover("tool-row", |style| style.visible())
+                    })
+                    .child(
+                        copy_button(SharedString::from(format!("tool-copy-{index}")), copied)
+                            .tooltip("Copy the command")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                // The row under it opens on a click.
+                                cx.stop_propagation();
+                                this.copy(command.clone(), button, cx);
+                            })),
+                    )
+            }))
             .when(has_body, |el| {
                 el.child(
                     div()
@@ -1176,7 +1321,7 @@ impl ThreadView {
                         .text_color(palette::muted())
                         .child(request.title.clone()),
                 )
-                .child("· allowed by the swarm's policy")
+                .child("· allowed by Helm")
                 .into_any_element();
         }
         let resolved = outcome.as_ref().map(|outcome| match outcome {
@@ -1473,21 +1618,37 @@ impl ThreadView {
         )
     }
 
-    fn render_plan(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let plan = &self.thread.read(cx).transcript.plan;
-        if plan.is_empty() {
+    /// The agent's plan while it follows it: the step it's on in one line,
+    /// and all of them once that's opened. When the turn ends, the plan stays
+    /// with it in the transcript (see [`Self::render_turn_end`]).
+    fn render_plan(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread = self.thread.read(cx);
+        if !PlanLine::shows(thread) {
             return None;
         }
-        let done = plan
-            .iter()
-            .filter(|entry| entry.status == PlanStatus::Completed)
-            .count();
+        let steps = self
+            .plan_open
+            .then(|| plan_steps(&thread.transcript.plan))
+            .map(|steps| {
+                // Keep the step it's on in view, when there are many.
+                let at = plan_step(&thread.transcript.plan);
+                if self.plan_at != at {
+                    self.plan_at = at;
+                    if let Some(at) = at {
+                        self.plan_scroll.scroll_to_item(at);
+                    }
+                }
+                steps
+                    .id("plan-steps")
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.plan_scroll)
+                    .px_3()
+                    .pb_2()
+            });
         Some(
             v_flex()
                 .w_full()
-                .gap_1()
-                .px_3()
-                .py_2()
                 .rounded_lg()
                 .border_1()
                 .border_color(palette::hairline())
@@ -1495,32 +1656,94 @@ impl ThreadView {
                 .text_xs()
                 .child(
                     h_flex()
+                        .id("plan-line")
                         .gap_2()
-                        .text_color(palette::muted())
-                        .child(icon(IconName::ListChecks))
-                        .child(format!("Plan · {done}/{}", plan.len())),
-                )
-                .children(plan.iter().map(|entry| {
-                    let (marker, color) = match entry.status {
-                        PlanStatus::Completed => ("✓", palette::success()),
-                        PlanStatus::InProgress => ("•", palette::running()),
-                        PlanStatus::Pending => ("○", palette::subtle()),
-                    };
-                    h_flex()
-                        .gap_2()
-                        .child(div().w(px(12.)).text_color(color).child(marker))
+                        .px_3()
+                        .py_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.plan_open = !this.plan_open;
+                            this.plan_at = None;
+                            cx.notify();
+                        }))
+                        .child(div().flex_1().min_w_0().child(self.plan_line.clone()))
                         .child(
-                            div()
-                                .text_color(if entry.status == PlanStatus::Completed {
-                                    palette::subtle()
-                                } else {
-                                    palette::text()
-                                })
-                                .child(entry.content.clone()),
-                        )
-                }))
+                            icon(if self.plan_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronUp
+                            })
+                            .with_size(px(14.))
+                            .text_color(palette::subtle()),
+                        ),
+                )
+                .children(steps)
                 .into_any_element(),
         )
+    }
+
+    /// How a turn ended and how long it took. One that followed a plan says
+    /// how far it got, and opens to the steps.
+    fn render_turn_end(
+        &mut self,
+        index: usize,
+        end: TurnEnded,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(outcome) = plan_outcome(&end.plan, &end.stop_reason) else {
+            return end.render(index);
+        };
+        let open = self.is_expanded(index, false);
+        let finished = end.stop_reason == StopReason::EndTurn && plan_step(&end.plan).is_none();
+        let color = end.color();
+        let label = match end.took() {
+            Some(took) => format!("{outcome} · {took}"),
+            None => outcome,
+        };
+        let usage = end.usage.map(|usage| items::usage_label(&usage));
+        v_flex()
+            .w_full()
+            .pb_3()
+            .gap_1p5()
+            .text_xs()
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("turn-end-{index}")))
+                    .gap_1p5()
+                    .text_color(color)
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(palette::muted()))
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle(index, cx)),
+                    )
+                    .when(finished, |row| {
+                        row.child(div().text_color(palette::success()).child("✓"))
+                    })
+                    .child(label)
+                    .child(
+                        icon(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .with_size(px(14.)),
+                    )
+                    .when_some(usage, |row, usage| {
+                        row.tooltip(move |window, cx| Tooltip::new(usage.clone()).build(window, cx))
+                    }),
+            )
+            // What went wrong is never folded away.
+            .children(end.error.map(|error| div().text_color(color).child(error)))
+            .when(open, |el| {
+                el.child(
+                    plan_steps(&end.plan)
+                        .ml(px(2.))
+                        .pl_3()
+                        .border_l_1()
+                        .border_color(palette::hairline()),
+                )
+            })
+            .into_any_element()
     }
 
     /// Whether the composer stacks: the text on top at full width and the
@@ -1970,6 +2193,77 @@ impl Render for Working {
     }
 }
 
+/// The step of its plan that the agent is on, how many there are, and how
+/// long it's been at it. A view of its own, as [`Working`] is.
+struct PlanLine {
+    thread: Entity<ThreadModel>,
+}
+
+impl PlanLine {
+    /// Whether the agent is on a turn and has a plan for it.
+    fn shows(thread: &ThreadModel) -> bool {
+        let transcript = &thread.transcript;
+        thread.status.is_busy() && transcript.open_turn().is_some() && !transcript.plan.is_empty()
+    }
+}
+
+impl Render for PlanLine {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let thread = self.thread.read(cx);
+        let plan = &thread.transcript.plan;
+        let total = plan.len();
+        let working = thread.status == ThreadStatus::Running;
+        let (mark, text, place) = match plan_step(plan) {
+            Some(at) => (
+                if working {
+                    Spinner::new()
+                        .with_size(px(14.))
+                        .color(palette::running())
+                        .into_any_element()
+                } else {
+                    icon(IconName::ListChecks)
+                        .with_size(px(14.))
+                        .text_color(palette::subtle())
+                        .into_any_element()
+                },
+                SharedString::from(plan[at].content.clone()),
+                format!("step {} of {total}", at + 1),
+            ),
+            None => (
+                div()
+                    .text_color(palette::success())
+                    .child("✓")
+                    .into_any_element(),
+                "Every step is done".into(),
+                format!("{total} of {total}"),
+            ),
+        };
+        // Its clock stands still while it waits for the human.
+        let place = match thread.step_elapsed().filter(|_| working) {
+            Some(elapsed) if plan_step(plan).is_some() => {
+                format!("{place} · {}", items::duration_label(elapsed))
+            }
+            _ => place,
+        };
+        h_flex()
+            .gap_2()
+            .child(mark)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(palette::text())
+                    .child(text),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(palette::subtle())
+                    .child(place),
+            )
+    }
+}
+
 /// The rows whose group changed between two groupings of a transcript, so
 /// they need measuring again: groups that formed, shrank or went away. A
 /// group that only grew at its end needs nothing, since new rows are
@@ -2018,49 +2312,94 @@ fn in_group(row: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn render_turn_end(
-    index: usize,
+/// The steps of a plan, each with how it stands.
+fn plan_steps(plan: &[PlanEntry]) -> Div {
+    v_flex().gap_1().children(plan.iter().map(|entry| {
+        let (marker, color) = match entry.status {
+            PlanStatus::Completed => ("✓", palette::success()),
+            PlanStatus::InProgress => ("●", palette::running()),
+            PlanStatus::Pending => ("○", palette::subtle()),
+        };
+        h_flex()
+            .items_start()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(12.))
+                    .flex_shrink_0()
+                    .text_color(color)
+                    .child(marker),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(if entry.status == PlanStatus::Completed {
+                        palette::subtle()
+                    } else {
+                        palette::text()
+                    })
+                    .child(entry.content.clone()),
+            )
+    }))
+}
+
+/// How a turn ended: an [`Item::TurnEnd`].
+struct TurnEnded {
     stop_reason: StopReason,
     error: Option<String>,
     duration_ms: Option<u64>,
     usage: Option<helm_core::TurnUsage>,
-) -> AnyElement {
-    let color = match stop_reason {
-        StopReason::EndTurn | StopReason::Cancelled => palette::subtle(),
-        StopReason::Error | StopReason::Refusal => palette::danger(),
-        _ => palette::attention(),
-    };
-    let duration =
-        duration_ms.map(|ms| items::duration_label(std::time::Duration::from_millis(ms)));
-    // A normal finish shows how long the turn took; anything else says why
-    // it stopped.
-    let label = if stop_reason == StopReason::EndTurn {
-        duration.map(|duration| format!("Worked for {duration}"))
-    } else {
-        let mut label = stop_reason.label().to_string();
-        if let Some(error) = error {
-            label.push_str(": ");
-            label.push_str(&error);
+    plan: Vec<PlanEntry>,
+}
+
+impl TurnEnded {
+    fn color(&self) -> Hsla {
+        match self.stop_reason {
+            StopReason::EndTurn | StopReason::Cancelled => palette::subtle(),
+            StopReason::Error | StopReason::Refusal => palette::danger(),
+            _ => palette::attention(),
         }
-        Some(match duration {
-            Some(duration) => format!("{label} · {duration}"),
-            None => label,
-        })
-    };
-    let Some(label) = label else {
-        return div().into_any_element();
-    };
-    let usage = usage.map(|usage| items::usage_label(&usage));
-    h_flex()
-        .id(SharedString::from(format!("turn-end-{index}")))
-        .pb_3()
-        .text_xs()
-        .text_color(color)
-        .child(label)
-        .when_some(usage, |row, usage| {
-            row.tooltip(move |window, cx| Tooltip::new(usage.clone()).build(window, cx))
-        })
-        .into_any_element()
+    }
+
+    fn took(&self) -> Option<String> {
+        let took = std::time::Duration::from_millis(self.duration_ms?);
+        Some(items::duration_label(took))
+    }
+
+    /// One line, for a turn without a plan.
+    fn render(self, index: usize) -> AnyElement {
+        let (color, duration) = (self.color(), self.took());
+        // A normal finish shows how long the turn took; anything else says
+        // why it stopped.
+        let label = if self.stop_reason == StopReason::EndTurn {
+            duration.map(|duration| format!("Worked for {duration}"))
+        } else {
+            let mut label = self.stop_reason.label().to_string();
+            if let Some(error) = self.error {
+                label.push_str(": ");
+                label.push_str(&error);
+            }
+            Some(match duration {
+                Some(duration) => format!("{label} · {duration}"),
+                None => label,
+            })
+        };
+        let Some(label) = label else {
+            return div().into_any_element();
+        };
+        let usage = self.usage.map(|usage| items::usage_label(&usage));
+        h_flex()
+            .id(SharedString::from(format!("turn-end-{index}")))
+            .pb_3()
+            .text_xs()
+            .text_color(color)
+            .child(label)
+            .when_some(usage, |row, usage| {
+                row.tooltip(move |window, cx| Tooltip::new(usage.clone()).build(window, cx))
+            })
+            .into_any_element()
+    }
 }
 
 /// A select option's choices as menu items, grouped when the agent groups them.
@@ -2161,6 +2500,69 @@ fn render_context_ring(usage: &helm_core::Usage) -> Option<AnyElement> {
             )
             .into_any_element(),
     )
+}
+
+/// Run, for a command, and Copy. `whole` is false for a block the agent never
+/// finished.
+fn block_buttons(
+    block: &CodeBlock,
+    whole: bool,
+    button: CopyButton,
+    copied: bool,
+    view: &WeakEntity<ThreadView>,
+) -> Vec<Button> {
+    let content = commands::read(block.lang().as_deref(), &block.code());
+    let run = Button::new("run")
+        .label("Run")
+        .icon(Icon::new(IconName::Play))
+        .ghost()
+        .xsmall();
+    let run = match content.run {
+        Run::No => None,
+        _ if !whole => Some(run.disabled(true).tooltip(commands::CUT_OFF)),
+        Run::Refused(why) => Some(run.disabled(true).tooltip(why)),
+        Run::Command { text, partly } => {
+            let view = view.clone();
+            Some(
+                run.text_color(palette::muted())
+                    .tooltip(if partly {
+                        "Run the lines after “$ ” in a terminal in this thread's folder"
+                    } else {
+                        "Run in a terminal in this thread's folder"
+                    })
+                    .on_click(move |event, _, cx| {
+                        // A double click is one run.
+                        if event.click_count() < 2 {
+                            let text = text.clone();
+                            let _ = view.update(cx, |_, cx| cx.emit(ThreadViewEvent::Run(text)));
+                        }
+                    }),
+            )
+        }
+    };
+    let copy = copy_button("copy", copied)
+        .label(if copied { "Copied" } else { "Copy" })
+        .tooltip("Copy to the clipboard")
+        .on_click({
+            let view = view.clone();
+            move |_, _, cx| {
+                let text = content.copy.clone();
+                let _ = view.update(cx, |view, cx| view.copy(text, button, cx));
+            }
+        });
+    run.into_iter().chain([copy]).collect()
+}
+
+fn copy_button(id: impl Into<ElementId>, copied: bool) -> Button {
+    Button::new(id)
+        .icon(Icon::new(if copied {
+            IconName::Check
+        } else {
+            IconName::Copy
+        }))
+        .ghost()
+        .xsmall()
+        .text_color(palette::muted())
 }
 
 /// The Markdown text an item renders through a cached `TextViewState`.

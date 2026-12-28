@@ -92,7 +92,7 @@ impl Swarm {
             .map(|integration| integration.branch.clone())
             .unwrap_or_default();
         match result {
-            MergeResult::Merged(_) | MergeResult::UpToDate => {
+            MergeResult::Merged { .. } | MergeResult::UpToDate => {
                 if let Some(agent) = self
                     .agents
                     .iter_mut()
@@ -102,7 +102,9 @@ impl Swarm {
                 }
                 self.updated_at = now;
                 match result {
-                    MergeResult::Merged(hash) => format!("@{} merged as {hash}.", merge.handle),
+                    MergeResult::Merged { commit, .. } => {
+                        format!("@{} merged as {commit}.{}", merge.handle, result.note())
+                    }
                     _ => format!("@{} had nothing new.", merge.handle),
                 }
             }
@@ -121,6 +123,7 @@ impl Swarm {
                     merge.branch
                 )
             }
+            MergeResult::Changed => format!("@{}'s work changed first.", merge.handle),
             MergeResult::Failed(error) => format!("@{} couldn't be merged: {error}", merge.handle),
         }
     }

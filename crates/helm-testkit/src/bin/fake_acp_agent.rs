@@ -477,6 +477,16 @@ async fn respond_to_prompt(
     text: &str,
     cancelled: &AtomicBool,
 ) -> agent_client_protocol::Result<acp::StopReason> {
+    if text.contains(helm_testkit::keywords::REMINDER) {
+        say(connection, "Reminded. ")?;
+    }
+
+    if text.contains(helm_testkit::keywords::MAP)
+        || text.contains(helm_testkit::keywords::MAP_REPOSITORY)
+    {
+        return map_architecture(connection).await;
+    }
+
     if text.contains(helm_testkit::keywords::CRASH) {
         say(connection, "About to crash…")?;
         eprintln!("fake-acp-agent: crashing on purpose");
@@ -493,6 +503,26 @@ async fn respond_to_prompt(
             sleep(50).await;
         }
         return Ok(acp::StopReason::EndTurn);
+    }
+
+    if text.contains(helm_testkit::keywords::COMMAND) {
+        return run_a_command(connection).await;
+    }
+
+    if text.contains(helm_testkit::keywords::SHOW_COMMANDS) {
+        return show_commands(connection, text.contains("half")).await;
+    }
+
+    if text.contains(helm_testkit::keywords::BUSY) {
+        return keep_busy(connection, cancelled).await;
+    }
+
+    if text.contains(helm_testkit::keywords::PLAN) {
+        return follow_a_plan(connection, text, cancelled).await;
+    }
+
+    if text.contains(helm_testkit::keywords::CONNECTED_TOOL) {
+        return connected_tool(connection, text.contains("long")).await;
     }
 
     if text.contains(helm_testkit::keywords::SETUP) {
@@ -563,21 +593,7 @@ async fn respond_to_prompt(
         think(connection, chunk)?;
         sleep(30).await;
     }
-    update(
-        connection,
-        acp::SessionUpdate::Plan(acp::Plan::new(vec![
-            acp::PlanEntry::new(
-                "Understand the request",
-                acp::PlanEntryPriority::High,
-                acp::PlanEntryStatus::Completed,
-            ),
-            acp::PlanEntry::new(
-                "Edit hello.txt",
-                acp::PlanEntryPriority::Medium,
-                acp::PlanEntryStatus::InProgress,
-            ),
-        ])),
-    )?;
+    update(connection, demo_plan(acp::PlanEntryStatus::InProgress))?;
     for chunk in [
         "I'll update ",
         "`hello.txt` ",
@@ -646,6 +662,7 @@ async fn respond_to_prompt(
             }),
         )),
     )?;
+    update(connection, demo_plan(acp::PlanEntryStatus::Completed))?;
     say(
         connection,
         if allowed {
@@ -805,6 +822,513 @@ async fn think_it_over(
     Ok(acp::StopReason::EndTurn)
 }
 
+/// The demo's plan, with how its edit stands.
+fn demo_plan(edit: acp::PlanEntryStatus) -> acp::SessionUpdate {
+    acp::SessionUpdate::Plan(acp::Plan::new(vec![
+        acp::PlanEntry::new(
+            "Understand the request",
+            acp::PlanEntryPriority::High,
+            acp::PlanEntryStatus::Completed,
+        ),
+        acp::PlanEntry::new("Edit hello.txt", acp::PlanEntryPriority::Medium, edit),
+    ]))
+}
+
+/// Works through a plan: a tool call for each step, and the plan again after
+/// it. Agents send all of it each time.
+async fn follow_a_plan(
+    connection: &ConnectionTo<Client>,
+    text: &str,
+    cancelled: &AtomicBool,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let (half, long) = (text.contains("half"), text.contains("long"));
+    let mut steps = vec![
+        "Read how settings are stored",
+        "Add a column for the theme, and a migration that fills it in for everyone who has \
+         already chosen one",
+        "Save the theme when it changes",
+        "Restyle the settings page",
+        "Run the tests",
+    ];
+    if long {
+        steps.extend(["Look it over once more"; 11]);
+    }
+    let pace = if long { 5 } else { 20 };
+    let plan = |done: usize| {
+        let entries = steps.iter().enumerate().map(|(index, step)| {
+            let status = match index.cmp(&done) {
+                std::cmp::Ordering::Less => acp::PlanEntryStatus::Completed,
+                std::cmp::Ordering::Equal => acp::PlanEntryStatus::InProgress,
+                std::cmp::Ordering::Greater => acp::PlanEntryStatus::Pending,
+            };
+            acp::PlanEntry::new(*step, acp::PlanEntryPriority::Medium, status)
+        });
+        let plan = acp::Plan::new(entries.collect::<Vec<_>>());
+        update(connection, acp::SessionUpdate::Plan(plan))
+    };
+    plan(0)?;
+    for index in 0..steps.len() {
+        if half && index == 2 {
+            say(
+                connection,
+                "Should people who never chose one get dark or light?",
+            )?;
+            return Ok(acp::StopReason::EndTurn);
+        }
+        let id = format!("plan-{}", TOOL_IDS.fetch_add(1, Ordering::Relaxed));
+        let call = acp::ToolCall::new(id.clone(), format!("Work on step {}", index + 1))
+            .kind(acp::ToolKind::Read)
+            .status(acp::ToolCallStatus::InProgress);
+        update(connection, acp::SessionUpdate::ToolCall(call))?;
+        for _ in 0..pace {
+            if cancelled.load(Ordering::SeqCst) {
+                return Ok(acp::StopReason::Cancelled);
+            }
+            sleep(100).await;
+        }
+        let done = acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Completed);
+        let done = acp::ToolCallUpdate::new(id, done);
+        update(connection, acp::SessionUpdate::ToolCallUpdate(done))?;
+        plan(index + 1)?;
+    }
+    say(connection, "The theme is saved now, and the tests pass.")?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// Asks to run a command, which is its title too, and says what for.
+/// Code blocks in a reply, after a command the agent ran itself. `half` ends
+/// the turn in the middle of one.
+async fn show_commands(
+    connection: &ConnectionTo<Client>,
+    half: bool,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let command = "git log --oneline -5 && git status --short";
+    update(
+        connection,
+        acp::SessionUpdate::ToolCall(
+            acp::ToolCall::new("shown-1", format!("`{command}`"))
+                .kind(acp::ToolKind::Execute)
+                .status(acp::ToolCallStatus::Completed)
+                .content(vec!["```console\n1a2b3c4 First commit\n```".into()])
+                .raw_input(json!({ "command": command })),
+        ),
+    )?;
+    let reply = "Set it up, in this folder:\n\n\
+        ```bash\n\
+        # Greet from a script\n\
+        cat > hello.sh <<'EOF'\n\
+        #!/bin/sh\n\
+        \techo \"Hello from $(basename \"$PWD\")!\"\n\
+        EOF\n\
+        sh hello.sh # rather than ./hello.sh\n\
+        ```\n\n\
+        It prints this:\n\n\
+        ```console\n\
+        $ sh hello.sh\n\
+        Hello from scratch!\n\
+        $ ls *.sh\n\
+        hello.sh\n\
+        ```\n\n\
+        - Then wait a little:\n\n  \
+        ```sh\n  \
+        sleep 30\n  \
+        ```\n\n\
+        This one has a character you can't see:\n\n\
+        ```bash\n\
+        rm -rf build\u{200b}/cache\n\
+        ```\n\n\
+        And this isn't a command:\n\n\
+        ```rust\n\
+        fn main() {}\n\
+        ```\n";
+    for line in reply.split_inclusive('\n') {
+        say(connection, line)?;
+        sleep(10).await;
+    }
+    if half {
+        say(connection, "\n```bash\nrm -rf ./build")?;
+        sleep(3000).await;
+    }
+    Ok(acp::StopReason::EndTurn)
+}
+
+async fn run_a_command(
+    connection: &ConnectionTo<Client>,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let (command, why) = (
+        "npm run db:migrate -- --env staging",
+        "Adds the new columns on staging",
+    );
+    let title = format!("`{command}`");
+    let call = acp::ToolCall::new("run-1", title.clone())
+        .kind(acp::ToolKind::Execute)
+        .status(acp::ToolCallStatus::Pending)
+        .content(vec![why.into()])
+        .raw_input(json!({ "command": command, "description": why }));
+    update(connection, acp::SessionUpdate::ToolCall(call))?;
+    let fields = acp::ToolCallUpdateFields::new()
+        .title(title)
+        .kind(acp::ToolKind::Execute);
+    let allowed = request(connection, acp::ToolCallUpdate::new("run-1", fields)).await?;
+    say(
+        connection,
+        if allowed {
+            "Staging has the new columns."
+        } else {
+            "I'll test against a local copy instead."
+        },
+    )?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// One diagram of each kind: steps that branch, states, and numbers.
+fn diagrams() -> [(&'static str, Value); 3] {
+    let sign_in = json!({
+        "title": "Signing in to an agent",
+        "summary": "What happens when an agent asks you to sign in, with and without a saved key.",
+        "controls": [
+            { "id": "agent", "label": "Agent", "kind": "choice", "options": [
+                { "id": "claude", "label": "Claude Code" },
+                { "id": "codex", "label": "Codex" },
+                { "id": "antigravity", "label": "Antigravity" }
+            ] },
+            { "id": "key", "label": "API key saved", "kind": "switch" }
+        ],
+        "nodes": [
+            { "id": "thread", "component": "threads" },
+            { "id": "client", "component": "agent-client" },
+            { "id": "agent", "label": "{agent}", "component": "agents" },
+            { "id": "keychain", "label": "Keychain", "when": "key" },
+            { "id": "you", "label": "You", "when": "not key" }
+        ],
+        "edges": [
+            { "from": "client", "to": "keychain", "label": "reads the key from", "when": "key" }
+        ],
+        "steps": [
+            { "from": "thread", "to": "client", "label": "Your message starts the agent" },
+            { "from": "client", "to": "agent", "label": "A session is opened" },
+            { "from": "agent", "to": "client", "label": "{agent} says it needs you to sign in",
+              "next": [
+                { "to": "saved", "when": "key" },
+                { "to": "own", "label": "Use its own sign-in", "when": "not key and agent == 'antigravity'" },
+                { "to": "login", "label": "Run its login command", "when": "not key and agent != 'antigravity'" },
+                { "to": "paste", "label": "Paste an API key", "when": "not key" }
+              ] },
+            { "id": "saved", "from": "client", "to": "agent",
+              "label": "Helm signs in with the saved key, without asking", "next": [{ "to": "resend" }] },
+            { "id": "own", "from": "you", "to": "agent",
+              "label": "You sign in in the browser", "next": [{ "to": "resend" }] },
+            { "id": "login", "from": "you", "to": "agent",
+              "label": "You sign in in a terminal inside Helm", "next": [{ "to": "resend" }] },
+            { "id": "paste", "from": "you", "to": "client",
+              "label": "The key goes into the Keychain", "set": { "key": "true" },
+              "next": [{ "to": "saved" }] },
+            { "id": "resend", "from": "thread", "to": "client",
+              "label": "Helm sends your message again", "next": [] }
+        ],
+        "notes": [
+            { "text": "A saved key is tried once, before you're asked.", "when": "key" },
+            { "text": "{agent} needs its own program installed for the terminal sign-in.",
+              "when": "not key and agent != 'antigravity'" }
+        ]
+    });
+    let states = json!({
+        "title": "A thread's states",
+        "summary": "What moves a thread along, and when it waits for you.",
+        "controls": [
+            { "id": "queued", "label": "Messages waiting", "kind": "slider",
+              "min": 0, "max": 3, "step": 1, "start": 0 }
+        ],
+        "nodes": [
+            { "id": "idle", "label": "Idle", "detail": "{queued} waiting" },
+            { "id": "starting", "label": "Starting" },
+            { "id": "running", "label": "Running" },
+            { "id": "asking", "label": "Needs approval" },
+            { "id": "failed", "label": "Failed" }
+        ],
+        "start": "idle",
+        "edges": [
+            { "from": "idle", "to": "starting", "label": "you send a message" },
+            { "from": "starting", "to": "running", "label": "the session opens" },
+            { "from": "starting", "to": "failed", "label": "the agent won't start" },
+            { "from": "running", "to": "asking", "label": "it asks to do something" },
+            { "from": "asking", "to": "running", "label": "you answer" },
+            { "from": "running", "to": "running", "label": "you send another",
+              "when": "queued < 3", "set": { "queued": "queued + 1" } },
+            { "from": "running", "to": "idle", "label": "the turn ends", "when": "queued == 0" },
+            { "from": "running", "to": "starting", "label": "the next one goes",
+              "when": "queued > 0", "set": { "queued": "queued - 1" } },
+            { "from": "failed", "to": "starting", "label": "you try again" }
+        ]
+    });
+    let batching = json!({
+        "title": "Batching writes",
+        "summary": "What waiting longer before a save buys, and what a crash would cost.",
+        "controls": [
+            { "id": "wait", "label": "Wait before saving", "kind": "slider",
+              "min": 10, "max": 500, "step": 10, "start": 60, "unit": "ms" },
+            { "id": "threads", "label": "Threads streaming", "kind": "slider",
+              "min": 1, "max": 20, "step": 1, "start": 4 }
+        ],
+        "values": [
+            { "id": "saves", "label": "Saves", "formula": "1000 / wait", "unit": "/s", "over": "wait" },
+            { "id": "lost", "label": "Lost in a crash", "formula": "threads * 40 * wait / 1000", "unit": "words" }
+        ],
+        "nodes": [
+            { "id": "threads", "component": "threads", "detail": "{threads} streaming" },
+            { "id": "writer", "label": "Writer", "detail": "waits {wait}" },
+            { "id": "store", "component": "store", "detail": "{saves}" }
+        ],
+        "edges": [
+            { "from": "threads", "to": "writer", "label": "events" },
+            { "from": "writer", "to": "store", "label": "one save every {wait}" }
+        ],
+        "notes": [
+            { "text": "Under 20 ms the disk is busy most of the time.", "when": "wait < 20" },
+            { "text": "Past 200 ms you'd notice what's missing after a crash.", "when": "wait > 200" }
+        ]
+    });
+    [
+        ("signing-in", sign_in),
+        ("thread-states", states),
+        ("batching-writes", batching),
+    ]
+}
+
+/// Records a small map, diagrams and two decisions with Helm's architecture
+/// tools.
+async fn map_architecture(
+    connection: &ConnectionTo<Client>,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let title = "mcp__helm__arch_update";
+    let call = acp::ToolCall::new("ask-map", title)
+        .kind(acp::ToolKind::Other)
+        .status(acp::ToolCallStatus::Pending);
+    update(connection, acp::SessionUpdate::ToolCall(call))?;
+    let fields = acp::ToolCallUpdateFields::new()
+        .title(title)
+        .kind(acp::ToolKind::Other);
+    let allowed = request(connection, acp::ToolCallUpdate::new("ask-map", fields)).await?;
+    let done = acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Completed);
+    update(
+        connection,
+        acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new("ask-map", done)),
+    )?;
+    if !allowed {
+        say(connection, "I left the map alone.")?;
+        return Ok(acp::StopReason::EndTurn);
+    }
+    let part =
+        |id: &str, name: &str, kind: &str, summary: &str, parent: &str, links: &[(&str, &str)]| {
+            json!({
+                "id": id, "name": name, "kind": kind, "summary": summary, "parent": parent,
+                "connections": links.iter()
+                    .map(|(to, label)| json!({ "to": to, "label": label }))
+                    .collect::<Vec<_>>(),
+            })
+        };
+    let mut parts = vec![
+        part(
+            "app",
+            "Desktop app",
+            "app",
+            "The window people work in, with a thread per agent.",
+            "",
+            &[],
+        ),
+        part(
+            "workspace",
+            "Workspace",
+            "module",
+            "Lays out the sidebar, the thread and the rail.",
+            "app",
+            &[("threads", "opens"), ("git", "shows changes from")],
+        ),
+        part(
+            "threads",
+            "Threads",
+            "module",
+            "Runs one agent session and keeps its transcript.",
+            "app",
+            &[("agent-client", "prompts"), ("store", "saves events in")],
+        ),
+        part(
+            "swarms",
+            "Swarms",
+            "module",
+            "Coordinates several agents on one goal.",
+            "app",
+            &[
+                ("threads", "starts turns in"),
+                ("tool-hub", "answers calls from"),
+                ("git", "merges with"),
+            ],
+        ),
+        part(
+            "agent-client",
+            "Agent client",
+            "library",
+            "Speaks the Agent Client Protocol.",
+            "",
+            &[("agents", "launches")],
+        ),
+        part(
+            "tool-hub",
+            "Tool hub",
+            "service",
+            "Gives agents Helm's tools over a local socket.",
+            "",
+            &[],
+        ),
+        part(
+            "agents",
+            "Coding agents",
+            "external",
+            "Claude Code, Codex and the others.",
+            "",
+            &[("tool-hub", "call tools on")],
+        ),
+        part(
+            "store",
+            "Store",
+            "store",
+            "One SQLite file of projects, threads and events.",
+            "",
+            &[],
+        ),
+        part(
+            "git",
+            "Git",
+            "library",
+            "Status, diffs, commits and merges through the git CLI.",
+            "",
+            &[],
+        ),
+    ];
+    parts[0]["paths"] = json!(["src"]);
+    parts[2]["paths"] = json!(["src/thread.rs"]);
+    parts[7]["paths"] = json!(["gone/store.rs"]);
+    let step =
+        |from: &str, to: &str, label: &str| json!({ "from": from, "to": to, "label": label });
+    helm_tool(connection, "arch_update", json!({
+        "components": parts,
+        "flows": [
+            { "id": "send-a-prompt", "title": "Send a prompt", "steps": [
+                step("workspace", "threads", "You press Enter in the composer"),
+                step("threads", "agent-client", "The prompt goes to the agent's session"),
+                step("agent-client", "agents", "The agent works, and streams back what it does"),
+                step("threads", "store", "Each event is saved as it arrives"),
+            ] },
+            { "id": "claim-a-task", "title": "Claim a task", "steps": [
+                step("agents", "tool-hub", "An agent calls task_claim with its own token"),
+                step("tool-hub", "swarms", "The board gives the task to one agent"),
+            ] }
+        ]
+    })).await?;
+    for (id, diagram) in diagrams() {
+        helm_tool(
+            connection,
+            "arch_diagram",
+            json!({ "id": id, "diagram": diagram }),
+        )
+        .await?;
+    }
+    helm_tool(
+        connection,
+        "arch_decide",
+        json!({
+            "title": "Batch writes on one thread",
+            "choice": "A single writer thread commits events together every 60 ms.",
+            "why": "Streaming replies would otherwise commit hundreds of times a second.",
+            "alternatives": ["Write on the UI thread: it stutters while the disk is busy."],
+            "components": ["store", "threads"]
+        }),
+    )
+    .await?;
+    helm_tool(connection, "arch_decide", json!({
+        "title": "Keep the hub free of an async runtime",
+        "choice": "The hub uses a thread per connection.",
+        "why": "It serves a few dozen agents at most, so a runtime would add weight for nothing.",
+        "components": ["tool-hub"]
+    })).await?;
+    say(
+        connection,
+        "I mapped nine parts and two flows, made three diagrams, and noted two decisions.",
+    )?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+async fn keep_busy(
+    connection: &ConnectionTo<Client>,
+    cancelled: &AtomicBool,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    for round in 0..60 {
+        if round % 5 == 0 {
+            say(
+                connection,
+                "Uploads now go in parallel. Checking that a failed part retries by itself.",
+            )?;
+        }
+        let (title, kind) = match round % 3 {
+            0 => ("Read upload.ts", acp::ToolKind::Read),
+            1 => ("Edit upload.ts", acp::ToolKind::Edit),
+            _ => ("npm test", acp::ToolKind::Execute),
+        };
+        let id = format!("busy-{round}");
+        update(
+            connection,
+            acp::SessionUpdate::ToolCall(
+                acp::ToolCall::new(id.clone(), title)
+                    .kind(kind)
+                    .status(acp::ToolCallStatus::InProgress),
+            ),
+        )?;
+        for _ in 0..20 {
+            if cancelled.load(Ordering::SeqCst) {
+                return Ok(acp::StopReason::Cancelled);
+            }
+            sleep(100).await;
+        }
+        let done = acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Completed);
+        update(
+            connection,
+            acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(id, done)),
+        )?;
+    }
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// Asks to send mail with a connected tool. The request itself doesn't say
+/// so; the call before it does.
+async fn connected_tool(
+    connection: &ConnectionTo<Client>,
+    long: bool,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let body = if long {
+        "Every word of this message counts. ".repeat(200) + "The end."
+    } else {
+        "Hello".into()
+    };
+    update(
+        connection,
+        acp::SessionUpdate::ToolCall(
+            acp::ToolCall::new("mail-1", "mcp.mail.send")
+                .status(acp::ToolCallStatus::Pending)
+                .raw_input(json!({
+                    "server": "mail",
+                    "tool": "send",
+                    "arguments": { "to": "someone@example.com", "body": body },
+                })),
+        ),
+    )?;
+    let fields = acp::ToolCallUpdateFields::new()
+        .kind(acp::ToolKind::Execute)
+        .status(acp::ToolCallStatus::Pending);
+    let allowed = request(connection, acp::ToolCallUpdate::new("mail-1", fields)).await?;
+    say(connection, if allowed { "Sent." } else { "Not sent." })?;
+    Ok(acp::StopReason::EndTurn)
+}
+
 /// Asks the client for permission; returns whether it was allowed.
 async fn ask(
     connection: &ConnectionTo<Client>,
@@ -826,10 +1350,19 @@ async fn ask(
     if let Some(location) = location {
         fields = fields.locations(vec![acp::ToolCallLocation::new(location)]);
     }
+    request(connection, acp::ToolCallUpdate::new(id.to_string(), fields)).await
+}
+
+/// Sends a permission request for a call, and settles the call by its answer.
+async fn request(
+    connection: &ConnectionTo<Client>,
+    call: acp::ToolCallUpdate,
+) -> agent_client_protocol::Result<bool> {
+    let id = call.tool_call_id.clone();
     let response = connection
         .send_request(acp::RequestPermissionRequest::new(
             SESSION_ID,
-            acp::ToolCallUpdate::new(id.to_string(), fields),
+            call,
             vec![
                 acp::PermissionOption::new("allow", "Allow", acp::PermissionOptionKind::AllowOnce),
                 acp::PermissionOption::new(
@@ -848,7 +1381,7 @@ async fn ask(
     update(
         connection,
         acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
-            id.to_string(),
+            id,
             acp::ToolCallUpdateFields::new().status(if allowed {
                 acp::ToolCallStatus::Completed
             } else {

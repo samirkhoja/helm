@@ -72,6 +72,7 @@ impl RegistryEntry {
             login_command: None,
             login_note: None,
             api_key_env: None,
+            cli: None,
             source: HarnessSource::Registry {
                 version: self.version.clone(),
             },

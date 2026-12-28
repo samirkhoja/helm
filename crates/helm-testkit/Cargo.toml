@@ -15,14 +15,22 @@ path = "src/bin/fake_acp_agent.rs"
 name = "test-mcp-bridge"
 path = "src/bin/test_mcp_bridge.rs"
 
+[[bin]]
+name = "helm-remote-cli"
+path = "src/bin/helm_remote_cli.rs"
+
 [dependencies]
 agent-client-protocol.workspace = true
 blocking = "1.6"
 futures.workspace = true
 helm-mcp.workspace = true
+helm-remote.workspace = true
+helm-remote-client.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 helm-acp.workspace = true
+helm-arch.workspace = true
 helm-core.workspace = true
 async-channel.workspace = true
+tempfile = "3.27"

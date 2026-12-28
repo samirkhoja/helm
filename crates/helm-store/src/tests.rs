@@ -496,3 +496,114 @@ fn one_bad_change_does_not_lose_the_batch() {
     assert_eq!(threads.len(), 1);
     assert_eq!(threads[0].id, good.id);
 }
+
+#[test]
+fn a_database_from_before_remote_access_keeps_its_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    let conn = open_connection(&path).unwrap();
+    for migration in &migrations::MIGRATIONS[..2] {
+        conn.execute_batch(migration).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 2).unwrap();
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('kept', 'yes')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.setting("kept").unwrap().as_deref(), Some("yes"));
+    assert!(store.load_remote_devices().unwrap().is_empty());
+}
+
+#[test]
+fn paired_phones_are_kept_until_removed() {
+    let (_dir, store) = temp_store();
+    let mut phone = RemoteDeviceRecord {
+        id: "aa".into(),
+        name: "iPhone".into(),
+        p256: vec![4; 65],
+        mldsa: vec![7; 1952],
+        paired_at: 10,
+        last_seen: None,
+    };
+    store.save_remote_device(phone.clone());
+    store.save_remote_device(RemoteDeviceRecord {
+        id: "bb".into(),
+        paired_at: 5,
+        ..phone.clone()
+    });
+    store.remote_device_seen("aa", 99);
+    store.flush();
+    phone.last_seen = Some(99);
+    let devices = store.load_remote_devices().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[1], phone);
+
+    store.delete_remote_device("aa");
+    store.flush();
+    assert_eq!(store.load_remote_devices().unwrap()[0].id, "bb");
+}
+
+#[test]
+fn what_phones_did_is_logged_and_outlives_them() {
+    let (_dir, store) = temp_store();
+    let entry = |at: i64| RemoteAuditRecord {
+        at,
+        device_id: "aa".into(),
+        device_name: "iPhone".into(),
+        signed: at % 2 == 0,
+        action: format!("Push {at}"),
+        outcome: "done".into(),
+    };
+    for at in 0..4 {
+        store.add_remote_audit(entry(at));
+    }
+    store.delete_remote_device("aa");
+    store.flush();
+    assert_eq!(
+        store.load_remote_audit(3).unwrap(),
+        [entry(3), entry(2), entry(1)]
+    );
+}
+
+#[test]
+fn decisions_keep_their_review_and_lose_a_deleted_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for migration in &crate::migrations::MIGRATIONS[..3] {
+        conn.execute_batch(migration).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 3).unwrap();
+    drop(conn);
+
+    let store = Store::open(&path).unwrap();
+    assert!(store.load_arch_decisions().unwrap().is_empty());
+    let project = project("/tmp/arch");
+    let thread = thread(project.id);
+    store.save_project(project.clone());
+    store.save_thread(thread.clone());
+    let decision = |id: &str, thread| ArchDecisionRecord {
+        id: id.into(),
+        thread: Some(thread),
+        made_at: 5,
+        reviewed_at: None,
+    };
+    store.save_arch_decision(decision("a", thread.id));
+    // One whose thread is already gone doesn't take the batch with it.
+    store.save_arch_decision(decision("b", ThreadId::new()));
+    store.review_arch_decision("a", 9);
+    store.flush();
+    let saved = store.load_arch_decisions().unwrap();
+    assert_eq!(saved[0].thread, Some(thread.id));
+    assert_eq!(saved[0].reviewed_at, Some(9));
+    assert_eq!((saved[1].thread, saved[1].reviewed_at), (None, None));
+
+    store.delete_thread(thread.id);
+    store.flush();
+    let saved = store.load_arch_decisions().unwrap();
+    assert_eq!((saved[0].thread, saved[0].reviewed_at), (None, Some(9)));
+}

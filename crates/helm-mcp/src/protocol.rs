@@ -3,16 +3,27 @@
 
 use serde_json::{Value, json};
 
-use helm_core::swarm::{ToolReply, tools_for};
+use helm_core::arch;
+use helm_core::swarm::ToolReply;
 
 use crate::hub::Caller;
 
 /// Protocol versions Helm speaks, newest first.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Helm's swarm tools. You are one agent in a swarm: use the task \
+const SWARM_INSTRUCTIONS: &str = "Helm's swarm tools. You are one agent in a swarm: use the task \
 board (task_list, task_claim, task_complete) to coordinate, message_send to talk to other \
 agents or the human, and swarm_info to see who is doing what.";
+
+fn instructions(caller: &Caller) -> String {
+    let swarm = caller.member.is_some().then_some(SWARM_INSTRUCTIONS);
+    let arch = caller.arch.is_some().then_some(arch::INSTRUCTIONS);
+    swarm
+        .into_iter()
+        .chain(arch)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 
 /// What to do with one incoming message.
 pub enum Handling {
@@ -57,28 +68,38 @@ pub fn handle(caller: &Caller, message: &Value) -> Handling {
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": {
                         "name": crate::SERVER_NAME,
-                        "title": "Helm swarm",
+                        "title": "Helm",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": INSTRUCTIONS,
+                    "instructions": instructions(caller),
                 }),
             ))
         }
         "ping" => Handling::Reply(result(id, json!({}))),
         "tools/list" => {
-            let tools: Vec<Value> = tools_for(caller.role)
+            let tools: Vec<Value> = caller
+                .tools()
                 .into_iter()
                 .map(|tool| {
-                    json!({
+                    let mut entry = json!({
                         "name": tool.name,
                         "description": tool.description,
                         "inputSchema": tool.input_schema,
-                    })
+                    });
+                    // So agents can look while they only plan.
+                    if tool.name == arch::READ {
+                        entry["annotations"] = json!({ "readOnlyHint": true });
+                    }
+                    entry
                 })
                 .collect();
             Handling::Reply(result(id, json!({ "tools": tools })))
         }
         "tools/call" => match params.get("name").and_then(Value::as_str) {
+            Some(tool) if !caller.tools().iter().any(|def| def.name == tool) => {
+                let reply = ToolReply::error(format!("There's no tool called {tool} for you."));
+                Handling::Reply(tool_result(id, &reply))
+            }
             Some(tool) => Handling::Call {
                 id,
                 tool: tool.to_string(),

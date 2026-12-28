@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     ConfigCategory, ConfigKind, ConfigOption, NoticeSeverity, PermissionOutcome, PermissionRequest,
     PlanEntry, SlashCommand, StopReason, ThreadEvent, ToolCall, ToolKind, ToolStatus, TurnOrigin,
@@ -10,7 +12,8 @@ use crate::{
 };
 
 /// One renderable entry in a thread.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Item {
     User {
         turn: u32,
@@ -40,6 +43,9 @@ pub enum Item {
         error: Option<String>,
         duration_ms: Option<u64>,
         usage: Option<TurnUsage>,
+        /// The plan it followed, as far as it got. Empty without one.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        plan: Vec<PlanEntry>,
     },
     Notice {
         severity: NoticeSeverity,
@@ -74,9 +80,63 @@ pub struct Transcript {
     open_turn: Option<u32>,
 }
 
+/// What a transcript holds besides its items, to rebuild it elsewhere (see
+/// [`Transcript::from_parts`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranscriptMeta {
+    pub plan: Vec<PlanEntry>,
+    pub commands: Vec<SlashCommand>,
+    pub config: Vec<ConfigOption>,
+    pub usage: Option<Usage>,
+    pub title: Option<String>,
+    pub open_turn: Option<u32>,
+}
+
 impl Transcript {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A transcript as it was elsewhere: some or all of its items, and the
+    /// rest of its state. Later events apply to it as they did there.
+    pub fn from_parts(items: Vec<Item>, meta: TranscriptMeta) -> Self {
+        let mut tool_index = HashMap::new();
+        let mut permission_index = HashMap::new();
+        for (index, item) in items.iter().enumerate() {
+            match item {
+                Item::Tool(call) => {
+                    tool_index.insert(call.id.clone(), index);
+                }
+                Item::Permission { request, .. } => {
+                    permission_index.insert(request.request_id, index);
+                }
+                _ => {}
+            }
+        }
+        Self {
+            items,
+            tool_index,
+            permission_index,
+            plan: meta.plan,
+            commands: meta.commands,
+            config: meta.config,
+            usage: meta.usage,
+            title: meta.title,
+            open_turn: meta.open_turn,
+        }
+    }
+
+    /// Everything but the items.
+    pub fn meta(&self) -> TranscriptMeta {
+        TranscriptMeta {
+            plan: self.plan.clone(),
+            commands: self.commands.clone(),
+            config: self.config.clone(),
+            usage: self.usage.clone(),
+            title: self.title.clone(),
+            open_turn: self.open_turn,
+        }
     }
 
     pub fn items(&self) -> &[Item] {
@@ -148,9 +208,38 @@ impl Transcript {
                 turn: prompt_turn,
                 text,
                 origin,
-            } if *prompt_turn == turn => Some((text.as_str(), *origin)),
+            } if *prompt_turn == turn => Some((text.as_str(), origin.clone())),
             _ => None,
         })
+    }
+
+    /// Whether the latest turn changed files with the agent's editing tools.
+    /// What a command it ran may have changed isn't known.
+    pub fn last_turn_edited_files(&self) -> bool {
+        self.items
+            .iter()
+            .rev()
+            .take_while(|item| !matches!(item, Item::User { .. }))
+            .any(|item| {
+                matches!(item, Item::Tool(call)
+                    if call.status == ToolStatus::Completed
+                        && matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move))
+            })
+    }
+
+    /// The plan of the turn under way, else the last one there was.
+    pub fn latest_plan(&self) -> &[PlanEntry] {
+        if !self.plan.is_empty() {
+            return &self.plan;
+        }
+        self.items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                Item::TurnEnd { plan, .. } if !plan.is_empty() => Some(plan.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// The text of the last agent reply, if any.
@@ -165,10 +254,12 @@ impl Transcript {
         match event {
             ThreadEvent::UserPrompt { turn, text, origin } => {
                 self.open_turn = Some(*turn);
+                // Each turn has its own.
+                self.plan.clear();
                 self.push(Item::User {
                     turn: *turn,
                     text: text.clone(),
-                    origin: *origin,
+                    origin: origin.clone(),
                 })
             }
             ThreadEvent::UserMessageChunk { text } => {
@@ -271,12 +362,14 @@ impl Transcript {
                 if *stop_reason == StopReason::Cancelled {
                     self.cancel_running_tools();
                 }
+                let plan = std::mem::take(&mut self.plan);
                 self.push(Item::TurnEnd {
                     turn: *turn,
                     stop_reason: stop_reason.clone(),
                     error: error.clone(),
                     duration_ms: None,
                     usage: None,
+                    plan,
                 })
             }
             ThreadEvent::TurnStats {
@@ -512,7 +605,9 @@ fn same_message(last: &Option<String>, next: &Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PermissionChoice, PermissionKind, ToolCallPatch, ToolContent, ToolKind};
+    use crate::{
+        PermissionChoice, PermissionKind, PlanStatus, ToolCallPatch, ToolContent, ToolKind,
+    };
 
     fn agent(text: &str) -> ThreadEvent {
         ThreadEvent::AgentMessageChunk {
@@ -549,6 +644,115 @@ mod tests {
                 text: "Hello".into()
             })
         );
+    }
+
+    #[test]
+    fn a_plan_stays_with_its_turn() {
+        let entry = |status| PlanEntry {
+            content: "Do it".into(),
+            status,
+            priority: "medium".into(),
+        };
+        let plan = |status| ThreadEvent::Plan {
+            entries: vec![entry(status)],
+        };
+        let end = |turn| ThreadEvent::TurnEnded {
+            turn,
+            stop_reason: StopReason::EndTurn,
+            error: None,
+        };
+        let mut t = Transcript::new();
+        t.apply(&prompt(1, "go"));
+        t.apply(&plan(PlanStatus::InProgress));
+        assert_eq!(t.plan.len(), 1);
+        t.apply(&plan(PlanStatus::Completed));
+        t.apply(&end(1));
+        assert!(t.plan.is_empty(), "it isn't the next turn's");
+        let Some(Item::TurnEnd { plan: kept, .. }) = t.item(1) else {
+            panic!("{:?}", t.items());
+        };
+        assert_eq!(kept, &[entry(PlanStatus::Completed)]);
+
+        // A turn without one, and one that came between turns.
+        t.apply(&plan(PlanStatus::Pending));
+        t.apply(&prompt(2, "thanks"));
+        t.apply(&end(2));
+        assert!(matches!(t.item(3), Some(Item::TurnEnd { plan, .. }) if plan.is_empty()));
+        assert_eq!(t.latest_plan(), [entry(PlanStatus::Completed)]);
+
+        // What was saved or sent before turns kept their plans still reads.
+        let old = r#"{"type":"turn_end","turn":1,"stop_reason":"end_turn","error":null,
+            "duration_ms":5,"usage":null}"#;
+        let old: Item = serde_json::from_str(old).unwrap();
+        assert!(matches!(&old, Item::TurnEnd { plan, .. } if plan.is_empty()));
+        assert!(!serde_json::to_string(&old).unwrap().contains("plan"));
+    }
+
+    #[test]
+    fn only_the_latest_turns_finished_edits_count() {
+        let tool = |id: &str, kind, status| {
+            ThreadEvent::ToolCall(ToolCall {
+                id: id.into(),
+                kind,
+                status,
+                ..Default::default()
+            })
+        };
+        let mut t = Transcript::new();
+        assert!(!t.last_turn_edited_files());
+        t.apply(&prompt(1, "look"));
+        t.apply(&tool("a", ToolKind::Read, ToolStatus::Completed));
+        t.apply(&tool("b", ToolKind::Edit, ToolStatus::Failed));
+        assert!(!t.last_turn_edited_files());
+        t.apply(&tool("c", ToolKind::Edit, ToolStatus::Completed));
+        assert!(t.last_turn_edited_files());
+        t.apply(&prompt(2, "thanks"));
+        assert!(!t.last_turn_edited_files());
+    }
+
+    #[test]
+    fn a_transcript_rebuilt_from_its_parts_carries_on_the_same() {
+        let started = [
+            prompt(1, "go"),
+            thought("hm"),
+            read("a"),
+            permission(7),
+            agent("Reading the "),
+        ];
+        let next = [
+            agent("file"),
+            ThreadEvent::ToolCallUpdate(ToolCallPatch {
+                id: "a".into(),
+                status: Some(ToolStatus::Completed),
+                ..Default::default()
+            }),
+            ThreadEvent::PermissionResolved {
+                request_id: 7,
+                outcome: PermissionOutcome::Cancelled,
+            },
+            ThreadEvent::TurnEnded {
+                turn: 1,
+                stop_reason: StopReason::EndTurn,
+                error: None,
+            },
+        ];
+        let mut here = Transcript::new();
+        for event in &started {
+            here.apply(event);
+        }
+        // Over the wire and back.
+        let items = serde_json::to_string(here.items()).unwrap();
+        let meta = serde_json::to_string(&here.meta()).unwrap();
+        let mut there = Transcript::from_parts(
+            serde_json::from_str(&items).unwrap(),
+            serde_json::from_str(&meta).unwrap(),
+        );
+        assert_eq!(there.open_turn(), Some(1));
+        for event in &next {
+            assert_eq!(here.apply(event), there.apply(event));
+        }
+        assert_eq!(here.items(), there.items());
+        assert_eq!(here.meta(), there.meta());
     }
 
     #[test]

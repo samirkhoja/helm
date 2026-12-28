@@ -1,0 +1,39 @@
+[package]
+name = "helm-remote-client"
+description = "The core of Helm's iPhone app: the connection, what it has of the computer's threads, and how they look"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# Swift links the static library; tests and the command-line client the rest.
+crate-type = ["lib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# The tool that writes the Swift side (see ios/build-core.sh).
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+helm-core.workspace = true
+helm-remote.workspace = true
+helm-remote-proto.workspace = true
+iroh.workspace = true
+pulldown-cmark = { version = "0.13.6", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+similar = "2.7"
+thiserror = "2"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+uniffi = "=0.33.0"
+
+[dev-dependencies]
+async-channel.workspace = true
+helm-remote = { workspace = true, features = ["host"] }

@@ -14,11 +14,14 @@ path = "src/main.rs"
 [dependencies]
 helm-core.workspace = true
 helm-acp.workspace = true
+helm-arch.workspace = true
 helm-harness.workspace = true
 helm-store.workspace = true
 helm-git.workspace = true
 helm-mcp.workspace = true
 helm-sim.workspace = true
+helm-remote = { workspace = true, features = ["host"] }
+helm-remote-proto.workspace = true
 # Simulator screenshots are JPEGs (the same image crate GPUI uses).
 image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
 gpui-kit.workspace = true
@@ -26,7 +29,10 @@ anyhow.workspace = true
 async-channel.workspace = true
 dirs.workspace = true
 futures.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+# The pairing code for remote access.
+qrcode = { version = "0.14.1", default-features = false }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 similar = "2.7"
@@ -43,9 +49,10 @@ tempfile = "3.27"
 dev-tools = ["gpui-kit/test-support"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# For naming the app "Helm" (see `name_app` in main.rs).
+# For naming the app "Helm" (see `name_app` in main.rs) and keeping the Mac
+# awake for a phone (see remote.rs).
 libc = "=0.2.191"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "bitflags", "NSBundle", "NSError", "NSProcessInfo", "NSString"] }
 # The Dock badge and whether Helm is in front (see notify.rs); GPUI already
 # builds these crates.
 objc2 = "0.6"

@@ -164,6 +164,38 @@ impl Status {
         Ok(status)
     }
 
+    /// The files in `git diff --name-status -z` output, as staged changes.
+    pub(crate) fn parse_names(bytes: &[u8]) -> Result<Self> {
+        let mut status = Status::default();
+        let mut records = bytes
+            .split(|byte| *byte == 0)
+            .map(|record| String::from_utf8_lossy(record).into_owned());
+        while let Some(code) = records.next().filter(|code| !code.is_empty()) {
+            let change = Change::from_code(code.as_bytes()[0])
+                .ok_or_else(|| Error::Git(format!("unexpected change {code}")))?;
+            let mut path = || {
+                records
+                    .next()
+                    .ok_or_else(|| Error::Git(format!("{code} without a file")))
+            };
+            // The old path comes first.
+            let orig_path = matches!(change, Change::Renamed | Change::Copied)
+                .then(&mut path)
+                .transpose()?;
+            status.files.push(FileChange {
+                path: path()?,
+                orig_path,
+                index: Some(change),
+                worktree: None,
+                untracked: false,
+                conflicted: false,
+                staged_lines: None,
+                unstaged_lines: None,
+            });
+        }
+        Ok(status)
+    }
+
     /// Adds line counts from `git diff --numstat -z` output.
     pub(crate) fn apply_numstat(&mut self, bytes: &[u8], staged: bool) {
         let mut records = bytes.split(|byte| *byte == 0);

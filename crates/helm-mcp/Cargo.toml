@@ -1,6 +1,6 @@
 [package]
 name = "helm-mcp"
-description = "Helm's swarm MCP server: a local-socket hub, the stdio bridge agents launch, and MCP over JSON-RPC"
+description = "Helm's MCP server: a local-socket hub, the stdio bridge agents launch, and MCP over JSON-RPC"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

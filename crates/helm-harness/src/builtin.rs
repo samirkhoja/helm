@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use crate::cli::{AdapterCli, Version};
 use crate::harness::{Harness, LaunchKind};
 use crate::install::BinaryTarget;
 
@@ -44,7 +45,15 @@ pub fn builtin_harnesses() -> Vec<Harness> {
             &["claude"],
             Some("Type /login, choose how to sign in, and follow the steps."),
         )
-        .api_key_env("ANTHROPIC_API_KEY"),
+        .api_key_env("ANTHROPIC_API_KEY")
+        .cli(AdapterCli {
+            name: "Claude Code",
+            program: "claude",
+            variable: "CLAUDE_CODE_EXECUTABLE",
+            minimum: Version(2, 1, 327),
+            package: "@anthropic-ai/claude-agent-sdk",
+            field: "claudeCodeVersion",
+        }),
         Harness::new(
             "codex-acp",
             "Codex",

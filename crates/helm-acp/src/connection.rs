@@ -484,10 +484,8 @@ pub fn start(
                         let permission = PermissionRequest {
                             request_id,
                             tool_call_id: Some(patch.id.clone()),
-                            title: patch
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "Permission requested".into()),
+                            // Without one, it's named after the tool call.
+                            title: patch.title.clone().unwrap_or_default(),
                             tool_kind: patch.kind.unwrap_or_default(),
                             options: permission_choices(&request.options),
                         };

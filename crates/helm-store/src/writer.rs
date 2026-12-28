@@ -9,11 +9,15 @@ use helm_core::{ProjectId, ThreadEvent, ThreadId};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use crate::coalesce::coalesce;
-use crate::records::{ProjectRecord, ThreadRecord, now_ms};
+use crate::records::{
+    ArchDecisionRecord, ProjectRecord, RemoteAuditRecord, RemoteDeviceRecord, ThreadRecord, now_ms,
+};
 
 /// How long the writer gathers changes before committing them together.
 const BATCH_WINDOW: Duration = Duration::from_millis(60);
 const MAX_BATCH: usize = 1000;
+/// Entries kept of what was done from paired phones.
+const MAX_AUDIT: i64 = 5000;
 
 pub enum Op {
     SaveProject(ProjectRecord),
@@ -41,6 +45,12 @@ pub enum Op {
     ArchiveSwarm(String),
     DeleteSwarm(String),
     SetSetting(String, String),
+    SaveRemoteDevice(RemoteDeviceRecord),
+    RemoteDeviceSeen(String, i64),
+    DeleteRemoteDevice(String),
+    AddRemoteAudit(RemoteAuditRecord),
+    SaveArchDecision(ArchDecisionRecord),
+    ReviewArchDecision(String, i64),
     Flush(mpsc::SyncSender<()>),
 }
 
@@ -214,6 +224,73 @@ fn apply_op(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![key, value],
+            )?;
+        }
+        Op::SaveRemoteDevice(device) => {
+            tx.execute(
+                "INSERT INTO remote_devices (id, name, p256, mldsa, paired_at, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    p256 = excluded.p256,
+                    mldsa = excluded.mldsa,
+                    paired_at = excluded.paired_at,
+                    last_seen = excluded.last_seen",
+                params![
+                    device.id,
+                    device.name,
+                    device.p256,
+                    device.mldsa,
+                    device.paired_at,
+                    device.last_seen,
+                ],
+            )?;
+        }
+        Op::RemoteDeviceSeen(id, at) => {
+            tx.execute(
+                "UPDATE remote_devices SET last_seen = ?2 WHERE id = ?1",
+                params![id, at],
+            )?;
+        }
+        Op::DeleteRemoteDevice(id) => {
+            tx.execute("DELETE FROM remote_devices WHERE id = ?1", params![id])?;
+        }
+        Op::SaveArchDecision(decision) => {
+            // By way of the threads table: a thread deleted meanwhile leaves
+            // the column empty instead of failing the batch.
+            tx.execute(
+                "INSERT OR IGNORE INTO arch_decisions (id, thread_id, made_at, reviewed_at)
+                 VALUES (?1, (SELECT id FROM threads WHERE id = ?2), ?3, ?4)",
+                params![
+                    decision.id,
+                    decision.thread.map(|thread| thread.to_string()),
+                    decision.made_at,
+                    decision.reviewed_at,
+                ],
+            )?;
+        }
+        Op::ReviewArchDecision(id, at) => {
+            tx.execute(
+                "UPDATE arch_decisions SET reviewed_at = ?2 WHERE id = ?1",
+                params![id, at],
+            )?;
+        }
+        Op::AddRemoteAudit(entry) => {
+            tx.execute(
+                "INSERT INTO remote_audit (at, device_id, device_name, signed, action, outcome)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    entry.at,
+                    entry.device_id,
+                    entry.device_name,
+                    entry.signed as i64,
+                    entry.action,
+                    entry.outcome,
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM remote_audit WHERE seq <= ?1",
+                params![tx.last_insert_rowid() - MAX_AUDIT],
             )?;
         }
         Op::Flush(waiter) => waiters.push(waiter),

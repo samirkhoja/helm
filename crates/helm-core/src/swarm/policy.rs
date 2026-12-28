@@ -9,10 +9,12 @@
 //! | edit, delete, move inside the agent's own folder | allow |
 //! | edit, delete, move anywhere else, or with no location | ask |
 //! | run a command | ask |
-//! | Helm's own swarm tools | allow |
+//! | Helm's own tools | allow |
 //! | anything else | ask |
 //!
-//! Solo threads don't use the policy: every request goes to the human.
+//! Solo threads don't use the policy: every request goes to the human, except
+//! for the architecture tools ([`is_arch_tool`]), which only write Helm's own
+//! files.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -59,12 +61,22 @@ pub fn decide(input: &PolicyInput<'_>) -> PolicyDecision {
     }
 }
 
-/// Whether a tool call's title names one of Helm's swarm tools: `helm` as
-/// the server name, then a separator, then the tool's exact name, as
-/// harnesses show them (`mcp__helm__task_list`, `helm.task_list`,
-/// `helm/task_list`, `helm: task_list`). Another server whose name merely
-/// contains "helm", or a tool whose name starts like Helm's, doesn't count.
+/// Whether a tool call's title names one of Helm's own tools.
 pub fn is_helm_tool(title: &str) -> bool {
+    names_tool(title, TOOL_NAMES) || is_arch_tool(title)
+}
+
+/// Whether a tool call's title names one of the architecture tools.
+pub fn is_arch_tool(title: &str) -> bool {
+    names_tool(title, crate::arch::TOOL_NAMES)
+}
+
+/// Whether a title names one of `tools`: `helm` as the server name, then a
+/// separator, then the tool's exact name, as harnesses show them
+/// (`mcp__helm__task_list`, `helm.task_list`, `helm/task_list`,
+/// `helm: task_list`). Another server whose name merely contains "helm", or a
+/// tool whose name starts like Helm's, doesn't count.
+fn names_tool(title: &str, tools: &[&str]) -> bool {
     const SEPARATORS: &[&str] = &["__", "::", ": ", " - ", ".", "/", ":", " "];
     let lower = title.to_ascii_lowercase();
     lower.match_indices("helm").any(|(at, _)| {
@@ -78,7 +90,7 @@ pub fn is_helm_tool(title: &str) -> bool {
             let Some(after) = rest.strip_prefix(separator) else {
                 return false;
             };
-            TOOL_NAMES.iter().any(|name| {
+            tools.iter().any(|name| {
                 after.strip_prefix(name).is_some_and(|tail| {
                     !tail
                         .chars()

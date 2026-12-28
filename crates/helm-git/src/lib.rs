@@ -57,6 +57,16 @@ pub struct DiffStat {
     pub removed: usize,
 }
 
+/// What merging a branch, or committing everything in a folder, would bring
+/// in, by git's own hashes: the same two mean exactly the same changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Incoming {
+    /// The commit the branch forked from, or the one checked out.
+    pub base: String,
+    /// All its files.
+    pub tree: String,
+}
+
 /// One git worktree.
 #[derive(Clone, Debug)]
 pub struct Repo {
@@ -171,6 +181,146 @@ impl Repo {
             .to_string())
     }
 
+    /// The tree the index holds, as git's hash of it: the same hash means a
+    /// commit would record exactly the same files. Fails with conflicts.
+    pub fn index_tree(&self) -> Result<String> {
+        Ok(self.run(&["write-tree"])?.trim().to_string())
+    }
+
+    /// The tree a commit of everything in the worktree would record (see
+    /// [`Self::commit_all`]), found without staging or committing anything.
+    pub fn folder_tree(&self) -> Result<String> {
+        let index = self.run(&["rev-parse", "--git-path", "index"])?;
+        // Relative to the worktree's root, or absolute.
+        let index = self.root.join(index.trim_end_matches(['\r', '\n']));
+        let place = tempfile::tempdir()?;
+        let copy = place.path().join("index");
+        if index.exists() {
+            std::fs::copy(index, &copy)?;
+        }
+        let mut aside = self.clone();
+        aside.env.push(("GIT_INDEX_FILE".into(), copy.into()));
+        aside.stage_all()?;
+        aside.index_tree()
+    }
+
+    /// What merging `branch` here would bring in now. With the branch's own
+    /// worktree, that includes what isn't committed there yet.
+    pub fn incoming(&self, branch: &str, worktree: Option<&Repo>) -> Result<Incoming> {
+        let mut incoming = self.incoming_commit(&self.branch_commit(branch)?)?;
+        if let Some(repo) = worktree
+            && repo.current_branch().as_deref() == Some(branch)
+        {
+            incoming.tree = repo.folder_tree()?;
+        }
+        Ok(incoming)
+    }
+
+    /// What merging this commit here, by its hash, would bring in.
+    pub fn incoming_commit(&self, commit: &str) -> Result<Incoming> {
+        let base = self.run(&["merge-base", "HEAD", commit])?;
+        let tree = self.run(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])?;
+        Ok(Incoming {
+            base: base.trim().to_string(),
+            tree: tree.trim().to_string(),
+        })
+    }
+
+    /// The full hash of the commit a local branch is at.
+    pub fn branch_commit(&self, branch: &str) -> Result<String> {
+        let name = format!("refs/heads/{branch}^{{commit}}");
+        Ok(self
+            .run(&["rev-parse", "--verify", &name])?
+            .trim()
+            .to_string())
+    }
+
+    /// Everything here that isn't committed yet, whether it's staged or not.
+    pub fn uncommitted(&self) -> Result<Incoming> {
+        if !self.run(&["ls-files", "--unmerged"])?.is_empty() {
+            return Err(Error::Invalid(
+                "Some files have conflicts. Resolve them on your computer first.".into(),
+            ));
+        }
+        let base = match self.head() {
+            Some(head) => head,
+            // Before the first commit, there's nothing: an empty tree.
+            None => self.run(&["mktree"])?.trim().to_string(),
+        };
+        Ok(Incoming {
+            base,
+            tree: self.folder_tree()?,
+        })
+    }
+
+    /// Commits everything here, if that's still exactly `seen` (see
+    /// [`Self::uncommitted`]). When it can't, what was staged stays so.
+    pub fn commit_uncommitted(&self, message: &str, seen: &Incoming) -> Result<String> {
+        if self.uncommitted()? != *seen {
+            return Err(Error::Invalid(
+                "The files changed since you looked. Review them again.".into(),
+            ));
+        }
+        let staged = self.index_tree()?;
+        let committed = self
+            .stage_all()
+            // It may have changed again just now.
+            .and_then(|()| self.commit_tree(message, &seen.tree));
+        if committed.is_err() {
+            let _ = self.run(&["read-tree", "-m", &staged]);
+        }
+        committed
+    }
+
+    /// The files that differ between what a branch forked from and what it
+    /// has now, as staged changes.
+    pub fn incoming_files(&self, incoming: &Incoming) -> Result<Vec<FileChange>> {
+        let Incoming { base, tree } = incoming;
+        let names = self.run_bytes(&["diff", "--name-status", "-M", "-z", base, tree, "--"])?;
+        let mut status = Status::parse_names(&names)?;
+        let counts = self.run_bytes(&["diff", "--numstat", "-M", "-z", base, tree, "--"])?;
+        status.apply_numstat(&counts, true);
+        Ok(status.files)
+    }
+
+    /// The change to one of [`Self::incoming_files`], as a unified diff.
+    pub fn incoming_diff(&self, incoming: &Incoming, file: &FileChange) -> Result<String> {
+        let Incoming { base, tree } = incoming;
+        let mut args = vec!["--literal-pathspecs", "diff", "--no-color", "-M"];
+        args.extend([base, tree, "--"]);
+        args.extend(file.orig_path.as_deref());
+        args.push(&file.path);
+        self.run(&args)
+    }
+
+    /// The full hash of the commit checked out, if there is one.
+    pub fn head(&self) -> Option<String> {
+        let hash = self.run(&["rev-parse", "--verify", "-q", "HEAD"]).ok()?;
+        Some(hash.trim().to_string())
+    }
+
+    /// Commits what is staged, if that's still exactly `tree` (see
+    /// [`Self::index_tree`]).
+    pub fn commit_tree(&self, message: &str, tree: &str) -> Result<String> {
+        if self.index_tree()? != tree {
+            return Err(Error::Invalid(
+                "What's staged changed since you looked. Review it again.".into(),
+            ));
+        }
+        self.commit(message)
+    }
+
+    /// Pushes the current branch, if it's still `branch` at commit `head`.
+    pub fn push_at(&self, branch: &str, head: &str) -> Result<String> {
+        if self.current_branch().as_deref() != Some(branch) || self.head().as_deref() != Some(head)
+        {
+            return Err(Error::Invalid(
+                "The branch changed since you looked. Review it again.".into(),
+            ));
+        }
+        self.push()
+    }
+
     /// Pushes the current branch, setting its upstream the first time.
     pub fn push(&self) -> Result<String> {
         let status = self.status()?;
@@ -259,10 +409,50 @@ impl Repo {
         self.commit(message).map(Some)
     }
 
+    /// Commits what changed under `path`, new and deleted files included,
+    /// and nothing else: other changes, staged or not, stay as they are.
+    /// Returns whether there was anything.
+    pub fn commit_only(&self, path: &str, message: &str) -> Result<bool> {
+        let changed = self.run(&["status", "--porcelain", "--untracked-files=all", "--", path])?;
+        if changed.trim().is_empty() {
+            return Ok(false);
+        }
+        self.run(&["add", "-A", "--", path])?;
+        self.run(&["commit", "-q", "-m", message, "--", path])?;
+        Ok(true)
+    }
+
     /// Merges `branch` into the current branch: a merge commit, or one
     /// squashed commit. Refuses when the worktree has uncommitted changes,
     /// and undoes a merge that stops on conflicts.
     pub fn merge(&self, branch: &str, message: &str, squash: bool) -> Result<MergeOutcome> {
+        let (outcome, _) = self.merge_settling(branch, message, squash, None)?;
+        Ok(outcome)
+    }
+
+    /// Like [`Repo::merge`], but when every conflict is in `folder`, settles
+    /// them by taking the branch's version of those files. Returns which.
+    pub fn merge_taking(
+        &self,
+        branch: &str,
+        message: &str,
+        squash: bool,
+        folder: &str,
+    ) -> Result<(MergeOutcome, Vec<String>)> {
+        self.merge_settling(branch, message, squash, Some(folder))
+    }
+
+    fn merge_settling(
+        &self,
+        branch: &str,
+        message: &str,
+        squash: bool,
+        folder: Option<&str>,
+    ) -> Result<(MergeOutcome, Vec<String>)> {
+        let merged = |repo: &Self| -> Result<MergeOutcome> {
+            let hash = repo.run(&["rev-parse", "--short", "HEAD"])?;
+            Ok(MergeOutcome::Merged(hash.trim().to_string()))
+        };
         let status = self.status()?;
         if status.staged().next().is_some() || status.unstaged().next().is_some() {
             return Err(Error::Invalid(format!(
@@ -272,26 +462,37 @@ impl Repo {
         }
         let ahead = self.run(&["rev-list", "--count", &format!("HEAD..{branch}")])?;
         if ahead.trim() == "0" {
-            return Ok(MergeOutcome::UpToDate);
+            return Ok((MergeOutcome::UpToDate, Vec::new()));
         }
-        let merged = if squash {
+        let result = if squash {
             self.run(&["merge", "--squash", branch])
                 .and_then(|_| self.run(&["commit", "-q", "-m", message]))
         } else {
             self.run(&["merge", "--no-ff", "-q", "-m", message, branch])
         };
-        match merged {
-            Ok(_) => Ok(MergeOutcome::Merged(
-                self.run(&["rev-parse", "--short", "HEAD"])?
-                    .trim()
-                    .to_string(),
-            )),
+        match result {
+            Ok(_) => Ok((merged(self)?, Vec::new())),
             Err(error) => {
                 let conflicted: Vec<String> = self
                     .status()?
                     .conflicted()
                     .map(|file| file.path.clone())
                     .collect();
+                let settles = folder.is_some_and(|folder| {
+                    !conflicted.is_empty()
+                        && conflicted.iter().all(|path| {
+                            path.strip_prefix(folder)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                        })
+                });
+                if settles
+                    && self
+                        .take_incoming(&conflicted)
+                        .and_then(|()| self.run(&["commit", "-q", "-m", message]))
+                        .is_ok()
+                {
+                    return Ok((merged(self)?, conflicted));
+                }
                 // `merge --abort` undoes a merge; `reset --merge` a squash.
                 if self.run(&["merge", "--abort"]).is_err() {
                     let _ = self.run(&["reset", "--merge"]);
@@ -299,10 +500,30 @@ impl Repo {
                 if conflicted.is_empty() {
                     Err(error)
                 } else {
-                    Ok(MergeOutcome::Conflicts(conflicted))
+                    Ok((MergeOutcome::Conflicts(conflicted), Vec::new()))
                 }
             }
         }
+    }
+
+    /// Settles conflicted files with the version being merged in: its
+    /// contents, or their absence where it deleted them.
+    fn take_incoming(&self, paths: &[String]) -> Result<()> {
+        for path in paths {
+            // `<mode> <hash> <stage>\t<path>`; stage 3 is the incoming side.
+            let stages = self.run(&["ls-files", "--unmerged", "--", path])?;
+            let incoming = stages.lines().any(|line| {
+                line.split_once('\t')
+                    .is_some_and(|(entry, _)| entry.ends_with(" 3"))
+            });
+            if incoming {
+                self.run(&["checkout", "--theirs", "--", path])?;
+                self.run(&["add", "--", path])?;
+            } else {
+                self.run(&["rm", "-f", "-q", "--", path])?;
+            }
+        }
+        Ok(())
     }
 
     /// What `branch` changed since it forked from `base`, as a unified diff.

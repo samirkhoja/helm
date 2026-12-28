@@ -8,6 +8,10 @@ that speaks the [Agent Client Protocol](https://agentclientprotocol.com)). The
 thread shows what the agent is doing: its reasoning, tool calls with their
 inputs, outputs and diffs, plans, and permission requests.
 
+Agents can also keep a map of your code as they work: its parts and how they
+connect, interactive diagrams, and the decisions they made that you didn't ask
+for. It shows in the [**Arch** tab](#architecture).
+
 Helm 2 is a rewrite in Rust on [GPUI](https://gpui-kit.com). There is no web view,
 JavaScript or HTML. The Go/Wails/React app it replaces is tagged
 `legacy-go-v0.1.2`.
@@ -18,7 +22,7 @@ JavaScript or HTML. The Go/Wails/React app it replaces is tagged
 
 ## Status
 
-Pre-release (`0.2.3`), under active development.
+Pre-release (`0.2.4`), under active development.
 
 | Phase | Scope | State |
 |---|---|---|
@@ -29,11 +33,16 @@ Pre-release (`0.2.3`), under active development.
 | 4 | Swarms as a peer mesh with a shared task board (Helm MCP server) | Done |
 | 5 | Orchestrator swarms: a lead thread that spawns, reviews and merges workers in git worktrees | Done |
 | 6 | Packaging (a signed, notarized macOS app is done; Linux and Windows next), performance | In progress |
+| 7 | Remote access: an iPhone app for the threads on your computer | In progress |
 
 Threads are saved as you work and come back when Helm restarts. Sending a
 message to a restored thread reconnects to the agent's own session when the
 agent supports it (ACP `session/resume` or `session/load`); otherwise Helm
-starts a new session and sends the agent a summary of the thread.
+starts a new session and sends the agent the conversation.
+
+Commands an agent shows in a thread have **Run** and **Copy**. **Run** opens
+the rail on a terminal in that thread's folder and runs the command there, as
+it's shown and only when you click.
 
 Right-click a thread in the sidebar to **Archive** or **Delete…** it; closing a
 thread (⌘W) archives it too. Archiving stops its agent and moves it to the
@@ -132,6 +141,38 @@ log holds whatever that agent printed), so they're the thing to attach to a
 bug report. `HELM_LOG` sets what Helm logs, as a `tracing` filter
 (`HELM_LOG=helm=debug`).
 
+## Remote access
+
+Pick up your threads on an iPhone while the work stays on your computer. The
+phone connects straight to Helm, from anywhere, without an account or a cloud
+environment: your code, agents and keys don't move.
+
+From the phone you can:
+
+- follow and answer threads
+- approve what agents ask for, and merges
+- start threads and swarms
+- review, commit and push changes
+
+To pair a phone, open **Agents and settings → Remote access** and turn it on.
+Choose **Pair an iPhone…**, scan the code with Helm on the iPhone, and confirm
+that both show the same number.
+
+- **Off until you turn it on.** Only paired phones get an answer. **Remove**
+  cuts one off at once.
+- **Face ID to approve.** Allowing, merging, committing, pushing and starting
+  a swarm are signed with keys in the phone's Secure Enclave. If what you
+  reviewed changes before you approve it, Helm asks again.
+- **Encrypted end to end**, with post-quantum key exchange. When there's no
+  direct path, packets go through a public relay that can't read them. You can
+  use your own relay, or allow your own network only.
+- **Helm has to be running.** While remote access is on, closing the window
+  keeps Helm open and the computer stays awake. A laptop with its lid closed
+  still sleeps.
+
+The iPhone app isn't available yet, and there are no push notifications. [How
+it works and what it protects against](docs/design/remote.md) has the details.
+
 ## Requirements
 
 - Rust (installed with [rustup](https://rustup.rs); the toolchain is pinned in `rust-toolchain.toml`)
@@ -171,6 +212,12 @@ and verifies, then the pinned `npx` or `uvx` package.
   An entry with a `command` adds an agent, or replaces the one with that id;
   one with only `env` adds environment variables to an existing agent;
   `disabled` hides it.
+- **Your own Claude Code.** Helm reaches Claude Code through an adapter that
+  brings its own copy, and npm can be set to hold back new releases
+  (`min-release-age`). When the `claude` on your PATH is newer, and one the
+  adapter works with, Helm uses that, so new models show up as soon as it has
+  them. The agent's card says which version runs. To choose one yourself, set
+  `CLAUDE_CODE_EXECUTABLE` in the agent's `env`.
 - **Default and removal.** **Make default** picks the agent new threads start
   with; removing an agent only takes it out of the pickers, and threads that
   use it keep working.
@@ -238,9 +285,12 @@ the thread, and the Dock icon counts the threads waiting on an approval.
 **Agents and settings → Notifications** turns both off. Notifications need the
 app bundle; run with `cargo run`, only the Dock count shows. Pick the
 agent from the tile in the composer. You can switch agents in the middle of a
-thread too (when it isn't mid-turn): the new agent gets a summary of the
-conversation and the plan with your next message, is told the folder already
-has the earlier agent's changes, and carries on. The model and the agent's
+thread too (when it isn't mid-turn): the new agent gets the conversation with
+your next message, is told the folder already has the earlier agent's changes,
+and carries on. That's every message in full, what commands and connected
+tools returned, the changes made and the plan, as much as fits in a quarter of
+the agent's context; when it doesn't, the oldest goes first. Switching only the
+model keeps the agent's own session, so nothing has to be sent. The model and the agent's
 other settings can be chosen before the first message too: Helm remembers what
 each agent offered when it last started a session (the first time, it starts
 the agent once just to ask), and the agent itself starts with your first
@@ -249,7 +299,8 @@ composer starts as one line and grows with the text, up to ten lines; once the
 text wraps, the model picker and the agent's settings move underneath it.
 
 The rail on the right (⌥⌘B) is a row of tabs you open with **+** and close
-with ×: **Changes** (the folder's diffs), **Files** (its tree), a
+with ×: **Changes** (the folder's diffs), **Arch** (its
+[architecture](#architecture)), **Files** (its tree), a
 **Terminal** (a login shell in the folder; open as many as you like), single
 files (from Files or the palette's `/` search; Markdown files show rendered,
 and **Source** shows the text), **Thread details**, on a Mac
@@ -260,6 +311,43 @@ edge to make it wider or narrower (double-click the edge to put it back); Helm
 remembers the width. `HELM_HARNESS=<id>` sets the default agent (`claude-acp`,
 `codex-acp`, `gemini`, `antigravity-acp`, `github-copilot-cli`, `opencode`,
 `goose`, `cursor`, `kiro`, or `fake` for the scripted test agent).
+
+### Architecture
+
+Agents write most of the code, so the shape of the system, and the choices they
+make along the way, are easy to lose. The **Arch** tab keeps both, recorded by
+the agents as they work:
+
+- **A map** of the repository's parts and how they connect. Drag or scroll to
+  move, pinch or ⌘-scroll to zoom, click a part for what it does and its files,
+  and double-click it to go inside.
+- **Flows**, such as "Send a prompt", that light up on the map a step at a time,
+  or play by themselves.
+- **Diagrams** to try things in. Flip a switch, pick an option or drag a slider
+  and see what changes; take one branch or the other as it plays; move a thread
+  from state to state by its events; read a number off its chart. Ask an agent
+  how something behaves (**Ask for a diagram…** starts the message), and it can
+  answer with one.
+- **Decisions** agents made that you didn't ask for. New ones are counted on
+  the tab. **Looks good** clears one; **Push back** puts it in the composer of
+  the thread that made it, so you can say what to change, and your choice is
+  recorded in its place. Agents don't wait.
+
+**Map this repository** starts a thread that reads the code and draws the first
+map. Until you click it, Helm writes nothing. The map is small JSON files in
+`.helm/arch/`, committed with your code, so every branch and worktree has the
+map of what's in it, and teammates get it too. What you've looked at stays in
+Helm's own data.
+
+Agents write through four of Helm's tools (`arch_read`, `arch_update`,
+`arch_decide` and `arch_diagram`), which refuse anything too long to take in at a
+glance and can change only `.helm/arch/`, so Helm allows them without asking.
+Diagrams are data that Helm draws: there's still no web view, and nothing an
+agent writes is run as code. When a turn
+changes files and records nothing, Helm reminds the agent along with your next
+message. A swarm keeps the map if it's committed when the swarm starts. **Agents
+and settings → Tools** turns all of this off for agents started afterwards.
+[How it works](docs/design/arch.md) has the details.
 
 ### The iOS Simulator
 
@@ -319,15 +407,19 @@ The workspace is split by responsibility:
 
 | Crate | Role |
 |---|---|
-| `helm-core` | Domain model: normalized thread events, the transcript reducer, and swarm rules (task board, mail, loop guard, permission policy, MCP tool handlers). No I/O. |
+| `helm-core` | Domain model: normalized thread events, the transcript reducer, swarm rules (task board, mail, loop guard, permission policy, MCP tool handlers), and the architecture map, its diagrams and the tools agents keep them with. No I/O. |
 | `helm-acp` | ACP client: spawns agents, speaks ACP v1, normalizes sessions into thread events. |
 | `helm-harness` | Built-in agents, the ACP registry, custom agents (`harnesses.json`), launch resolution, verified binary installs, login-shell environment. |
 | `helm-store` | SQLite store for projects, threads, swarms and their event logs. |
 | `helm-git` | Git through the CLI: status, diffs, staging, commits, pushes, worktrees, files and search. |
-| `helm-mcp` | Helm's swarm MCP server: the local-socket hub and the `helm mcp-bridge` pipe. |
+| `helm-arch` | Reads and writes a repository's architecture in `.helm/arch/`. |
+| `helm-mcp` | Helm's MCP server, for agents in swarms and in repositories with an architecture map: the local-socket hub and the `helm mcp-bridge` pipe. |
 | `helm-sim` | Xcode: the iOS Simulator (devices, live screen and input) and Xcode's tool server for agents. |
+| `helm-remote-proto` | Remote access: the messages between a phone and the computer. No I/O. |
+| `helm-remote` | Remote access: connections, pairing and signature checks, for both sides. |
+| `helm-remote-client` | Remote access: the iPhone app's core, with Swift bindings. |
 | `helm-app` | The GPUI desktop app. |
-| `helm-testkit` | A scripted fake ACP agent and end-to-end client tests. |
+| `helm-testkit` | A scripted fake ACP agent, end-to-end client tests, and `helm-remote-cli`, a phone for scripts. |
 
 Build with `--features dev-tools` to drive the app from the environment, for
 example to render the window offscreen after sending a prompt:
@@ -349,6 +441,19 @@ to start its second worker on them):
 ```bash
 HELM_HARNESS=fake FAKE_ACP_WRITE=1 HELM_DEV_SWARM="Add a parser, with docs." \
   HELM_DEV_SWARM_AGENTS=2 ./target/debug/helm /path/to/a/scratch/repo
+```
+
+To try remote access without a phone, let a development build write a pairing
+code to a file, and drive it with `helm-remote-cli`. `HELM_DATA_DIR` and
+`HELM_SECRETS_IN_MEMORY` keep it away from your own threads and Keychain:
+
+```bash
+HELM_HARNESS=fake HELM_DATA_DIR=target/remote HELM_SECRETS_IN_MEMORY=1 \
+  HELM_DEV_REMOTE=target/remote-code ./target/debug/helm /path/to/a/scratch/repo
+```
+
+```bash
+printf 'new Fix it\nwait ask\nallow\nwait quiet\nshow\n' | ./target/debug/helm-remote-cli target/remote-code
 ```
 
 See `crates/helm-app/src/dev.rs` for all options.

@@ -35,6 +35,15 @@ pub struct MergeRequest {
     pub requested_at: i64,
 }
 
+/// A worker's changes at one moment, by git's own hashes: the commit its
+/// branch forked from, and all its files with what isn't committed yet. The
+/// same two mean exactly the same changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkSnapshot {
+    pub base: String,
+    pub tree: String,
+}
+
 /// A merge that waits for its worker's turn to end: the worker called
 /// `task_complete` but is still finishing its reply. See
 /// [`Swarm::merge_after_turn`].
@@ -45,6 +54,9 @@ pub struct WaitingMerge {
     /// The human approved it; otherwise the lead asked for it.
     #[serde(default)]
     pub approved: bool,
+    /// The changes they approved, when only those may be merged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed: Option<WorkSnapshot>,
 }
 
 /// What to do about a merge whose worker's turn ended.
@@ -65,6 +77,8 @@ pub struct MergeJob {
     pub branch: String,
     pub squash: bool,
     pub message: String,
+    /// Merge only if the worker's changes are still exactly these.
+    pub reviewed: Option<WorkSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,10 +98,32 @@ pub enum MergeDecision {
 /// How a merge the app ran turned out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MergeResult {
-    Merged(String),
+    Merged {
+        /// The new commit's short hash.
+        commit: String,
+        /// Files of the architecture map that both sides had changed, where
+        /// the merged branch's version was kept.
+        taken: Vec<String>,
+    },
     UpToDate,
     Conflicts(Vec<String>),
+    /// Nothing was merged: the changes aren't the ones the human approved.
+    Changed,
     Failed(String),
+}
+
+impl MergeResult {
+    /// What to add about a merge that settled the map's files by itself.
+    pub(super) fn note(&self) -> String {
+        match self {
+            MergeResult::Merged { taken, .. } if !taken.is_empty() => format!(
+                " Both sides had changed {}, so the merged branch's version was kept; \
+                 arch_read shows the map as it is now.",
+                taken.join(", ")
+            ),
+            _ => String::new(),
+        }
+    }
 }
 
 impl Swarm {
@@ -464,7 +500,15 @@ impl Swarm {
         let asks_human =
             worker.branch.is_some() && self.settings.merge_policy == MergePolicy::AskHuman;
         if busy && !asks_human {
-            self.wait_for_turn(&handle, squash, false, now);
+            self.wait_for_turn(
+                WaitingMerge {
+                    handle: handle.clone(),
+                    squash,
+                    approved: false,
+                    reviewed: None,
+                },
+                now,
+            );
             return Ok(MergeDecision::AfterTurn(format!(
                 "@{handle} is still finishing its turn. Helm merges its T{task} as soon as the \
                  turn ends and tells you how it went, so you don't need to ask again."
@@ -508,6 +552,7 @@ impl Swarm {
             branch,
             squash,
             message: format!("T{task}: {title} (@{handle})"),
+            reviewed: None,
         }
     }
 
@@ -519,24 +564,31 @@ impl Swarm {
     }
 
     /// The human approved a merge while its worker is still in its turn: it
-    /// runs when the turn ends. False if nothing waits for approval.
-    pub fn approve_after_turn(&mut self, handle: &str, now: i64) -> bool {
+    /// runs when the turn ends, if the changes are still those `reviewed`
+    /// (when given). False if nothing waits for approval.
+    pub fn approve_after_turn(
+        &mut self,
+        handle: &str,
+        reviewed: Option<WorkSnapshot>,
+        now: i64,
+    ) -> bool {
         let Some(request) = self.merges.iter().find(|merge| merge.handle == handle) else {
             return false;
         };
-        let squash = request.squash;
-        self.wait_for_turn(handle, squash, true, now);
+        let waiting = WaitingMerge {
+            handle: handle.to_string(),
+            squash: request.squash,
+            approved: true,
+            reviewed,
+        };
+        self.wait_for_turn(waiting, now);
         true
     }
 
-    fn wait_for_turn(&mut self, handle: &str, squash: bool, approved: bool, now: i64) {
+    fn wait_for_turn(&mut self, merge: WaitingMerge, now: i64) {
         self.waiting_merges
-            .retain(|waiting| waiting.handle != handle);
-        self.waiting_merges.push(WaitingMerge {
-            handle: handle.to_string(),
-            squash,
-            approved,
-        });
+            .retain(|waiting| waiting.handle != merge.handle);
+        self.waiting_merges.push(merge);
         self.updated_at = now;
     }
 
@@ -551,7 +603,11 @@ impl Swarm {
         let waiting = self.waiting_merges.remove(index);
         self.updated_at = now;
         if waiting.approved {
-            return self.approve_merge(handle).map(AfterTurn::Run);
+            let job = self.approve_merge(handle)?;
+            return Some(AfterTurn::Run(MergeJob {
+                reviewed: waiting.reviewed,
+                ..job
+            }));
         }
         match self.request_merge(handle, waiting.squash, false, now) {
             Ok(MergeDecision::Now(job)) => Some(AfterTurn::Run(job)),
@@ -563,12 +619,16 @@ impl Swarm {
         }
     }
 
-    /// The human declines a waiting merge; the lead is told.
+    /// The human declines a waiting merge; the lead is told. An approval
+    /// that waited for the worker's turn to end goes with it, so it can't
+    /// stand for a later request.
     pub fn decline_merge(&mut self, handle: &str, now: i64) -> Vec<SwarmEffect> {
         let Some(index) = self.merges.iter().position(|merge| merge.handle == handle) else {
             return Vec::new();
         };
         let request = self.merges.remove(index);
+        self.waiting_merges
+            .retain(|waiting| waiting.handle != handle);
         self.tell_lead(
             &format!(
                 "The human declined merging @{handle}'s T{}. Ask them why in your reply, or send \
@@ -589,12 +649,22 @@ impl Swarm {
         tell_lead: bool,
         now: i64,
     ) -> (String, Vec<SwarmEffect>) {
+        if *result == MergeResult::Changed {
+            // It goes on waiting for the human, so there's nothing to tell
+            // the lead yet.
+            let text = format!(
+                "@{} changed its work after you approved the merge, so nothing was merged. \
+                 Review it again.",
+                job.handle
+            );
+            return (text, Vec::new());
+        }
         self.merges.retain(|merge| merge.handle != job.handle);
         let mut effects = Vec::new();
         let text = match result {
-            MergeResult::Merged(_) | MergeResult::UpToDate => {
+            MergeResult::Merged { .. } | MergeResult::UpToDate => {
                 let how = match result {
-                    MergeResult::Merged(hash) => format!("as {hash}"),
+                    MergeResult::Merged { commit, .. } => format!("as {commit}"),
                     _ => "(it had no new commits)".into(),
                 };
                 self.accept(&job.handle, job.task, now);
@@ -608,8 +678,10 @@ impl Swarm {
                     .map(|integration| integration.branch.clone())
                     .unwrap_or_else(|| "your branch".into());
                 format!(
-                    "Merged @{}'s T{} into {integration} {how}.",
-                    job.handle, job.task
+                    "Merged @{}'s T{} into {integration} {how}.{}",
+                    job.handle,
+                    job.task,
+                    result.note()
                 )
             }
             MergeResult::Conflicts(files) => format!(
@@ -620,6 +692,8 @@ impl Swarm {
                 files.join(", "),
                 job.handle
             ),
+            // Answered above.
+            MergeResult::Changed => String::new(),
             MergeResult::Failed(error) => {
                 format!("Merging @{}'s T{} failed: {error}", job.handle, job.task)
             }

@@ -8,7 +8,5 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-thiserror = "2.0"
-
-[dev-dependencies]
 tempfile = "3.27"
+thiserror = "2.0"
