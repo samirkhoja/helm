@@ -12,6 +12,7 @@ mod arch_view;
 mod assets;
 mod changes;
 mod command_palette;
+mod commands;
 mod completions;
 #[cfg(feature = "dev-tools")]
 mod dev;

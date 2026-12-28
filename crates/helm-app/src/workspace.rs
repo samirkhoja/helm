@@ -44,7 +44,7 @@ use crate::swarms::{self, Membership, Swarms, SwarmsGlobal};
 use crate::terminal::TerminalView;
 use crate::theme::palette;
 use crate::thread::{ThreadModel, ThreadModelEvent, ThreadStatus};
-use crate::thread_view::ThreadView;
+use crate::thread_view::{ThreadView, ThreadViewEvent};
 
 /// How often relative times ("2m") and waiting ages refresh.
 const CLOCK_TICK: Duration = Duration::from_secs(30);
@@ -1168,11 +1168,24 @@ impl Workspace {
         };
         self.active = Some(id);
         // Views are made on first open; restored transcripts load then too.
-        let view = self
-            .views
-            .entry(id)
-            .or_insert_with(|| cx.new(|cx| ThreadView::new(thread.clone(), window, cx)))
-            .clone();
+        let view = match self.views.get(&id) {
+            Some(view) => view.clone(),
+            None => {
+                let view = cx.new(|cx| ThreadView::new(thread.clone(), window, cx));
+                self._subscriptions.push(cx.subscribe_in(
+                    &view,
+                    window,
+                    |this, view, event: &ThreadViewEvent, window, cx| match event {
+                        ThreadViewEvent::Run(command) => {
+                            let root = view.read(cx).thread().read(cx).root.clone();
+                            this.run_command(root, command.clone(), window, cx);
+                        }
+                    },
+                ));
+                self.views.insert(id, view.clone());
+                view
+            }
+        };
         thread.update(cx, |thread, cx| {
             thread.ensure_loaded(cx);
             thread.mark_read(cx);
@@ -3282,10 +3295,53 @@ impl Workspace {
             return;
         };
         let view = cx.new(|cx| TerminalView::new(root.clone(), cx));
+        self.show_terminal(root, view, cx);
+    }
+
+    /// Shows a new terminal in `root`'s rail.
+    fn show_terminal(&mut self, root: PathBuf, view: Entity<TerminalView>, cx: &mut Context<Self>) {
         let folder = self.folder(&root, cx);
         folder.terminals += 1;
         let number = folder.terminals;
         self.open_tab_in(root, RailTab::Terminal { number, view }, cx);
+    }
+
+    /// Runs a command from a thread in a terminal in its folder, and shows
+    /// that with the keyboard in it. Terminals the human opened are left
+    /// alone, and so is one that's busy or has something typed in it: the
+    /// command gets a new one then.
+    fn run_command(
+        &mut self,
+        root: PathBuf,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let idle = self
+            .folder(&root, cx)
+            .tabs
+            .iter()
+            .rev()
+            .find_map(|tab| match tab {
+                RailTab::Terminal { number, view } if view.read(cx).takes_commands() => {
+                    Some((*number, view.clone()))
+                }
+                _ => None,
+            });
+        let view = match idle {
+            Some((number, view)) => {
+                let shown = view.clone();
+                self.open_tab_in(root, RailTab::Terminal { number, view }, cx);
+                shown
+            }
+            None => {
+                let view = cx.new(|cx| TerminalView::for_commands(root.clone(), cx));
+                self.show_terminal(root, view.clone(), cx);
+                view
+            }
+        };
+        view.update(cx, |view, cx| view.run(command, cx));
+        self.focus_active_terminal(window, cx);
     }
 
     /// A new terminal tab, with the keyboard in it.

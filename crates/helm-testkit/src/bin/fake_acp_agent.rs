@@ -509,6 +509,10 @@ async fn respond_to_prompt(
         return run_a_command(connection).await;
     }
 
+    if text.contains(helm_testkit::keywords::SHOW_COMMANDS) {
+        return show_commands(connection, text.contains("half")).await;
+    }
+
     if text.contains(helm_testkit::keywords::BUSY) {
         return keep_busy(connection, cancelled).await;
     }
@@ -892,6 +896,62 @@ async fn follow_a_plan(
 }
 
 /// Asks to run a command, which is its title too, and says what for.
+/// Code blocks in a reply, after a command the agent ran itself. `half` ends
+/// the turn in the middle of one.
+async fn show_commands(
+    connection: &ConnectionTo<Client>,
+    half: bool,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let command = "git log --oneline -5 && git status --short";
+    update(
+        connection,
+        acp::SessionUpdate::ToolCall(
+            acp::ToolCall::new("shown-1", format!("`{command}`"))
+                .kind(acp::ToolKind::Execute)
+                .status(acp::ToolCallStatus::Completed)
+                .content(vec!["```console\n1a2b3c4 First commit\n```".into()])
+                .raw_input(json!({ "command": command })),
+        ),
+    )?;
+    let reply = "Set it up, in this folder:\n\n\
+        ```bash\n\
+        # Greet from a script\n\
+        cat > hello.sh <<'EOF'\n\
+        #!/bin/sh\n\
+        \techo \"Hello from $(basename \"$PWD\")!\"\n\
+        EOF\n\
+        sh hello.sh # rather than ./hello.sh\n\
+        ```\n\n\
+        It prints this:\n\n\
+        ```console\n\
+        $ sh hello.sh\n\
+        Hello from scratch!\n\
+        $ ls *.sh\n\
+        hello.sh\n\
+        ```\n\n\
+        - Then wait a little:\n\n  \
+        ```sh\n  \
+        sleep 30\n  \
+        ```\n\n\
+        This one has a character you can't see:\n\n\
+        ```bash\n\
+        rm -rf build\u{200b}/cache\n\
+        ```\n\n\
+        And this isn't a command:\n\n\
+        ```rust\n\
+        fn main() {}\n\
+        ```\n";
+    for line in reply.split_inclusive('\n') {
+        say(connection, line)?;
+        sleep(10).await;
+    }
+    if half {
+        say(connection, "\n```bash\nrm -rf ./build")?;
+        sleep(3000).await;
+    }
+    Ok(acp::StopReason::EndTurn)
+}
+
 async fn run_a_command(
     connection: &ConnectionTo<Client>,
 ) -> agent_client_protocol::Result<acp::StopReason> {

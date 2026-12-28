@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::text::CodeBlock;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
@@ -13,7 +14,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -25,6 +26,7 @@ use helm_core::{
 };
 
 use crate::app_state::AppState;
+use crate::commands::{self, Run};
 use crate::completions::{self, Trigger, TriggerKind};
 use crate::items::{self, display_path, icon};
 use crate::login_terminal::login_label;
@@ -34,6 +36,19 @@ use crate::thread::{ThreadModel, ThreadModelEvent, ThreadStatus};
 /// How long a listing of the project's files serves `@` mentions before the
 /// next `@` lists them again.
 const FILES_FRESH_FOR: Duration = Duration::from_secs(15);
+
+/// How long a Copy button says "Copied".
+const COPIED_FOR: Duration = Duration::from_millis(1500);
+
+pub enum ThreadViewEvent {
+    /// The human pressed Run on a command the agent showed: run it in a
+    /// terminal in the thread's folder.
+    Run(String),
+}
+
+/// A Copy button: the item it's in and, for a code block in a message, where
+/// that starts.
+type CopyButton = (usize, Option<usize>);
 
 /// The menu of completions over the composer, while the word at the caret
 /// starts with `/` (the agent's commands) or `@` (the project's files).
@@ -104,8 +119,13 @@ pub struct ThreadView {
     /// The sign-in card's API key field, once opened.
     api_key: Entity<InputState>,
     entering_key: bool,
+    /// The Copy button last pressed, while it says so.
+    copied: Option<CopyButton>,
+    copied_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+impl EventEmitter<ThreadViewEvent> for ThreadView {}
 
 impl ThreadView {
     pub fn new(thread: Entity<ThreadModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -163,6 +183,8 @@ impl ThreadView {
             plan_at: None,
             api_key,
             entering_key: false,
+            copied: None,
+            copied_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -750,7 +772,7 @@ impl ThreadView {
                     .w_full()
                     .text_sm()
                     .text_color(palette::text())
-                    .child(TextView::new(&state))
+                    .child(self.render_reply(index, text, &state, cx))
                     .into_any_element()
             }
             Item::Thought { text, .. } => self.render_thought(index, text, group.is_some(), cx),
@@ -873,6 +895,68 @@ impl ThreadView {
                     .child(text),
             )
             .into_any_element()
+    }
+
+    /// The agent's message, with Copy on its code blocks and Run on the ones
+    /// that are commands.
+    fn render_reply(
+        &self,
+        index: usize,
+        text: String,
+        state: &Entity<TextViewState>,
+        cx: &mut Context<Self>,
+    ) -> TextView {
+        let transcript = &self.thread.read(cx).transcript;
+        // The agent may still add to it: it's from the turn under way.
+        let streaming = transcript.open_turn().is_some()
+            && !(index + 1..transcript.len())
+                .any(|later| matches!(transcript.item(later), Some(Item::User { .. })));
+        let copied = self.copied;
+        let view = cx.entity().downgrade();
+        TextView::new(state)
+            .style(TextViewStyle::default().code_block(
+                // Room for the buttons, so they never cover the code.
+                StyleRefinement::default().pt(px(36.)),
+            ))
+            .code_block_actions(move |block, _, cx| {
+                let whole = block
+                    .span
+                    .is_some_and(|span| commands::is_whole(&text, span.start..span.end, streaming));
+                let button = (index, block.span.map(|span| span.start));
+                h_flex()
+                    .gap_1()
+                    .font_family(cx.theme().font_family.clone())
+                    .child(
+                        div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(palette::subtle())
+                            .children(block.lang()),
+                    )
+                    .when(whole || !streaming, |row| {
+                        row.children(block_buttons(
+                            block,
+                            whole,
+                            button,
+                            copied == Some(button),
+                            &view,
+                        ))
+                    })
+            })
+    }
+
+    /// Puts `text` on the clipboard and has the button pressed say so.
+    fn copy(&mut self, text: String, button: CopyButton, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = Some(button);
+        self.copied_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// What the agent thought, folded under one line until it's opened:
@@ -1011,6 +1095,27 @@ impl ThreadView {
             }))
             .children(status_word)
             .child(div().flex_1())
+            .children(commands::of_tool(&call).map(|command| {
+                // No Run: the agent ran it already, and the row may not
+                // show all of it.
+                let button = (index, None);
+                let copied = self.copied == Some(button);
+                div()
+                    .flex_shrink_0()
+                    .when(!expanded && !copied, |copy| {
+                        copy.invisible()
+                            .group_hover("tool-row", |style| style.visible())
+                    })
+                    .child(
+                        copy_button(SharedString::from(format!("tool-copy-{index}")), copied)
+                            .tooltip("Copy the command")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                // The row under it opens on a click.
+                                cx.stop_propagation();
+                                this.copy(command.clone(), button, cx);
+                            })),
+                    )
+            }))
             .when(has_body, |el| {
                 el.child(
                     div()
@@ -2395,6 +2500,69 @@ fn render_context_ring(usage: &helm_core::Usage) -> Option<AnyElement> {
             )
             .into_any_element(),
     )
+}
+
+/// Run, for a command, and Copy. `whole` is false for a block the agent never
+/// finished.
+fn block_buttons(
+    block: &CodeBlock,
+    whole: bool,
+    button: CopyButton,
+    copied: bool,
+    view: &WeakEntity<ThreadView>,
+) -> Vec<Button> {
+    let content = commands::read(block.lang().as_deref(), &block.code());
+    let run = Button::new("run")
+        .label("Run")
+        .icon(Icon::new(IconName::Play))
+        .ghost()
+        .xsmall();
+    let run = match content.run {
+        Run::No => None,
+        _ if !whole => Some(run.disabled(true).tooltip(commands::CUT_OFF)),
+        Run::Refused(why) => Some(run.disabled(true).tooltip(why)),
+        Run::Command { text, partly } => {
+            let view = view.clone();
+            Some(
+                run.text_color(palette::muted())
+                    .tooltip(if partly {
+                        "Run the lines after “$ ” in a terminal in this thread's folder"
+                    } else {
+                        "Run in a terminal in this thread's folder"
+                    })
+                    .on_click(move |event, _, cx| {
+                        // A double click is one run.
+                        if event.click_count() < 2 {
+                            let text = text.clone();
+                            let _ = view.update(cx, |_, cx| cx.emit(ThreadViewEvent::Run(text)));
+                        }
+                    }),
+            )
+        }
+    };
+    let copy = copy_button("copy", copied)
+        .label(if copied { "Copied" } else { "Copy" })
+        .tooltip("Copy to the clipboard")
+        .on_click({
+            let view = view.clone();
+            move |_, _, cx| {
+                let text = content.copy.clone();
+                let _ = view.update(cx, |view, cx| view.copy(text, button, cx));
+            }
+        });
+    run.into_iter().chain([copy]).collect()
+}
+
+fn copy_button(id: impl Into<ElementId>, copied: bool) -> Button {
+    Button::new(id)
+        .icon(Icon::new(if copied {
+            IconName::Check
+        } else {
+            IconName::Copy
+        }))
+        .ghost()
+        .xsmall()
+        .text_color(palette::muted())
 }
 
 /// The Markdown text an item renders through a cached `TextViewState`.

@@ -11,6 +11,9 @@
 //! - `follow a plan`: work through five steps, marking each on its plan. With
 //!   `half` too, stop to ask something after two; with `long`, there are
 //!   sixteen, and quicker.
+//! - `show commands`: run one, then reply with code blocks: commands of
+//!   several kinds, one with a hidden character, and one that isn't a command.
+//!   With `half` too, the turn ends three seconds into another command.
 //! - `use the mail tool`: ask to use a connected tool the way Codex does, so
 //!   that only the call says which tool, and only its input what for. With
 //!   `long` too, that's a long message.
@@ -70,6 +73,8 @@ pub mod keywords {
     /// A command that needs the human's word, asked for the way Claude Code
     /// asks for one.
     pub const COMMAND: &str = "run a command";
+    /// A reply with code blocks to run and copy.
+    pub const SHOW_COMMANDS: &str = "show commands";
     /// Two minutes of steps, with a word on them now and then.
     pub const BUSY: &str = "keep busy";
     pub const SLOW: &str = "slow";

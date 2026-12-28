@@ -40,6 +40,10 @@ message to a restored thread reconnects to the agent's own session when the
 agent supports it (ACP `session/resume` or `session/load`); otherwise Helm
 starts a new session and sends the agent the conversation.
 
+Commands an agent shows in a thread have **Run** and **Copy**. **Run** opens
+the rail on a terminal in that thread's folder and runs the command there, as
+it's shown and only when you click.
+
 Right-click a thread in the sidebar to **Archive** or **Delete…** it; closing a
 thread (⌘W) archives it too. Archiving stops its agent and moves it to the
 project's **Archived** list at the bottom of the sidebar, where **Restore**

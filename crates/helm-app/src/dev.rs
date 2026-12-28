@@ -490,7 +490,12 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
                 // so what one key sets off is done before the next.
                 for keystroke in typed_keys(&text) {
                     let _ = window.update(cx, |_, window, cx| {
-                        window.dispatch_keystroke(keystroke, cx);
+                        window.dispatch_keystroke(keystroke.clone(), cx);
+                    });
+                    // Buttons are pressed as the key comes up.
+                    let _ = window.update(cx, |_, window, cx| {
+                        let up = gpui_kit::KeyUpEvent { keystroke };
+                        window.dispatch_event(gpui_kit::PlatformInput::KeyUp(up), cx);
                     });
                     let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
                 }
