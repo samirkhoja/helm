@@ -10,10 +10,19 @@ use helm_core::arch::{self, ComponentKind, Layout, NODE_WIDTH};
 
 use crate::theme::palette;
 
+/// How wide what's beside a map or diagram is, when that fills the window.
+pub const SIDE_WIDTH: f32 = 360.;
+
 /// Room around the map when it's fitted.
 const MARGIN: f32 = 14.;
 const MIN_ZOOM: f32 = 0.35;
 const MAX_ZOOM: f32 = 2.;
+/// The largest a small map is made to fill its area, in the rail and with
+/// room to spare.
+const LARGEST_FIT: f32 = 1.;
+const LARGEST_WIDE_FIT: f32 = 1.5;
+/// An area this wide has room to spare.
+const WIDE: f32 = 700.;
 /// The smallest a map is shrunk to fit; past that it's scrolled.
 const READABLE_ZOOM: f32 = 0.7;
 /// Captions are left out when they'd be smaller than this.
@@ -36,7 +45,12 @@ impl Camera {
     /// All of a map in an area, or its top when it would get too small.
     fn fit(area: (f32, f32), map: (f32, f32)) -> Self {
         let room = (area.0 - 2. * MARGIN, area.1 - 2. * MARGIN);
-        let across = (room.0 / map.0.max(1.)).min(1.);
+        let largest = if area.0 < WIDE {
+            LARGEST_FIT
+        } else {
+            LARGEST_WIDE_FIT
+        };
+        let across = (room.0 / map.0.max(1.)).min(largest);
         let down = room.1 / map.1.max(1.);
         let zoom = across
             .min(down.max(READABLE_ZOOM))
@@ -473,6 +487,11 @@ mod tests {
         // Room to spare: full size, in the middle.
         let camera = Camera::fit((400., 400.), (300., 200.));
         assert_eq!((camera.zoom, camera.x, camera.y), (1., 50., 100.));
+        // With the window to itself, a small one is made larger, up to a point.
+        let camera = Camera::fit((1080., 800.), (300., 200.));
+        assert_eq!((camera.zoom, camera.x, camera.y), (1.5, 315., 250.));
+        let camera = Camera::fit((1080., 800.), (300., 600.));
+        assert!(camera.zoom > 1.2 && 600. * camera.zoom <= 800. - 2. * MARGIN + 0.01);
         // A little too tall: all of it, smaller.
         let camera = Camera::fit((400., 400.), (300., 450.));
         assert!(camera.zoom < 1. && camera.zoom > READABLE_ZOOM);

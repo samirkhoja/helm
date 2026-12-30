@@ -22,8 +22,8 @@ use helm_core::arch::{
 };
 
 use crate::arch_canvas::{
-    Arrow, CAPTION_ZOOM, CAPTIONED_ARROWS, Camera, Stage, clip, kind_color, kind_icon, placed,
-    stage,
+    Arrow, CAPTION_ZOOM, CAPTIONED_ARROWS, Camera, SIDE_WIDTH, Stage, clip, kind_color, kind_icon,
+    placed, stage,
 };
 use crate::theme::palette;
 
@@ -68,6 +68,9 @@ pub struct DiagramPlayer {
     moves: usize,
     /// Where the mouse is over a chart: which value's, and how far across.
     pointed: Option<(usize, f32)>,
+    /// There's room beside the canvas for what's over and under it in the
+    /// rail.
+    wide: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -122,12 +125,22 @@ impl DiagramPlayer {
             travel: None,
             moves: 0,
             pointed: None,
+            wide: false,
             _subscriptions: subscriptions,
         }
     }
 
     pub fn diagram(&self) -> &Diagram {
         self.program.diagram()
+    }
+
+    pub fn set_wide(&mut self, wide: bool, cx: &mut Context<Self>) {
+        if self.wide != wide {
+            self.wide = wide;
+            // Where the picture was put is of no use at another size.
+            self.stage.fit();
+            cx.notify();
+        }
     }
 
     pub fn set_loaded(&mut self, loaded: &Arc<Loaded>, cx: &mut Context<Self>) {
@@ -684,8 +697,9 @@ impl DiagramPlayer {
             v_flex()
                 .id("diagram-below")
                 .flex_shrink_0()
-                .max_h(relative(0.5))
-                .overflow_y_scroll()
+                .when(!self.wide, |below| {
+                    below.max_h(relative(0.5)).overflow_y_scroll()
+                })
                 .gap_3()
                 .border_t_1()
                 .border_color(palette::hairline())
@@ -1028,6 +1042,30 @@ impl Render for DiagramPlayer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.arrange();
         let loaded = self.loaded.clone();
+        if self.wide {
+            return div()
+                .flex()
+                .size_full()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_canvas(&loaded.map, cx)),
+                )
+                .child(
+                    v_flex()
+                        .id("diagram-beside")
+                        .flex_shrink_0()
+                        .w(px(SIDE_WIDTH))
+                        .h_full()
+                        .overflow_y_scroll()
+                        .border_l_1()
+                        .border_color(palette::hairline())
+                        .child(self.render_top(cx))
+                        .children(self.render_below(&loaded.map, cx)),
+                );
+        }
         v_flex()
             .size_full()
             .child(self.render_top(cx))

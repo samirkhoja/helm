@@ -3939,11 +3939,13 @@ dependencies = [
  "agent-client-protocol",
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "blocking",
  "futures",
  "helm-core",
  "libc",
  "serde_json",
+ "tempfile",
  "tracing",
  "url",
 ]
@@ -4131,6 +4133,7 @@ dependencies = [
  "helm-mcp",
  "helm-remote",
  "helm-remote-client",
+ "serde",
  "serde_json",
  "tempfile",
 ]

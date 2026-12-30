@@ -1,7 +1,11 @@
 //! The thread view: transcript, plan, and composer for one `ThreadModel`.
 
+mod attach;
+mod queue;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +24,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use helm_core::{
-    ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
+    Attachment, ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
     PermissionOutcome, PlanEntry, PlanStatus, StopReason, ToolCall, ToolContent, ToolKind,
     ToolStatus, TurnOrigin, plan_outcome, plan_step,
 };
@@ -73,6 +77,9 @@ impl CompletionRow {
     }
 }
 
+/// How tall the message box's text is while it's one line.
+const ONE_LINE: f32 = 36.;
+
 /// A cached Markdown document and how much of the item's text it has seen.
 struct MarkdownCache {
     state: Entity<TextViewState>,
@@ -83,11 +90,8 @@ pub struct ThreadView {
     thread: Entity<ThreadModel>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
-    /// The text length at which the composer first stacked; see
-    /// `composer_stacks`.
-    stacked_from: Option<usize>,
-    /// Whether the composer was last drawn with its controls underneath.
-    stacked: bool,
+    /// What's attached to the message in the composer.
+    attached: attach::Attachments,
     /// The composer's placeholder as last set.
     placeholder: String,
     completion: Option<CompletionMenu>,
@@ -163,8 +167,7 @@ impl ThreadView {
             thread,
             scroller,
             composer,
-            stacked_from: None,
-            stacked: false,
+            attached: Default::default(),
             placeholder: String::new(),
             completion: None,
             completion_scroll: ScrollHandle::new(),
@@ -203,6 +206,16 @@ impl ThreadView {
         cx.on_next_frame(window, |_, _, cx| cx.notify());
     }
 
+    /// Pastes `item` in the composer (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.paste(item, window, cx)
+            && let Some(text) = item.text()
+        {
+            self.add_to_draft(&text, window, cx);
+        }
+    }
+
     /// Adds a line to what's in the composer, keeping any draft, with the
     /// cursor at its end.
     pub fn add_to_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -232,24 +245,18 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::PressEnter { shift: false, .. } => self.submit(window, cx),
+            InputEvent::PressEnter {
+                shift: false,
+                secondary,
+            } => self.send_draft(*secondary, window, cx),
             InputEvent::Change => {
+                // There's more to say: it goes when they press Enter again.
+                self.attached.send_when_ready = false;
                 self.update_completion(cx);
-                self.restack_next_frame(window, cx);
             }
             InputEvent::Blur => self.close_completion(cx),
             _ => {}
         }
-    }
-
-    /// The text box lays out its new text in this frame; once it has,
-    /// redraw if the controls should move above or below the text.
-    fn restack_next_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.on_next_frame(window, |this, _, cx| {
-            if this.composer_stacks(cx) != this.stacked {
-                cx.notify();
-            }
-        });
     }
 
     /// The word at the caret, when it asks for completions (nothing is
@@ -269,16 +276,15 @@ impl ThreadView {
             return;
         };
         let rows: Vec<CompletionRow> = match trigger.kind {
-            TriggerKind::Command => completions::matching_commands(
-                &self.thread.read(cx).transcript.commands,
-                &trigger.query,
-            )
-            .into_iter()
-            .map(|command| CompletionRow::Command {
-                name: command.name.clone(),
-                description: command.description.clone(),
-            })
-            .collect(),
+            TriggerKind::Command => {
+                completions::matching_commands(&self.thread.read(cx).commands(cx), &trigger.query)
+                    .into_iter()
+                    .map(|command| CompletionRow::Command {
+                        name: command.name.clone(),
+                        description: command.description.clone(),
+                    })
+                    .collect()
+            }
             TriggerKind::File => {
                 self.list_files(cx);
                 self.files
@@ -393,7 +399,6 @@ impl ThreadView {
             composer.replace(insert, window, cx);
             composer.focus(window, cx);
         });
-        self.restack_next_frame(window, cx);
     }
 
     fn on_completion_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -556,15 +561,34 @@ impl ThreadView {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_draft(false, window, cx);
+    }
+
+    /// Sends what's in the message box: behind the turn under way, or into it
+    /// with `now`. With nothing there, `now` sends what's queued.
+    fn send_draft(&mut self, now: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && self.attached.is_empty() {
+            if now {
+                self.thread
+                    .update(cx, |thread, cx| thread.send_now(None, cx));
+            }
             return;
         }
+        self.attached.now = now;
+        let Some(attachments) = self.take_attached(cx) else {
+            return;
+        };
         self.close_completion(cx);
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
-        self.thread
-            .update(cx, |thread, cx| thread.send_prompt(text, cx));
+        self.thread.update(cx, |thread, cx| {
+            if now {
+                thread.send_into_turn(text, attachments, cx)
+            } else {
+                thread.send_with_attachments(text, attachments, cx)
+            }
+        });
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
@@ -765,7 +789,12 @@ impl ThreadView {
             };
         }
         let body = match item {
-            Item::User { text, origin, .. } => self.render_user(index, text, origin, cx),
+            Item::User {
+                text,
+                origin,
+                attachments,
+                ..
+            } => self.render_user(index, text, origin, &attachments, cx),
             Item::Agent { text, .. } => {
                 let state = self.markdown_state(index, &text, cx);
                 div()
@@ -859,6 +888,7 @@ impl ThreadView {
         index: usize,
         text: String,
         origin: TurnOrigin,
+        attachments: &[Attachment],
         _cx: &mut Context<Self>,
     ) -> AnyElement {
         match origin {
@@ -875,25 +905,31 @@ impl ThreadView {
             TurnOrigin::Remote { device } => Some(format!("From {device}").into()),
             TurnOrigin::User | TurnOrigin::System => None,
         };
-        h_flex()
+        let said = (!text.is_empty()).then(|| {
+            v_flex()
+                .debug_selector(move || format!("message-{index}"))
+                .max_w(px(620.))
+                .gap_1()
+                .px_3p5()
+                .py_2p5()
+                .rounded_xl()
+                .bg(palette::selected())
+                .text_sm()
+                .text_color(palette::text())
+                .when_some(label, |el, label| {
+                    el.child(div().text_xs().text_color(palette::muted()).child(label))
+                })
+                .child(text)
+        });
+        // A column, not a row: a row lets the message be wider than a narrow
+        // thread, which cuts off its start.
+        v_flex()
             .w_full()
-            .justify_end()
+            .items_end()
+            .gap_2()
             .pt_2()
-            .child(
-                v_flex()
-                    .max_w(px(620.))
-                    .gap_1()
-                    .px_3p5()
-                    .py_2p5()
-                    .rounded_xl()
-                    .bg(palette::selected())
-                    .text_sm()
-                    .text_color(palette::text())
-                    .when_some(label, |el, label| {
-                        el.child(div().text_xs().text_color(palette::muted()).child(label))
-                    })
-                    .child(text),
-            )
+            .children(attach::render_sent(index, attachments))
+            .children(said)
             .into_any_element()
     }
 
@@ -1746,47 +1782,20 @@ impl ThreadView {
             .into_any_element()
     }
 
-    /// Whether the composer stacks: the text on top at full width and the
-    /// controls in a row underneath. It stacks once the text wraps beside
-    /// the controls (or has a line break) and stays stacked until the text
-    /// is shorter than when it first wrapped.
-    fn composer_stacks(&mut self, cx: &App) -> bool {
-        let composer = self.composer.read(cx);
-        let text = composer.value();
-        let len = text.len();
-        if text.contains('\n') {
-            return true;
-        }
-        if let Some(from) = self.stacked_from {
-            if len >= from {
-                return true;
-            }
-            self.stacked_from = None;
-            return false;
-        }
-        let rows = composer
-            .line_height()
-            .filter(|height| *height > px(0.))
-            .map(|height| (composer.content_height_f64() / f64::from(f32::from(height))).round())
-            .unwrap_or(1.);
-        if rows > 1. && len > 0 {
-            self.stacked_from = Some(len);
-            return true;
-        }
-        false
-    }
-
+    /// The message box, with what the message goes to underneath: the agent,
+    /// its model and its settings. They're outside the box so that a message
+    /// that grows only makes it taller, and nothing else moves.
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let stacked = self.composer_stacks(cx);
-        self.stacked = stacked;
         let thread = self.thread.read(cx);
         let busy = thread.status.is_busy();
         let draft = thread.is_new();
-        let queued = thread.queued_count();
+        let can_send_now = thread.can_send_now();
         let context = thread.transcript.usage.clone();
         let agent = thread.harness.name.clone();
         let placeholder = if draft {
             format!("What should {agent} do?")
+        } else if can_send_now {
+            "Queue a follow-up, or ⌘⏎ to send it now".to_string()
         } else if busy {
             "Queue a follow-up…".to_string()
         } else {
@@ -1798,35 +1807,15 @@ impl ThreadView {
                 composer.set_placeholder(placeholder, window, cx)
             });
         }
-        let empty = self.composer.read(cx).value().trim().is_empty();
+        let empty = self.composer.read(cx).value().trim().is_empty() && self.attached.is_empty();
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
-        let agent_control = self.render_agent_control(draft, cx);
-
-        let mut controls: Vec<AnyElement> = Vec::new();
-        if queued > 0 {
-            controls.push(
-                div()
-                    .h(px(22.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .bg(palette::running().opacity(0.14))
-                    .text_xs()
-                    .text_color(palette::running())
-                    .child(format!("{queued} queued"))
-                    .into_any_element(),
-            );
-        }
-        controls.extend(self.render_settings_controls(cx));
-        controls.extend(context.and_then(|usage| render_context_ring(&usage)));
-        controls.push(if busy {
+        let attached = self.render_attached(cx);
+        let send = if busy {
             Button::new("stop")
                 .icon(Icon::new(IconName::Square))
                 .primary()
                 .tooltip("Stop (⌘.)")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
-                .into_any_element()
         } else {
             Button::new("send")
                 .icon(Icon::new(IconName::ArrowUp))
@@ -1834,19 +1823,21 @@ impl ThreadView {
                 .disabled(empty)
                 .tooltip("Send (Enter)")
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx)))
-                .into_any_element()
-        });
-        let controls = h_flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap_1()
-            .children(controls);
+        };
         let field = div()
+            .debug_selector(|| "composer-text".into())
+            .flex_1()
             .min_w_0()
             .text_size(px(14.))
-            .child(Textarea::new(&self.composer).appearance(false));
-
+            .child(Textarea::new(&self.composer).appearance(false).on_paste({
+                let view = cx.entity().downgrade();
+                move |item, window, cx| {
+                    view.update(cx, |view, cx| view.paste(item, window, cx))
+                        .unwrap_or_default()
+                }
+            }));
         let frame = div()
+            .debug_selector(|| "composer-box".into())
             .w_full()
             .rounded(px(14.))
             .border_1()
@@ -1855,46 +1846,46 @@ impl ThreadView {
             } else {
                 palette::hairline()
             })
-            .bg(palette::panel_raised());
-        let frame = if stacked {
-            frame
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .pt(px(10.))
-                        .pl(px(12.))
-                        .pr(px(7.))
-                        .pb(px(7.))
-                        .child(field.w_full())
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2()
-                                .child(agent_control)
-                                .child(div().flex_1())
-                                .child(controls),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            frame
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_h(px(48.))
-                        .items_center()
-                        .gap(px(10.))
-                        .pl(px(12.))
-                        .pr(px(7.))
-                        .py(px(7.))
-                        .child(agent_control)
-                        .child(field.flex_1())
-                        .child(controls),
-                )
-                .into_any_element()
-        };
+            .bg(palette::panel_raised())
+            .children(attached)
+            .child(
+                h_flex()
+                    .w_full()
+                    // The buttons stay at the bottom as the text grows.
+                    .items_end()
+                    .gap_2()
+                    // The text box has room of its own: this lines the text
+                    // up with what's attached.
+                    .pl(px(3.))
+                    .pr(px(7.))
+                    .py(px(7.))
+                    .child(field)
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "composer-buttons".into())
+                            .flex_shrink_0()
+                            // As tall as one line of text, to be level with it.
+                            .h(px(ONE_LINE))
+                            .items_center()
+                            .gap_1()
+                            .child(self.render_attach_button(cx))
+                            .child(send),
+                    ),
+            );
+
+        let under = h_flex()
+            .debug_selector(|| "composer-settings".into())
+            .w_full()
+            // The same with and without the settings, which can come later.
+            .h(px(32.))
+            .pl(px(3.))
+            .items_center()
+            .gap_1()
+            .child(self.render_agent_control(draft, cx))
+            .children(self.render_settings_controls(cx))
+            .child(div().flex_1())
+            .children(context.and_then(|usage| render_context_ring(&usage)));
+
         // While the menu is up, it takes the keys that move through and pick
         // from it before the text box sees them.
         div()
@@ -1905,7 +1896,7 @@ impl ThreadView {
             .capture_action(cx.listener(Self::on_completion_enter))
             .capture_action(cx.listener(Self::on_completion_tab))
             .capture_action(cx.listener(Self::on_completion_escape))
-            .child(frame)
+            .child(v_flex().w_full().gap_1().child(frame).child(under))
             .children(self.render_completion(cx))
             .into_any_element()
     }
@@ -2109,10 +2100,11 @@ impl Render for ThreadView {
         let plan = self.render_plan(cx);
         let installing = self.render_installing(cx);
         let sign_in = self.render_sign_in(cx);
+        let queue = self.render_queue(cx);
         let composer = self.render_composer(window, cx);
         let background = cx.theme().colors.background;
 
-        v_flex()
+        let view = v_flex()
             .size_full()
             .bg(background)
             .child(if empty {
@@ -2139,7 +2131,7 @@ impl Render for ThreadView {
                     .w_full()
                     .justify_center()
                     .px_6()
-                    .pb_4()
+                    .pb_2()
                     .pt_2()
                     .child(
                         v_flex()
@@ -2149,9 +2141,11 @@ impl Render for ThreadView {
                             .children(plan)
                             .children(installing)
                             .children(sign_in)
+                            .children(queue)
                             .child(composer),
                     ),
-            )
+            );
+        self.with_file_drop(view, cx)
     }
 }
 
@@ -2680,8 +2674,105 @@ fn render_from_helm(text: String) -> AnyElement {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the GPUI glob import brings its own `test` macro.
+    use super::attach::tests::open;
     use super::{groups_to_open, regrouped_rows};
+    use crate::app_state::AppState;
+    use gpui_kit::{Bounds, Pixels, TestAppContext, VisualTestContext, px, size};
+    use helm_core::SlashCommand;
     use std::collections::HashSet;
+
+    fn bounds(name: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        cx.run_until_parked();
+        cx.debug_bounds(name).expect(name)
+    }
+
+    #[gpui_kit::test]
+    fn a_new_thread_has_a_menu_of_commands(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                let rows = view.completion.as_ref().map(|menu| menu.rows.iter());
+                rows.into_iter()
+                    .flatten()
+                    .map(|row| row.text())
+                    .collect::<Vec<_>>()
+            })
+        };
+        cx.simulate_input("/");
+        assert_eq!(rows(cx), Vec::<String>::new());
+        cx.simulate_keystrokes("backspace");
+
+        let (agent, root) = view.read_with(cx, |view, cx| {
+            let thread = view.thread.read(cx);
+            (thread.harness.id.clone(), thread.root.clone())
+        });
+        let commands = ["compact", "review"].map(|name| SlashCommand {
+            name: name.into(),
+            description: String::new(),
+            input_hint: None,
+        });
+        cx.update(|_, cx| {
+            let state = cx.global_mut::<AppState>();
+            state.note_commands(&agent, &root, &commands);
+        });
+        cx.simulate_input("/");
+        assert_eq!(rows(cx), ["/compact", "/review"]);
+        cx.simulate_input("rev");
+        assert_eq!(rows(cx), ["/review"]);
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).value().as_ref() as &str, "/review ");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_message_stays_inside_a_narrow_thread(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let long = "The price is wrong. ".repeat(20);
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_draft(&long, window, cx);
+            view.submit(window, cx);
+        });
+        for width in [px(1200.), px(560.), px(400.)] {
+            cx.simulate_resize(size(width, px(700.)));
+            let message = bounds("message-0", cx);
+            assert!(message.left() >= px(24.), "{message:?} in {width:?}");
+            assert!(message.right() <= width - px(24.), "{message:?}");
+            assert!(message.size.width <= px(620.), "{message:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn typing_only_makes_the_message_box_taller(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.simulate_resize(size(px(560.), px(700.)));
+        let mut drawn = |text: &str| {
+            view.update_in(cx, |view, window, cx| {
+                view.composer
+                    .update(cx, |composer, cx| composer.set_value(text, window, cx));
+            });
+            let around = ["composer-settings", "composer-buttons"].map(|name| bounds(name, cx));
+            (
+                around,
+                bounds("composer-box", cx),
+                bounds("composer-text", cx),
+            )
+        };
+        let (around, frame, field) = drawn("");
+        assert_eq!(drawn("Look").1, frame, "still one line");
+        assert_eq!(around[1].center().y, field.center().y, "level with it");
+        let wrapped = "Look at the price in the header. ".repeat(6);
+        for text in [wrapped.as_str(), "one\ntwo", "one\ntwo\nthree"] {
+            let now = drawn(text);
+            assert_eq!(now.0, around, "nothing else moves: {text}");
+            assert!(now.1.top() < frame.top(), "it grows: {text}");
+            assert_eq!(now.1.bottom(), frame.bottom());
+            assert_eq!(now.2.left(), field.left());
+            assert_eq!(now.2.size.width, field.size.width, "lines stay as long");
+        }
+        assert_eq!(drawn("Look").1, frame, "and back");
+    }
 
     #[test]
     // Lists of row ranges, which may hold just one.

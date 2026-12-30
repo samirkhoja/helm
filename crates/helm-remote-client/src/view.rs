@@ -4,9 +4,9 @@ use helm_core::swarm::{
     HELM, HUMAN, SwarmKind, SwarmRole, SwarmState, WorkSnapshot, parse_delivery,
 };
 use helm_core::{
-    ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
+    Attachment, ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
     PermissionOutcome, PlanEntry, PlanStatus, StopReason, ThreadStatus, ToolCall, ToolContent,
-    ToolStatus, TurnOrigin, plan_outcome, plan_step,
+    ToolStatus, TurnOrigin, attachment_names, plan_outcome, plan_step,
 };
 use helm_remote::sync::{CUT_MARK, Replica, is_cut, own_input};
 use helm_remote_proto as proto;
@@ -652,12 +652,29 @@ fn incoming(prompt: &str) -> (Option<String>, String) {
     (Some("Swarm".into()), bodies.join("\n\n"))
 }
 
+/// A message with the names of what was attached to it, which stays on the
+/// computer.
+fn with_attachments(text: &str, attachments: &[Attachment]) -> String {
+    match attachment_names(attachments) {
+        Some(names) if text.is_empty() => format!("Attached: {names}"),
+        Some(names) => format!("{text}\n\nAttached: {names}"),
+        None => text.to_string(),
+    }
+}
+
 fn entry(item: &Item) -> EntryBody {
     match item {
-        Item::User { text, origin, .. } => {
+        Item::User {
+            text,
+            origin,
+            attachments,
+            ..
+        } => {
             let (from, text) = match origin {
-                TurnOrigin::User => (None, text.clone()),
-                TurnOrigin::Remote { device } => (Some(device.clone()), text.clone()),
+                TurnOrigin::User => (None, with_attachments(text, attachments)),
+                TurnOrigin::Remote { device } => {
+                    (Some(device.clone()), with_attachments(text, attachments))
+                }
                 TurnOrigin::Messages => incoming(text),
                 TurnOrigin::System => (Some("Helm".into()), text.clone()),
             };
@@ -958,6 +975,36 @@ mod tests {
             priority: "medium".into(),
         }];
         assert_eq!(turn_label(&end, Some(4_200), &plan), "Finished 1 step · 5s");
+    }
+
+    #[test]
+    fn a_message_names_what_was_attached() {
+        let said = |text: &str, names: &[&str]| {
+            let body = entry(&Item::User {
+                turn: 1,
+                text: text.into(),
+                origin: TurnOrigin::User,
+                attachments: names
+                    .iter()
+                    .map(|name| Attachment {
+                        name: name.to_string(),
+                        path: format!("/work/{name}").into(),
+                        size: 1,
+                        image: None,
+                    })
+                    .collect(),
+            });
+            match body {
+                EntryBody::Prompt { text, .. } => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(said("hi", &[]), "hi");
+        assert_eq!(
+            said("Compare", &["a.png", "b.pdf"]),
+            "Compare\n\nAttached: a.png, b.pdf"
+        );
+        assert_eq!(said("", &["a.png"]), "Attached: a.png");
     }
 
     #[test]

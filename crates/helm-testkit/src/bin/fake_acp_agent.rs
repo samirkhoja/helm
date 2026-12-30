@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema as acp;
-use agent_client_protocol::{Agent, Client, Stdio};
+use agent_client_protocol::{Agent, Client, JsonRpcRequest, JsonRpcResponse, Stdio};
 use helm_testkit::mcp::StdioMcpClient;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const SESSION_ID: &str = "fake-session-1";
@@ -23,6 +24,53 @@ fn auth_mode() -> Option<String> {
     std::env::var("FAKE_ACP_AUTH").ok()
 }
 static TOOL_IDS: AtomicU64 = AtomicU64::new(1);
+
+/// `FAKE_ACP_IMAGES=1`: it takes pictures.
+fn takes_images() -> bool {
+    std::env::var("FAKE_ACP_IMAGES").is_ok_and(|value| value == "1")
+}
+
+/// `FAKE_ACP_STEER=1`: it takes messages while it works.
+fn takes_steering() -> bool {
+    std::env::var("FAKE_ACP_STEER").is_ok_and(|value| value == "1")
+}
+
+/// Whether a turn is under way, and what was sent into it since the last step.
+static WORKING: AtomicBool = AtomicBool::new(false);
+static STEERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A message for the turn under way, as the adapters for Claude Code and
+/// Codex take them.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_session/steering", response = SteerResponse)]
+#[serde(rename_all = "camelCase")]
+struct SteerRequest {
+    session_id: String,
+    prompt: Vec<acp::ContentBlock>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+struct SteerResponse {
+    outcome: String,
+}
+
+/// The text of a prompt.
+fn text_of(prompt: &[acp::ContentBlock]) -> String {
+    let texts = prompt.iter().filter_map(|block| match block {
+        acp::ContentBlock::Text(text) => Some(text.text.as_str()),
+        _ => None,
+    });
+    texts.collect::<Vec<_>>().join("\n")
+}
+
+/// Takes in what was sent since the last step, and says so.
+fn take_steered(connection: &ConnectionTo<Client>) -> agent_client_protocol::Result<()> {
+    let steered = std::mem::take(&mut *STEERED.lock().unwrap());
+    for text in steered {
+        say(connection, &format!("\n\nOn it: {text}.\n\n"))?;
+    }
+    Ok(())
+}
 
 /// What the client set the session up with.
 #[derive(Default)]
@@ -133,10 +181,18 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                             acp::AgentCapabilities::new()
                                 .load_session(can_load)
                                 .session_capabilities(sessions)
+                                .prompt_capabilities(
+                                    acp::PromptCapabilities::new().image(takes_images()),
+                                )
                                 .auth(auth),
                         )
                         .auth_methods(auth_methods)
-                        .agent_info(acp::Implementation::new("fake-acp-agent", "0.0.0")),
+                        .agent_info(acp::Implementation::new("fake-acp-agent", "0.0.0"))
+                        .meta(takes_steering().then(|| {
+                            let mut meta = serde_json::Map::new();
+                            meta.insert("steering".into(), json!({ "supported": true }));
+                            meta
+                        })),
                 )
             },
             agent_client_protocol::on_receive_request!(),
@@ -313,21 +369,26 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                         return responder
                             .respond_with_error(agent_client_protocol::Error::auth_required());
                     }
-                    let text = request
+                    let text = text_of(&request.prompt);
+                    let pictures = request
                         .prompt
                         .iter()
-                        .filter_map(|block| match block {
-                            acp::ContentBlock::Text(text) => Some(text.text.clone()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let links: Vec<String> = request
+                        .any(|block| matches!(block, acp::ContentBlock::Image(_)));
+                    if pictures && !takes_images() {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::invalid_params());
+                    }
+                    let files: Vec<String> = request
                         .prompt
                         .iter()
                         .filter_map(|block| match block {
                             acp::ContentBlock::ResourceLink(link) => {
-                                Some(format!("{} <{}>", link.name, link.uri))
+                                Some(format!("Linked {} <{}>", link.name, link.uri))
+                            }
+                            acp::ContentBlock::Image(image) => {
+                                let padding = image.data.matches('=').count();
+                                let bytes = image.data.len() / 4 * 3 - padding;
+                                Some(format!("Saw {}, {bytes} bytes", image.mime_type))
                             }
                             _ => None,
                         })
@@ -335,11 +396,14 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                     let cancelled = cancelled.clone();
                     let connection = cx.clone();
                     cx.spawn(async move {
-                        // Files the prompt links to, before the reply.
-                        for link in &links {
-                            say(&connection, &format!("Linked {link}\n"))?;
+                        // What came with the prompt, before the reply.
+                        for file in &files {
+                            say(&connection, &format!("{file}\n"))?;
                         }
-                        let stop = respond_to_prompt(&connection, &text, &cancelled).await?;
+                        WORKING.store(true, Ordering::SeqCst);
+                        let stop = respond_to_prompt(&connection, &text, &cancelled).await;
+                        WORKING.store(false, Ordering::SeqCst);
+                        let stop = stop?;
                         // Context and token usage, like real agents report them.
                         let used = 18_000 + 700 * text.len() as u64;
                         update(
@@ -354,6 +418,25 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                         ))
                     })
                 }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SteerRequest, responder, _cx| {
+                let text = text_of(&request.prompt);
+                if text.contains(helm_testkit::keywords::REFUSE) {
+                    let error = agent_client_protocol::Error::invalid_request();
+                    return responder.respond_with_error(error);
+                }
+                let outcome = if WORKING.load(Ordering::SeqCst) {
+                    STEERED.lock().unwrap().push(text);
+                    "injected"
+                } else {
+                    "promptRequired"
+                };
+                responder.respond(SteerResponse {
+                    outcome: outcome.into(),
+                })
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -499,6 +582,7 @@ async fn respond_to_prompt(
             if cancelled.load(Ordering::SeqCst) {
                 return Ok(acp::StopReason::Cancelled);
             }
+            take_steered(connection)?;
             say(connection, &format!("tick {index} "))?;
             sleep(50).await;
         }
@@ -889,6 +973,7 @@ async fn follow_a_plan(
         let done = acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Completed);
         let done = acp::ToolCallUpdate::new(id, done);
         update(connection, acp::SessionUpdate::ToolCallUpdate(done))?;
+        take_steered(connection)?;
         plan(index + 1)?;
     }
     say(connection, "The theme is saved now, and the tests pass.")?;
@@ -1263,6 +1348,7 @@ async fn keep_busy(
     cancelled: &AtomicBool,
 ) -> agent_client_protocol::Result<acp::StopReason> {
     for round in 0..60 {
+        take_steered(connection)?;
         if round % 5 == 0 {
             say(
                 connection,

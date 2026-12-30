@@ -177,6 +177,8 @@ pub struct Workspace {
     rail_open: bool,
     /// The rail's width as last dragged; kept between runs.
     rail_width: Pixels,
+    /// The Arch tab fills the window, for as long as it's the one showing.
+    arch_full: bool,
     /// The "Waiting on you" tab, which belongs to no folder: whether it's
     /// open, and whether it's the one showing.
     waiting_tab: bool,
@@ -237,6 +239,7 @@ impl Workspace {
             folders: HashMap::new(),
             rail_open: false,
             rail_width: px(saved_rail_width(cx)),
+            arch_full: false,
             waiting_tab: false,
             waiting_selected: false,
             palette: None,
@@ -1167,6 +1170,8 @@ impl Workspace {
             return;
         };
         self.active = Some(id);
+        // It's the thread they want to see.
+        self.arch_full = false;
         // Views are made on first open; restored transcripts load then too.
         let view = match self.views.get(&id) {
             Some(view) => view.clone(),
@@ -1630,6 +1635,10 @@ impl Workspace {
             match tab.trim() {
                 "files" => self.open_tab(RailTab::Files, cx),
                 "arch" => self.open_tab(RailTab::Arch, cx),
+                "arch-full" => {
+                    self.open_tab(RailTab::Arch, cx);
+                    self.arch_full = true;
+                }
                 "thread" => self.open_tab(RailTab::Thread, cx),
                 "agents" => self.open_tab(RailTab::Agents, cx),
                 "tasks" => self.open_tab(RailTab::Tasks, cx),
@@ -3460,7 +3469,11 @@ impl Workspace {
                     .flat_map(|project| &project.threads)
                     .map(|thread| thread.read(cx).id)
                     .collect();
-                panel.update(cx, |panel, cx| panel.set_threads(threads, cx));
+                let full = self.arch_full;
+                panel.update(cx, |panel, cx| {
+                    panel.set_threads(threads, cx);
+                    panel.set_full(full, cx);
+                });
                 Some(panel.into())
             }
             RailTab::Thread => None,
@@ -3496,14 +3509,42 @@ impl Workspace {
                     if let Some(thread) = thread {
                         this.activate(*thread, window, cx);
                     }
+                    this.arch_full = false;
                     if let Some(view) = this.active.and_then(|id| this.views.get(&id)) {
                         view.update(cx, |view, cx| view.add_to_draft(text, window, cx));
                     }
+                    cx.notify();
                 }
+                ArchEvent::Full(full) => this.set_arch_full(*full, window, cx),
             },
         ));
         self.folder(root, cx).arch = Some(panel.clone());
         panel
+    }
+
+    /// Gives the Arch tab the whole window, or puts it back in the rail.
+    fn set_arch_full(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.arch_full = full;
+        if full {
+            self.open_tab(RailTab::Arch, cx);
+            // The message box is out of sight, so Esc comes here.
+            self.focus_handle.focus(window, cx);
+        } else if let Some(view) = self.active.and_then(|id| self.views.get(&id)) {
+            view.update(cx, |view, cx| view.focus_composer(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Whether the Arch tab has the window to itself. Something else opening
+    /// (a file from the map, say) ends that.
+    fn shows_arch_full(&mut self, cx: &App) -> bool {
+        self.arch_full &= self.rail_open
+            && self.settings.is_none()
+            && matches!(
+                self.rail_selection(cx),
+                Some(RailSelection::Tab(RailTab::Arch))
+            );
+        self.arch_full
     }
 
     /// Starts tracking a project's architecture, and a thread that maps it.
@@ -3669,6 +3710,7 @@ impl Workspace {
                 PaletteAction::ShowChanges => self.open_tab(RailTab::Changes, cx),
                 PaletteAction::ShowFiles => self.open_tab(RailTab::Files, cx),
                 PaletteAction::ShowArch => self.open_tab(RailTab::Arch, cx),
+                PaletteAction::ArchFull => self.set_arch_full(true, window, cx),
                 PaletteAction::StopTurn => {
                     if let Some(thread) = self.active_thread(cx) {
                         thread.update(cx, |thread, cx| thread.cancel(cx));
@@ -3833,6 +3875,15 @@ impl Workspace {
     pub fn dev_set_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.active.and_then(|id| self.views.get(&id)).cloned() {
             view.update(cx, |view, cx| view.dev_set_draft(text, window, cx));
+        }
+    }
+
+    /// Pastes `item` into the active thread's composer (development builds
+    /// only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active.and_then(|id| self.views.get(&id)).cloned() {
+            view.update(cx, |view, cx| view.dev_paste(item, window, cx));
         }
     }
 
@@ -4362,21 +4413,23 @@ impl Focusable for Workspace {
     }
 }
 
-impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_view = self.active.and_then(|id| self.views.get(&id)).cloned();
-        let title_bar = self.render_title_bar(cx);
+impl Workspace {
+    /// The sidebar, the thread and the rail, side by side.
+    fn render_columns(
+        &mut self,
+        panel: Option<AnyView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let sidebar = self.sidebar_open.then(|| self.render_sidebar(cx));
-        let rail = if self.rail_open {
-            let panel = self.rail_panel(window, cx);
+        let rail = self.rail_open.then(|| {
             let width = self.rail_width(window);
-            Some(self.render_rail(panel, width, cx))
-        } else {
-            None
-        };
+            self.render_rail(panel, width, cx)
+        });
         // Big views are kept from frame to frame (cached): the workspace
         // redraws often (a spinner, a thread's status), and they redraw only
         // when they themselves change.
+        let active_view = self.active.and_then(|id| self.views.get(&id)).cloned();
         let center = match (self.settings.clone(), active_view) {
             (Some(settings), _) => div()
                 .flex_1()
@@ -4391,6 +4444,41 @@ impl Render for Workspace {
                 .child(view.cached(filled()))
                 .into_any_element(),
             (None, None) => self.render_welcome(cx),
+        };
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            // Dragging the rail's edge: it ends at the window's right.
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<DraggedRail>, window, cx| {
+                    this.rail_width = event.bounds.right() - event.event.position.x;
+                    this.rail_width = this.rail_width(window);
+                    cx.notify();
+                }),
+            )
+            .children(sidebar)
+            .child(center)
+            .children(rail)
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title_bar = self.render_title_bar(cx);
+        let full = self.shows_arch_full(cx);
+        let panel = self
+            .rail_open
+            .then(|| self.rail_panel(window, cx))
+            .flatten();
+        let body = if full {
+            div()
+                .debug_selector(|| "arch-full".into())
+                .flex_1()
+                .min_h_0()
+                .bg(palette::panel())
+                .children(panel.map(|panel| panel.cached(filled())))
+        } else {
+            self.render_columns(panel, window, cx)
         };
         let background = cx.theme().colors.background;
         let palette_overlay = self.palette.clone().map(|palette| {
@@ -4480,6 +4568,8 @@ impl Render for Workspace {
                     this.close_swarm_sheet(window, cx);
                 } else if this.settings.is_some() {
                     this.close_settings(window, cx);
+                } else if this.arch_full {
+                    this.set_arch_full(false, window, cx);
                 } else {
                     cx.propagate();
                 }
@@ -4494,27 +4584,14 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &NextThread, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                this.arch_full = false;
+                cx.notify();
                 if let Some(view) = this.active.and_then(|id| this.views.get(&id)) {
                     view.update(cx, |view, cx| view.focus_composer(window, cx));
                 }
             }))
             .child(title_bar)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    // Dragging the rail's edge: it ends at the window's right.
-                    .on_drag_move(cx.listener(
-                        |this, event: &DragMoveEvent<DraggedRail>, window, cx| {
-                            this.rail_width = event.bounds.right() - event.event.position.x;
-                            this.rail_width = this.rail_width(window);
-                            cx.notify();
-                        },
-                    ))
-                    .children(sidebar)
-                    .child(center)
-                    .children(rail),
-            )
+            .child(body)
             .on_drop(cx.listener(|this, _: &DraggedRail, _, cx| this.save_rail_width(cx)))
             .children(sheet_overlay)
             .children(login_overlay)

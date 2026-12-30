@@ -40,9 +40,24 @@ message to a restored thread reconnects to the agent's own session when the
 agent supports it (ACP `session/resume` or `session/load`); otherwise Helm
 starts a new session and sends the agent the conversation.
 
+Messages you send while an agent works wait over the message box, where you can
+edit or remove them, and go together when it finishes. **Send now** gives them to
+the agent in the middle of its turn: it reads them at its next step, without
+stopping. ⌘⏎ does that with the message you're typing. Claude Code and Codex take
+messages this way; with an agent that doesn't, there's **Interrupt**, which stops
+the turn and sends them in its place. Stopping the agent keeps what was waiting
+until you send it. An agent's slash command always gets a turn of its own.
+
 Commands an agent shows in a thread have **Run** and **Copy**. **Run** opens
 the rail on a terminal in that thread's folder and runs the command there, as
 it's shown and only when you click.
+
+Attach photos and files to a message with the paperclip, by dropping them on the
+thread, or with ⌘V. A file stays where it is and the agent gets a link to it. An
+image goes to the agent itself, scaled down if it's large and without a photo's
+location, along with a link to your file, which still has it. An agent that
+doesn't take images gets only the link, and the thread says so. Helm keeps its
+copy of an image in its data folder until you delete the thread.
 
 Right-click a thread in the sidebar to **Archive** or **Delete…** it; closing a
 thread (⌘W) archives it too. Archiving stops its agent and moves it to the
@@ -284,7 +299,7 @@ any agent's approvals; a burst becomes one notification), clicking it opens
 the thread, and the Dock icon counts the threads waiting on an approval.
 **Agents and settings → Notifications** turns both off. Notifications need the
 app bundle; run with `cargo run`, only the Dock count shows. Pick the
-agent from the tile in the composer. You can switch agents in the middle of a
+agent from the tile under the composer. You can switch agents in the middle of a
 thread too (when it isn't mid-turn): the new agent gets the conversation with
 your next message, is told the folder already has the earlier agent's changes,
 and carries on. That's every message in full, what commands and connected
@@ -295,8 +310,14 @@ other settings can be chosen before the first message too: Helm remembers what
 each agent offered when it last started a session (the first time, it starts
 the agent once just to ask), and the agent itself starts with your first
 message. The
-composer starts as one line and grows with the text, up to ten lines; once the
-text wraps, the model picker and the agent's settings move underneath it.
+composer starts as one line and grows with the text, up to ten lines. The agent,
+its model and its settings have a row of their own underneath.
+
+Type `/` at the start of a message for the agent's slash commands, and `@` for
+the project's files. The menu lists what the agent offers to apps like Helm;
+some commands only work in the agent's own terminal. An agent lists them once it
+runs, so until then Helm shows what it offered last time, in this folder if it
+ran here before.
 
 The rail on the right (⌥⌘B) is a row of tabs you open with **+** and close
 with ×: **Changes** (the folder's diffs), **Arch** (its
@@ -320,7 +341,8 @@ the agents as they work:
 
 - **A map** of the repository's parts and how they connect. Drag or scroll to
   move, pinch or ⌘-scroll to zoom, click a part for what it does and its files,
-  and double-click it to go inside.
+  and double-click it to go inside. The button at the top right gives the tab the
+  whole window, with the details beside the map or diagram; Esc puts it back.
 - **Flows**, such as "Send a prompt", that light up on the map a step at a time,
   or play by themselves.
 - **Diagrams** to try things in. Flip a switch, pick an option or drag a slider
@@ -382,6 +404,7 @@ can build and test the app you're watching.
 | ⌘N | New thread |
 | ⌘O | Open project |
 | ⌘W | Close (archive) the thread |
+| ⌘⏎ | Send the message into the running turn |
 | ⌘. | Stop the running turn |
 | ⌘⇧[ / ⌘⇧] | Previous / next thread |
 | ⌘B / ⌥⌘B | Toggle sidebar / rail |

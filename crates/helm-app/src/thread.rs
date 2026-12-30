@@ -7,19 +7,21 @@
 //! cannot do that, Helm starts a new session and sends it the conversation
 //! with the next prompt (see handoff.rs).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AsyncApp, Context, EventEmitter, SharedString, Subscription, Task};
 use helm_acp::{
-    AgentCommand, AgentHandle, AgentOutput, AuthChoice, McpServerSpec, PendingPermission,
-    SessionOrigin, SessionSetup,
+    AgentCommand, AgentHandle, AgentOutput, AuthChoice, McpServerSpec, Message, PendingPermission,
+    SessionOrigin, SessionSetup, Steered,
 };
 use helm_core::{
-    Change, ConfigCategory, ConfigOption, Item, NoticeSeverity, PermissionOutcome,
-    PermissionRequest, ProjectId, StopReason, ThreadEvent, ThreadId, ToolKind, Transcript,
-    TurnOrigin,
+    Attachment, Change, ConfigCategory, ConfigOption, Item, NoticeSeverity, PermissionOutcome,
+    PermissionRequest, ProjectId, SlashCommand, StopReason, ThreadEvent, ThreadId, ToolKind,
+    Transcript, TurnOrigin,
 };
 use helm_harness::{Availability, Harness};
 use helm_remote::sync::{Feed, call_digest, slim_call, unique_stamp};
@@ -28,6 +30,7 @@ use helm_sim::xcode;
 use helm_store::{Store, ThreadRecord, now_ms};
 
 use crate::app_state::{self, AppState};
+use crate::attachments;
 use crate::completions;
 use crate::handoff;
 use crate::logging;
@@ -55,6 +58,28 @@ struct Asked {
     at: Instant,
     /// The same moment by the clock, to show elsewhere.
     at_ms: i64,
+}
+
+/// A message on its way to the agent.
+#[derive(Clone)]
+pub struct Prompt {
+    /// Tells it from the others that wait.
+    pub id: u64,
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+    pub origin: TurnOrigin,
+    /// It was sent into the turn under way, and the agent hasn't said yet
+    /// whether it took it.
+    pub sending: bool,
+}
+
+/// The prompts at the front of the queue that the transcript already shows,
+/// and the turn they show as: they went into it when they were sent, while
+/// the agent was still starting.
+#[derive(Clone, Copy)]
+struct Shown {
+    turn: u32,
+    count: usize,
 }
 
 /// Why an agent can't see the thread's history.
@@ -102,8 +127,8 @@ pub struct ThreadModel {
     handoff: Option<Handoff>,
     /// Sign-in methods the agent offered while it waits for one.
     auth_methods: Vec<AuthChoice>,
-    /// A prompt that failed because the agent needed sign-in; resent after.
-    retry_prompt: Option<(String, TurnOrigin)>,
+    /// What failed to be sent because the agent needed sign-in; resent after.
+    retry_prompts: Vec<Prompt>,
     /// Settings chosen while no agent was running, sent once one starts.
     pending_config: Vec<(String, String)>,
     /// Waits for Helm to finish learning the agent's models, when one was
@@ -120,10 +145,15 @@ pub struct ThreadModel {
     permissions: HashMap<u64, Asked>,
     /// The latest events, once a paired phone has followed this thread.
     feed: Option<Feed>,
-    queued: VecDeque<(String, TurnOrigin)>,
-    /// The turn the first queued prompt already shows as: it went into the
-    /// transcript when it was sent, while the agent was still starting.
-    shown: Option<u32>,
+    queued: VecDeque<Prompt>,
+    shown: Option<Shown>,
+    /// What the human queued stays there, as they stopped the agent or it
+    /// failed, until they send something again.
+    held: bool,
+    /// The turn is being stopped to send what's queued.
+    interrupting: bool,
+    /// The running agent takes messages while it works.
+    can_steer: bool,
     next_turn: u32,
     turn_started: Option<Instant>,
     /// The same moment by the clock, to show elsewhere.
@@ -166,7 +196,7 @@ impl ThreadModel {
             loaded: true,
             handoff: None,
             auth_methods: Vec::new(),
-            retry_prompt: None,
+            retry_prompts: Vec::new(),
             pending_config: Vec::new(),
             learning_watch: None,
             installing: None,
@@ -177,6 +207,9 @@ impl ThreadModel {
             feed: None,
             queued: VecDeque::new(),
             shown: None,
+            held: false,
+            interrupting: false,
+            can_steer: false,
             next_turn: 1,
             turn_started: None,
             turn_started_ms: None,
@@ -212,7 +245,7 @@ impl ThreadModel {
             loaded: false,
             handoff: None,
             auth_methods: Vec::new(),
-            retry_prompt: None,
+            retry_prompts: Vec::new(),
             pending_config: Vec::new(),
             learning_watch: None,
             installing: None,
@@ -223,6 +256,9 @@ impl ThreadModel {
             feed: None,
             queued: VecDeque::new(),
             shown: None,
+            held: false,
+            interrupting: false,
+            can_steer: false,
             next_turn: record.next_turn,
             turn_started: None,
             turn_started_ms: None,
@@ -292,9 +328,7 @@ impl ThreadModel {
             return;
         }
         self.auth_methods.clear();
-        if let Some(prompt) = self.retry_prompt.take() {
-            self.queued.push_front(prompt);
-        }
+        self.requeue_unsent();
         self.stop_agent();
         self.status = ThreadStatus::Dormant;
         self.start(cx);
@@ -343,10 +377,27 @@ impl ThreadModel {
         }
     }
 
-    /// Prompts waiting for a turn, not counting one the transcript already
+    /// What waits for a turn, in order, without what the transcript already
     /// shows.
+    pub fn queued(&self) -> impl Iterator<Item = &Prompt> {
+        self.queued.iter().skip(self.shown_count())
+    }
+
     pub fn queued_count(&self) -> usize {
-        self.queued.len() - usize::from(self.shown.is_some())
+        self.queued.len() - self.shown_count()
+    }
+
+    fn shown_count(&self) -> usize {
+        self.shown.map_or(0, |shown| shown.count)
+    }
+
+    /// Whether what's queued waits for the human, not for the agent.
+    pub fn holds_queue(&self) -> bool {
+        self.held
+    }
+
+    pub fn is_interrupting(&self) -> bool {
+        self.interrupting
     }
 
     pub fn turn_elapsed(&self) -> Option<Duration> {
@@ -402,6 +453,24 @@ impl ThreadModel {
         }
     }
 
+    /// The agent's slash commands: what it lists while it runs, or, before
+    /// that, what it offered last time.
+    pub fn commands<'a>(&'a self, cx: &'a App) -> Cow<'a, [SlashCommand]> {
+        let listed = &self.transcript.commands;
+        if self.handle.is_some() && !listed.is_empty() {
+            return Cow::Borrowed(listed);
+        }
+        let state = AppState::global(cx);
+        // Newer than what this thread heard, if anything has run here since.
+        if let Some(commands) = state.commands_in(&self.harness.id, &self.root) {
+            Cow::Borrowed(commands)
+        } else if listed.is_empty() {
+            state.commands_anywhere(&self.harness.id)
+        } else {
+            Cow::Borrowed(listed)
+        }
+    }
+
     /// Whether the agent's settings are still on their way.
     pub fn config_loading(&self, cx: &App) -> bool {
         self.config(cx).is_empty()
@@ -444,7 +513,8 @@ impl ThreadModel {
         self.reset_feed();
         self.queued.clear();
         self.shown = None;
-        self.retry_prompt = None;
+        self.held = false;
+        self.retry_prompts.clear();
         self.status = ThreadStatus::Draft;
         self.learn_settings(cx);
         cx.emit(ThreadModelEvent::Transcript);
@@ -462,14 +532,12 @@ impl ThreadModel {
         self.reset_agent(harness);
         // A message held until the old agent was signed in goes to the new
         // one instead.
-        if let Some(prompt) = self.retry_prompt.take() {
-            self.queued.push_front(prompt);
-        }
+        self.requeue_unsent();
         self.turn_started = None;
         // A reopened thread whose history is still loading has some: a thread
         // is saved from its first message. What the agent is told is written when
         // the next message goes out, by which time the history is in.
-        let has_history = !self.loaded || self.has_history(self.shown);
+        let has_history = !self.loaded || self.has_history(self.shown.map(|shown| shown.turn));
         self.handoff = has_history.then(|| {
             if switched {
                 Handoff::From(previous.clone())
@@ -477,10 +545,16 @@ impl ThreadModel {
                 Handoff::LostSession
             }
         });
-        // The old agent's models and settings don't apply to the new one.
-        let mut events = vec![ThreadEvent::ConfigOptions {
-            options: Vec::new(),
-        }];
+        // The old agent's models, settings and commands don't apply to the
+        // new one.
+        let mut events = vec![
+            ThreadEvent::ConfigOptions {
+                options: Vec::new(),
+            },
+            ThreadEvent::AvailableCommands {
+                commands: Vec::new(),
+            },
+        ];
         if switched {
             events.push(ThreadEvent::Notice {
                 severity: NoticeSeverity::Info,
@@ -513,6 +587,16 @@ impl ThreadModel {
     fn stop_agent(&mut self) {
         self.shutdown();
         self._output_task = None;
+        self.agent_gone();
+    }
+
+    /// Nothing the agent was doing goes on without it.
+    fn agent_gone(&mut self) {
+        self.can_steer = false;
+        self.interrupting = false;
+        for prompt in &mut self.queued {
+            prompt.sending = false;
+        }
     }
 
     /// Stops the agent and forgets everything tied to it, ready for `harness`.
@@ -573,20 +657,71 @@ impl ThreadModel {
 
     /// Sends what the human typed now, or queues it until the agent is ready.
     pub fn send_prompt(&mut self, text: String, cx: &mut Context<Self>) {
-        self.send_with_origin(text, TurnOrigin::User, cx);
+        self.send_with_attachments(text, Vec::new(), cx);
+    }
+
+    /// Sends what the human typed, if anything, with what they attached.
+    pub fn send_with_attachments(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        cx: &mut Context<Self>,
+    ) {
+        self.send(Prompt::new(text, attachments, TurnOrigin::User), cx);
+    }
+
+    /// Sends what the human typed as [`Self::send_with_attachments`] does,
+    /// but into the turn under way if there's one that takes it.
+    pub fn send_into_turn(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = Prompt::new(text, attachments, TurnOrigin::User);
+        let id = prompt.id;
+        self.send(prompt, cx);
+        self.send_now(Some(id), cx);
     }
 
     /// Sends a prompt from the human, the Mailroom or Helm itself.
     pub fn send_with_origin(&mut self, text: String, origin: TurnOrigin, cx: &mut Context<Self>) {
-        let text = text.trim().to_string();
-        if text.is_empty() {
+        self.send(Prompt::new(text, Vec::new(), origin), cx);
+    }
+
+    fn send(&mut self, mut prompt: Prompt, cx: &mut Context<Self>) {
+        prompt.text = prompt.text.trim().to_string();
+        if prompt.text.is_empty() && prompt.attachments.is_empty() {
             return;
         }
-        if self.title.is_none() && origin.is_human() {
-            self.title = Some(summarize_title(&text).into());
+        if self.title.is_none() && prompt.origin.is_human() {
+            // Without a word, it's named after the first file.
+            let about = match prompt.attachments.first() {
+                Some(file) if prompt.text.is_empty() => &file.name,
+                _ => &prompt.text,
+            };
+            self.title = Some(summarize_title(about).into());
         }
         self.persist(cx);
-        self.queued.push_back((text, origin));
+        if prompt.origin.is_human() {
+            self.held = false;
+            self.queued.push_back(prompt);
+        } else {
+            // What the human has held back doesn't hold this up.
+            let ahead = if self.held {
+                let human = |prompt: &Prompt| prompt.origin.is_human();
+                self.queued.iter().position(human)
+            } else {
+                None
+            };
+            self.queued
+                .insert(ahead.unwrap_or(self.queued.len()), prompt);
+        }
+        self.send_queued(cx);
+    }
+
+    /// Gets what's queued on its way, if the agent has nothing else to do.
+    fn send_queued(&mut self, cx: &mut Context<Self>) {
         if !self.loaded {
             // Starts once the saved transcript is in place (see `replay`).
             self.ensure_loaded(cx);
@@ -608,9 +743,11 @@ impl ThreadModel {
         }
     }
 
+    /// Stops the turn under way. What the human queued stays, for them to
+    /// send, change or remove.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         let unsent = self.drop_unsent(StopReason::Cancelled);
-        self.queued.clear();
+        self.halt_queue();
         self.apply(unsent.into_iter().collect(), cx);
         if let Some(handle) = &self.handle
             && self.status.is_busy()
@@ -621,9 +758,129 @@ impl ThreadModel {
         cx.notify();
     }
 
-    /// Shows the prompt that goes next as soon as it's sent, when the agent
-    /// isn't up to take it yet, rather than once the agent has started. Only
-    /// that one: a prompt queued behind a turn shows when that turn ends.
+    /// Keeps what the human queued until they send something again. What a
+    /// swarm or Helm sent goes ahead of it.
+    fn hold_queue(&mut self) {
+        let (human, others) = std::mem::take(&mut self.queued)
+            .into_iter()
+            .partition::<VecDeque<_>, _>(|prompt| prompt.origin.is_human());
+        self.held = !human.is_empty();
+        self.interrupting = false;
+        self.queued = others;
+        self.queued.extend(human);
+    }
+
+    /// The work stops: only what the human queued is kept, for them to
+    /// decide about.
+    fn halt_queue(&mut self) {
+        self.queued.retain(|prompt| prompt.origin.is_human());
+        self.hold_queue();
+    }
+
+    /// Sends what the human held back.
+    pub fn release_queue(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.held) {
+            self.send_queued(cx);
+        }
+    }
+
+    /// Whether the agent can be given a message in the turn under way.
+    pub fn can_send_now(&self) -> bool {
+        self.can_steer && self.can_interrupt()
+    }
+
+    /// Sends queued messages into the turn under way, for the agent to read
+    /// at its next step: the one with this id, or else all, up to one that
+    /// needs a turn of its own. They leave the queue once it has them.
+    pub fn send_now(&mut self, only: Option<u64>, cx: &mut Context<Self>) {
+        let Some(handle) = self.handle.clone().filter(|_| self.can_send_now()) else {
+            return;
+        };
+        let mut ids = Vec::new();
+        let mut messages = Vec::new();
+        for prompt in &mut self.queued {
+            if only.is_none() && !prompt.shares_turn() {
+                break;
+            }
+            let wanted = only.is_none_or(|id| id == prompt.id);
+            if !wanted || prompt.sending || !prompt.shares_turn() {
+                continue;
+            }
+            let (message, _) = prompt.message(&self.root);
+            // With nothing left to send, it says so when the turn ends.
+            if let Some(message) = message {
+                prompt.sending = true;
+                ids.push(prompt.id);
+                messages.push(message);
+            }
+        }
+        if !messages.is_empty() {
+            handle.steer(ids, messages);
+            cx.emit(ThreadModelEvent::Status);
+            cx.notify();
+        }
+    }
+
+    /// Whether there's a turn to stop.
+    pub fn can_interrupt(&self) -> bool {
+        self.handle.is_some()
+            && matches!(
+                self.status,
+                ThreadStatus::Running | ThreadStatus::NeedsApproval
+            )
+    }
+
+    /// Stops the turn under way and sends what's queued in its place.
+    pub fn interrupt(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.handle.as_ref().filter(|_| self.can_interrupt()) else {
+            return;
+        };
+        handle.cancel();
+        self.interrupting = true;
+        self.held = false;
+        cx.emit(ThreadModelEvent::Status);
+        cx.notify();
+    }
+
+    /// Takes a message out of the queue, to change or drop it. `None` when
+    /// it's on its way to the agent, or has gone.
+    pub fn take_queued(&mut self, id: u64, cx: &mut Context<Self>) -> Option<Prompt> {
+        let at = self.queued.iter().position(|prompt| prompt.id == id)?;
+        if at < self.shown_count() || self.queued[at].sending {
+            return None;
+        }
+        let taken = self.queued.remove(at);
+        self.held &= !self.queued.is_empty();
+        cx.emit(ThreadModelEvent::Status);
+        cx.notify();
+        taken
+    }
+
+    /// Puts what failed to be sent back at the front of the queue.
+    fn requeue_unsent(&mut self) {
+        for prompt in std::mem::take(&mut self.retry_prompts).into_iter().rev() {
+            self.queued.push_front(prompt);
+        }
+    }
+
+    /// How many of the queued prompts go next, in one turn: the first, and
+    /// those right behind it that can share its turn.
+    fn next_count(&self) -> usize {
+        match self.queued.front() {
+            None => 0,
+            Some(first) if self.held && first.origin.is_human() => 0,
+            Some(first) if !first.shares_turn() => 1,
+            Some(_) => self
+                .queued
+                .iter()
+                .take_while(|prompt| prompt.shares_turn())
+                .count(),
+        }
+    }
+
+    /// Shows what goes next as soon as it's sent, when the agent isn't up to
+    /// take it yet, rather than once the agent has started. A prompt queued
+    /// behind a turn shows when that turn ends.
     fn show_next_prompt(&mut self, cx: &mut Context<Self>) {
         let starting = matches!(
             self.status,
@@ -633,28 +890,24 @@ impl ThreadModel {
                 | ThreadStatus::Failed
                 | ThreadStatus::Starting
         );
-        if !starting
-            || self.shown.is_some()
-            || self.retry_prompt.is_some()
-            || self.queued.len() != 1
-        {
+        let count = self.next_count();
+        if !starting || self.shown.is_some() || !self.retry_prompts.is_empty() || count == 0 {
             return;
         }
-        let Some((text, origin)) = self.queued.front().cloned() else {
-            return;
-        };
         let turn = self.next_turn;
         self.next_turn += 1;
-        self.shown = Some(turn);
-        self.apply(vec![ThreadEvent::UserPrompt { turn, text, origin }], cx);
+        self.shown = Some(Shown { turn, count });
+        let next = self.queued.iter().take(count);
+        let events = next.map(|prompt| prompt.shown(turn)).collect();
+        self.apply(events, cx);
     }
 
-    /// The prompt the transcript shows won't go to the agent after all (it
-    /// was stopped, or failed to start): it leaves the queue, and its turn
-    /// ends for `stop_reason`.
+    /// What the transcript shows won't go to the agent after all (it was
+    /// stopped, or failed to start): it leaves the queue, and its turn ends
+    /// for `stop_reason`.
     fn drop_unsent(&mut self, stop_reason: StopReason) -> Option<ThreadEvent> {
-        let turn = self.shown.take()?;
-        self.queued.pop_front();
+        let Shown { turn, count } = self.shown.take()?;
+        self.queued.drain(..count);
         Some(ThreadEvent::TurnEnded {
             turn,
             stop_reason,
@@ -914,7 +1167,7 @@ impl ThreadModel {
     /// Stops the agent for good (a finished or stopped swarm worker).
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         let unsent = self.drop_unsent(StopReason::Cancelled);
-        self.queued.clear();
+        self.halt_queue();
         self.apply(unsent.into_iter().collect(), cx);
         self.stop_agent();
         self.turn_started = None;
@@ -1113,16 +1366,19 @@ impl ThreadModel {
                 }
                 AgentOutput::SignedIn => {
                     self.auth_methods.clear();
-                    if let Some(prompt) = self.retry_prompt.take() {
-                        self.queued.push_front(prompt);
-                    }
+                    self.requeue_unsent();
                     self.status = ThreadStatus::Idle;
+                }
+                AgentOutput::Steered { ids, outcome } => {
+                    events.extend(self.steered(&ids, outcome));
                 }
                 AgentOutput::Ready(ready) => {
                     self.auth_methods.clear();
                     self.agent_name = ready.agent.name.clone();
+                    self.can_steer = ready.agent.can_steer;
                     let state = cx.global_mut::<AppState>();
                     state.note_sign_out(&self.harness.id, ready.agent.can_sign_out);
+                    state.note_images(&self.harness.id, ready.agent.takes_images);
                     // An agent updated since Helm learned its models (while
                     // Helm ran) is learned again: its options may have changed.
                     let updated =
@@ -1168,6 +1424,13 @@ impl ThreadModel {
                                 state.note_context_window(&self.harness.id, usage.context_size);
                             }
                         }
+                    }
+                    // A swarm's worktrees come and go.
+                    if self.membership.is_none()
+                        && let Some(commands) = helm_acp::offered_commands(&batch)
+                    {
+                        let state = cx.global_mut::<AppState>();
+                        state.note_commands(&self.harness.id, &self.root, commands);
                     }
                     events.extend(batch)
                 }
@@ -1285,6 +1548,8 @@ impl ThreadModel {
         // The agent stopped before it took the prompt that already shows.
         if matches!(self.status, ThreadStatus::Failed | ThreadStatus::Exited) {
             events.extend(self.drop_unsent(StopReason::Error));
+            self.agent_gone();
+            self.hold_queue();
         }
         self.apply(events, cx);
 
@@ -1296,6 +1561,7 @@ impl ThreadModel {
                 && !recorded
                 && (self.arch_reminder || self.transcript.last_turn_edited_files());
             self.turn_started = None;
+            self.interrupting = false;
             self.permissions.clear();
             self.status = ThreadStatus::Idle;
             self.unread = true;
@@ -1304,10 +1570,13 @@ impl ThreadModel {
         if let Some(turn) = signed_out_turn {
             // Wait for the user to sign in; the agent says how it can.
             self.status = ThreadStatus::NeedsSignIn;
-            self.retry_prompt = self
+            self.retry_prompts = self
                 .transcript
-                .prompt(turn)
-                .map(|(text, origin)| (text.to_string(), origin));
+                .prompts(turn)
+                .map(|(text, origin, attachments)| {
+                    Prompt::new(text.to_string(), attachments.to_vec(), origin.clone())
+                })
+                .collect();
         }
         if self.status == ThreadStatus::Idle {
             self.dispatch_next(cx);
@@ -1330,6 +1599,49 @@ impl ThreadModel {
             cx.emit(ThreadModelEvent::Attention(moment));
         }
         cx.notify();
+    }
+
+    /// The agent said how messages sent into its turn went. Those it has
+    /// show in the transcript from here on; the rest go on waiting.
+    fn steered(&mut self, ids: &[u64], outcome: Steered) -> Vec<ThreadEvent> {
+        let turn = self.transcript.open_turn();
+        if let (Steered::Joined, Some(turn)) = (&outcome, turn) {
+            let (joined, waiting) = std::mem::take(&mut self.queued)
+                .into_iter()
+                .partition::<VecDeque<_>, _>(|prompt| ids.contains(&prompt.id));
+            self.queued = waiting;
+            self.held &= !self.queued.is_empty();
+            let mut events = Vec::new();
+            for prompt in joined {
+                events.push(prompt.shown(turn));
+                let (_, missing) = prompt.message(&self.root);
+                events.extend(missing.into_iter().map(went_without));
+            }
+            return events;
+        }
+        for prompt in &mut self.queued {
+            if ids.contains(&prompt.id) {
+                prompt.sending = false;
+            }
+        }
+        match outcome {
+            // It's no news that a turn being stopped takes nothing more.
+            Steered::Refused(why) if !self.held && !self.interrupting => {
+                let why = match why.trim() {
+                    "" => String::new(),
+                    why => format!(" ({why})"),
+                };
+                vec![ThreadEvent::Notice {
+                    severity: NoticeSeverity::Warning,
+                    text: format!(
+                        "{} didn't take your message while it works{why}. It goes when the turn \
+                         ends.",
+                        self.harness.name
+                    ),
+                }]
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The option Helm picks for a request it allows without asking: what the
@@ -1389,23 +1701,72 @@ impl ThreadModel {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        let Some((text, origin)) = self.queued.pop_front() else {
+        let count = self.next_count();
+        if count == 0 {
             return;
-        };
-        // It may already show, if it was sent while the agent started.
+        }
+        let prompts: Vec<Prompt> = self.queued.drain(..count).collect();
+        // They may already show, if they were sent while the agent started.
         let shown = self.shown.take();
-        let turn = shown.unwrap_or_else(|| {
-            self.next_turn += 1;
-            self.next_turn - 1
-        });
+        let turn = shown.map_or(self.next_turn, |shown| shown.turn);
+        self.next_turn = self.next_turn.max(turn + 1);
+        let shown = shown.map_or(0, |shown| shown.count);
+        let mut events: Vec<ThreadEvent> = prompts
+            .iter()
+            .skip(shown)
+            .map(|prompt| prompt.shown(turn))
+            .collect();
+        // What's attached may have gone while the message waited.
+        let mut messages = Vec::new();
+        let mut nothing_left = Vec::new();
+        let mut notes = Vec::new();
+        for prompt in &prompts {
+            match prompt.message(&self.root) {
+                (Some(message), missing) => {
+                    messages.push(message);
+                    notes.extend(missing.into_iter().map(went_without));
+                }
+                (None, missing) => {
+                    nothing_left.push(format!("{} Nothing was left to send.", missing.join(" ")))
+                }
+            }
+        }
+        if messages.is_empty() {
+            events.push(ThreadEvent::TurnEnded {
+                turn,
+                stop_reason: StopReason::Error,
+                error: Some(nothing_left.join(" ")),
+            });
+            self.apply(events, cx);
+            self.save(cx);
+            self.dispatch_next(cx);
+            return;
+        }
+        notes.extend(nothing_left.into_iter().map(warning));
+        let files = messages.iter().flat_map(|message| &message.files);
+        let images = files.filter(|file| file.image.is_some()).count();
+        if images > 0 && AppState::global(cx).takes_images(&self.harness.id) == Some(false) {
+            notes.push(warning(format!(
+                "{} doesn't take images. It got a link to {} instead, to open if it can.",
+                self.harness.name,
+                if images == 1 {
+                    "the image"
+                } else {
+                    "each image"
+                },
+            )));
+        }
+        events.extend(notes);
+
         // An agent's own command has to come first in the prompt, so what Helm
         // has to say waits for the next one.
-        let command = text.starts_with('/');
+        let command = messages[0].text.starts_with('/');
         // The transcript shows the prompt; the agent may also get context.
         let handoff = (!command)
             .then(|| self.handoff.take())
             .flatten()
             .filter(|_| self.has_history(Some(turn)));
+        let text = std::mem::take(&mut messages[0].text);
         let mut for_agent = match handoff {
             Some(handoff) => {
                 let from = match &handoff {
@@ -1417,8 +1778,9 @@ impl ThreadModel {
                 let context = handoff::context(&self.transcript, from, turn, budget);
                 format!("{context}{text}")
             }
-            None => text.clone(),
+            None => text,
         };
+        self.apply(events, cx);
         if !command
             && std::mem::take(&mut self.preamble_due)
             && let Some(preamble) = &self.preamble
@@ -1431,17 +1793,8 @@ impl ThreadModel {
                 helm_core::arch::REMINDER
             );
         }
-        // Files the human mentioned go along as links; the transcript keeps
-        // the text as typed.
-        let files = if origin.is_human() {
-            completions::mentioned_files(&self.root, &text)
-        } else {
-            Vec::new()
-        };
-        if shown.is_none() {
-            self.apply(vec![ThreadEvent::UserPrompt { turn, text, origin }], cx);
-        }
-        if handle.prompt_with_files(turn, for_agent, files) {
+        messages[0].text = for_agent;
+        if handle.prompt_with_messages(turn, messages) {
             self.turn_started = Some(Instant::now());
             self.turn_started_ms = Some(now_ms());
             self.set_status(ThreadStatus::Running, cx);
@@ -1464,7 +1817,7 @@ impl ThreadModel {
             text: message.clone(),
         }];
         events.extend(self.drop_unsent(StopReason::Error));
-        self.queued.clear();
+        self.halt_queue();
         self.apply(events, cx);
         self.set_status(ThreadStatus::Failed, cx);
         cx.emit(ThreadModelEvent::Attention(Moment::Failed(message)));
@@ -1589,6 +1942,15 @@ impl ThreadModel {
         }
     }
 
+    /// Has `handle`'s agent work on a first message.
+    #[cfg(test)]
+    pub fn work_for_tests(&mut self, handle: AgentHandle, steers: bool, cx: &mut Context<Self>) {
+        self.handle = Some(handle);
+        self.can_steer = steers;
+        self.status = ThreadStatus::Idle;
+        self.send_prompt("fix it".into(), cx);
+    }
+
     fn set_status(&mut self, status: ThreadStatus, cx: &mut Context<Self>) {
         if self.status != status {
             self.status = status;
@@ -1601,6 +1963,68 @@ impl ThreadModel {
 impl Drop for ThreadModel {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn warning(text: String) -> ThreadEvent {
+    ThreadEvent::Notice {
+        severity: NoticeSeverity::Warning,
+        text,
+    }
+}
+
+/// Says that something attached to a message was left out, and `why`.
+fn went_without(why: String) -> ThreadEvent {
+    warning(format!("{why} The message went without it."))
+}
+
+impl Prompt {
+    fn new(text: String, attachments: Vec<Attachment>, origin: TurnOrigin) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            text,
+            attachments,
+            origin,
+            sending: false,
+        }
+    }
+
+    /// Whether it can go in a turn with other messages: what the human typed
+    /// can. An agent's own command has to come first in a prompt, and what a
+    /// swarm or Helm sends has a turn to itself.
+    pub fn shares_turn(&self) -> bool {
+        self.origin.is_human() && !self.text.starts_with('/')
+    }
+
+    /// What the agent gets, and what's missing of what was attached. No
+    /// message if nothing is left of it.
+    fn message(&self, root: &Path) -> (Option<Message>, Vec<String>) {
+        let (mut files, missing) = attachments::links(&self.attachments);
+        if self.text.is_empty() && files.is_empty() {
+            return (None, missing);
+        }
+        // Files the human mentioned go along as links too; the transcript
+        // keeps the text as typed.
+        if self.origin.is_human() {
+            for file in completions::mentioned_files(root, &self.text) {
+                if !files.iter().any(|attached| attached.path == file.path) {
+                    files.push(file);
+                }
+            }
+        }
+        let text = self.text.clone();
+        (Some(Message { text, files }), missing)
+    }
+
+    /// How the transcript shows it: as sent, whatever else the agent gets.
+    fn shown(&self, turn: u32) -> ThreadEvent {
+        ThreadEvent::UserPrompt {
+            turn,
+            text: self.text.clone(),
+            origin: self.origin.clone(),
+            attachments: self.attachments.clone(),
+        }
     }
 }
 
@@ -1754,8 +2178,18 @@ fn summarize_title(prompt: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{name_request, resolve_existing};
-    use helm_core::{PermissionRequest, ThreadEvent, ToolCallPatch, ToolKind, Transcript};
+    use async_channel::Receiver;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use helm_acp::{AgentCommand, AgentHandle, AgentOutput, FileLink, Message, Steered};
+    use helm_core::{
+        Attachment, Item, PermissionRequest, ProjectId, SlashCommand, StopReason, ThreadEvent,
+        ToolCallPatch, ToolKind, Transcript, TurnOrigin,
+    };
+    use helm_harness::Harness;
+
+    use super::{ThreadModel, ThreadStatus, name_request, resolve_existing};
+    use crate::app_state::AppState;
+    use crate::attachments;
 
     #[test]
     fn a_request_without_a_title_is_named_after_its_call() {
@@ -1782,6 +2216,524 @@ mod tests {
         assert_eq!(named("Run it?", "a"), "Run it?");
         assert_eq!(named("", "b"), "Permission requested");
         assert_eq!(named(" ", "gone"), "Permission requested");
+    }
+
+    /// A saved thread with an agent that's ready, and what's sent to it.
+    fn ready(cx: &mut TestAppContext) -> (Entity<ThreadModel>, Receiver<AgentCommand>) {
+        cx.update(crate::app_state::init_for_tests);
+        let root = std::env::temp_dir();
+        let harness = Harness::unknown("Fake");
+        let thread = cx.new(|_| ThreadModel::new(ProjectId::new(), "demo".into(), root, harness));
+        let sent = connect(&thread, cx);
+        (thread, sent)
+    }
+
+    /// As when the thread's agent has started.
+    fn connect(thread: &Entity<ThreadModel>, cx: &mut TestAppContext) -> Receiver<AgentCommand> {
+        let (handle, sent) = AgentHandle::channel(0);
+        thread.update(cx, |thread, cx| {
+            thread.handle = Some(handle);
+            thread.status = ThreadStatus::Idle;
+            thread.dispatch_next(cx);
+        });
+        sent
+    }
+
+    fn end_turn(thread: &Entity<ThreadModel>, cx: &mut TestAppContext) {
+        thread.update(cx, |thread, cx| {
+            let turn = thread.transcript.open_turn().expect("a turn under way");
+            thread.apply(
+                vec![ThreadEvent::TurnEnded {
+                    turn,
+                    stop_reason: StopReason::EndTurn,
+                    error: None,
+                }],
+                cx,
+            );
+            thread.status = ThreadStatus::Idle;
+            thread.dispatch_next(cx);
+        });
+    }
+
+    fn send(
+        thread: &Entity<ThreadModel>,
+        text: &str,
+        files: &[&Attachment],
+        cx: &mut TestAppContext,
+    ) {
+        let files = files.iter().map(|file| (*file).clone()).collect();
+        thread.update(cx, |thread, cx| {
+            thread.send_with_attachments(text.into(), files, cx)
+        });
+    }
+
+    /// The next prompt the agent got: its text, and the files with it.
+    fn got(sent: &Receiver<AgentCommand>) -> (String, Vec<FileLink>) {
+        match sent.try_recv() {
+            Ok(AgentCommand::Prompt { mut messages, .. }) if messages.len() == 1 => {
+                let Message { text, files } = messages.remove(0);
+                (text, files)
+            }
+            other => panic!("expected a prompt with one message: {other:?}"),
+        }
+    }
+
+    /// The texts of the next prompt's messages, or of those sent into a turn.
+    fn texts(sent: &Receiver<AgentCommand>) -> Vec<String> {
+        match sent.try_recv() {
+            Ok(AgentCommand::Prompt { messages, .. } | AgentCommand::Steer { messages, .. }) => {
+                messages.into_iter().map(|message| message.text).collect()
+            }
+            other => panic!("expected messages: {other:?}"),
+        }
+    }
+
+    fn notes(thread: &Entity<ThreadModel>, cx: &mut TestAppContext) -> Vec<String> {
+        thread.read_with(cx, |thread, _| {
+            let items = thread.transcript.items().iter();
+            items
+                .filter_map(|item| match item {
+                    Item::Notice { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// A text file and a picture, attached.
+    fn files(place: &std::path::Path) -> (Attachment, Attachment) {
+        let (notes, shot) = (place.join("notes.md"), place.join("shot.png"));
+        std::fs::write(&notes, "x").unwrap();
+        image::DynamicImage::new_rgb8(6, 4).save(&shot).unwrap();
+        let attach = |path| attachments::from_file(path, &place.join("copies")).unwrap();
+        (attach(&notes), attach(&shot))
+    }
+
+    #[gpui_kit::test]
+    fn queued_messages_keep_what_is_attached(cx: &mut TestAppContext) {
+        let place = tempfile::tempdir().unwrap();
+        let (notes, shot) = files(place.path());
+        let (thread, sent) = ready(cx);
+        send(&thread, "one", &[], cx);
+        send(&thread, "two", &[&notes], cx);
+        send(&thread, "", &[&shot, &notes], cx);
+        assert_eq!(got(&sent), ("one".into(), vec![]));
+        assert!(sent.is_empty(), "the others wait");
+        thread.read_with(cx, |thread, _| assert_eq!(thread.queued_count(), 2));
+
+        end_turn(&thread, cx);
+        let Ok(AgentCommand::Prompt { messages, .. }) = sent.try_recv() else {
+            panic!("they go once the turn ends");
+        };
+        assert_eq!(messages.len(), 2, "together");
+        assert_eq!(messages[0].text, "two");
+        assert_eq!(messages[0].files[0].path, notes.path);
+        assert_eq!(messages[1].text, "");
+        assert_eq!(messages[1].files.len(), 2);
+        let copy = &shot.image.as_ref().unwrap().path;
+        assert_eq!(&messages[1].files[0].image.as_ref().unwrap().path, copy);
+        thread.read_with(cx, |thread, _| {
+            let shown: Vec<_> = thread.transcript.prompts(2).collect();
+            assert_eq!(shown.len(), 2, "each shows as it was sent");
+            assert_eq!(shown[1].2, [shot, notes]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_without_images_is_said_to_get_links(cx: &mut TestAppContext) {
+        let place = tempfile::tempdir().unwrap();
+        let (text, shot) = files(place.path());
+        let (thread, sent) = ready(cx);
+        let takes = |takes, cx: &mut TestAppContext| {
+            cx.update(|cx| cx.global_mut::<AppState>().note_images("Fake", takes));
+        };
+        takes(true, cx);
+        send(&thread, "one", &[&shot], cx);
+        assert_eq!(notes(&thread, cx), Vec::<String>::new());
+        end_turn(&thread, cx);
+
+        takes(false, cx);
+        send(&thread, "two", &[&text], cx);
+        assert_eq!(notes(&thread, cx), Vec::<String>::new(), "no picture in it");
+        end_turn(&thread, cx);
+        send(&thread, "three", &[&shot], cx);
+        let said = notes(&thread, cx);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("doesn't take images"), "{said:?}");
+        // It's helm-acp that leaves the picture out.
+        assert_eq!([got(&sent), got(&sent), got(&sent)][2].1[0].path, shot.path);
+    }
+
+    #[gpui_kit::test]
+    fn files_gone_while_a_message_waited_are_not_sent_silently(cx: &mut TestAppContext) {
+        let place = tempfile::tempdir().unwrap();
+        let (text, _) = files(place.path());
+        let (thread, sent) = ready(cx);
+        send(&thread, "one", &[], cx);
+        send(&thread, "two", &[&text], cx);
+        send(&thread, "/three", &[], cx);
+        send(&thread, "", &[&text], cx);
+        std::fs::remove_file(&text.path).unwrap();
+        got(&sent);
+
+        end_turn(&thread, cx);
+        assert_eq!(got(&sent), ("two".into(), vec![]));
+        assert_eq!(
+            notes(&thread, cx),
+            ["“notes.md” isn't there anymore. The message went without it."]
+        );
+        end_turn(&thread, cx);
+        got(&sent);
+        // Nothing is left of the last: it says so, and takes no turn.
+        end_turn(&thread, cx);
+        assert!(sent.is_empty());
+        thread.read_with(cx, |thread, _| {
+            let ended = thread.transcript.items().iter().any(|item| {
+                matches!(item, Item::TurnEnd { turn: 4, error: Some(error), .. }
+                    if error == "“notes.md” isn't there anymore. Nothing was left to send.")
+            });
+            assert!(ended, "{:?}", thread.transcript.items());
+        });
+
+        // Among others, only it stays behind.
+        send(&thread, "five", &[], cx);
+        got(&sent);
+        send(&thread, "six", &[], cx);
+        let gone = Attachment {
+            path: place.path().join("gone.md"),
+            ..text
+        };
+        send(&thread, "", &[&gone], cx);
+        end_turn(&thread, cx);
+        assert_eq!(texts(&sent), ["six"]);
+        assert!(
+            notes(&thread, cx)
+                .last()
+                .unwrap()
+                .ends_with("left to send.")
+        );
+    }
+
+    /// Has the agent take messages while it works.
+    fn steerable(thread: &Entity<ThreadModel>, cx: &mut TestAppContext) {
+        thread.update(cx, |thread, _| thread.can_steer = true);
+    }
+
+    fn output(thread: &Entity<ThreadModel>, output: AgentOutput, cx: &mut TestAppContext) {
+        thread.update(cx, |thread, cx| {
+            thread.handle_outputs(vec![output], false, cx)
+        });
+    }
+
+    /// The agent says its turn ended.
+    fn ended(stop_reason: StopReason, turn: u32) -> AgentOutput {
+        AgentOutput::Events(vec![ThreadEvent::TurnEnded {
+            turn,
+            stop_reason,
+            error: None,
+        }])
+    }
+
+    fn waiting(thread: &Entity<ThreadModel>, cx: &mut TestAppContext) -> Vec<String> {
+        thread.read_with(cx, |thread, _| {
+            thread.queued().map(|prompt| prompt.text.clone()).collect()
+        })
+    }
+
+    fn said(thread: &Entity<ThreadModel>, turn: u32, cx: &mut TestAppContext) -> Vec<String> {
+        thread.read_with(cx, |thread, _| {
+            let prompts = thread.transcript.prompts(turn);
+            prompts.map(|(text, _, _)| text.to_string()).collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn queued_messages_go_together_but_a_command_goes_alone(cx: &mut TestAppContext) {
+        let (thread, sent) = ready(cx);
+        for text in ["one", "two", "three", "/compact", "four", "five"] {
+            send(&thread, text, &[], cx);
+        }
+        assert_eq!(texts(&sent), ["one"]);
+        for (turn, next) in [
+            (2, vec!["two", "three"]),
+            (3, vec!["/compact"]),
+            (4, vec!["four", "five"]),
+        ] {
+            end_turn(&thread, cx);
+            assert_eq!(texts(&sent), next);
+            assert_eq!(said(&thread, turn, cx), next);
+        }
+        end_turn(&thread, cx);
+        assert!(sent.is_empty());
+
+        // What a swarm sends has a turn to itself.
+        send(&thread, "six", &[], cx);
+        got(&sent);
+        send(&thread, "seven", &[], cx);
+        thread.update(cx, |thread, cx| {
+            thread.send_with_origin("from bo".into(), TurnOrigin::Messages, cx)
+        });
+        send(&thread, "eight", &[], cx);
+        for next in ["seven", "from bo", "eight"] {
+            end_turn(&thread, cx);
+            assert_eq!(texts(&sent), [next]);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_message_can_go_into_the_turn_under_way(cx: &mut TestAppContext) {
+        let (thread, sent) = ready(cx);
+        send(&thread, "one", &[], cx);
+        texts(&sent);
+        for text in ["two", "three", "/compact", "four"] {
+            send(&thread, text, &[], cx);
+        }
+        let ids: Vec<u64> =
+            thread.read_with(cx, |thread, _| thread.queued().map(|p| p.id).collect());
+        // Not to an agent that wouldn't take it.
+        thread.update(cx, |thread, cx| thread.send_now(None, cx));
+        assert!(sent.is_empty());
+        steerable(&thread, cx);
+
+        // All that can, in order: a command needs a turn of its own, and
+        // what's behind it stays there.
+        thread.update(cx, |thread, cx| thread.send_now(None, cx));
+        assert_eq!(texts(&sent), ["two", "three"]);
+        thread.update(cx, |thread, cx| {
+            thread.send_now(None, cx);
+            thread.send_now(Some(ids[2]), cx);
+            assert!(thread.take_queued(ids[0], cx).is_none(), "it's on its way");
+        });
+        assert!(sent.is_empty(), "and only once");
+        assert_eq!(waiting(&thread, cx).len(), 4, "until the agent has them");
+        let steered = |ids: &[u64], outcome| AgentOutput::Steered {
+            ids: ids.to_vec(),
+            outcome,
+        };
+        output(&thread, steered(&ids[..2], Steered::Joined), cx);
+        assert_eq!(waiting(&thread, cx), ["/compact", "four"]);
+        assert_eq!(said(&thread, 1, cx), ["one", "two", "three"]);
+
+        // One of them alone. It isn't lost when the agent won't have it.
+        thread.update(cx, |thread, cx| thread.send_now(Some(ids[3]), cx));
+        assert_eq!(texts(&sent), ["four"]);
+        let refused = Steered::Refused("no images".into());
+        output(&thread, steered(&ids[3..], refused), cx);
+        assert_eq!(waiting(&thread, cx), ["/compact", "four"]);
+        assert!(notes(&thread, cx)[0].contains("(no images)"));
+
+        // Nor when the turn ends first: it goes with the next.
+        thread.update(cx, |thread, cx| thread.send_now(Some(ids[3]), cx));
+        texts(&sent);
+        output(&thread, steered(&ids[3..], Steered::NoTurn), cx);
+        output(&thread, ended(StopReason::EndTurn, 1), cx);
+        assert_eq!(texts(&sent), ["/compact"]);
+        output(&thread, ended(StopReason::EndTurn, 2), cx);
+        assert_eq!(texts(&sent), ["four"]);
+        assert_eq!(notes(&thread, cx).len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn interrupting_sends_what_waits_and_stopping_keeps_it(cx: &mut TestAppContext) {
+        let (thread, sent) = ready(cx);
+        let cancelled = |sent: &Receiver<AgentCommand>| {
+            assert!(matches!(sent.try_recv(), Ok(AgentCommand::Cancel)));
+        };
+        send(&thread, "one", &[], cx);
+        texts(&sent);
+        send(&thread, "two", &[], cx);
+        send(&thread, "three", &[], cx);
+        thread.update(cx, |thread, cx| thread.interrupt(cx));
+        cancelled(&sent);
+        assert!(sent.is_empty(), "once the turn has stopped");
+        thread.read_with(cx, |thread, _| assert!(thread.is_interrupting()));
+        output(&thread, ended(StopReason::Cancelled, 1), cx);
+        assert_eq!(texts(&sent), ["two", "three"]);
+        thread.read_with(cx, |thread, _| assert!(!thread.is_interrupting()));
+
+        // Stop means stop: nothing goes until the human says so.
+        send(&thread, "four", &[], cx);
+        send(&thread, "five", &[], cx);
+        thread.update(cx, |thread, cx| {
+            thread.send_with_origin("from bo".into(), TurnOrigin::Messages, cx);
+            thread.cancel(cx);
+        });
+        cancelled(&sent);
+        output(&thread, ended(StopReason::Cancelled, 2), cx);
+        assert!(sent.is_empty());
+        assert_eq!(waiting(&thread, cx), ["four", "five"]);
+        thread.read_with(cx, |thread, _| assert!(thread.holds_queue()));
+
+        // A swarm can still reach the agent meanwhile.
+        thread.update(cx, |thread, cx| {
+            thread.send_with_origin("from cy".into(), TurnOrigin::Messages, cx)
+        });
+        assert_eq!(texts(&sent), ["from cy"]);
+        output(&thread, ended(StopReason::EndTurn, 3), cx);
+        assert!(sent.is_empty());
+
+        // One is taken back; the other goes with what's typed next.
+        thread.update(cx, |thread, cx| {
+            let id = thread.queued().next().unwrap().id;
+            assert_eq!(thread.take_queued(id, cx).unwrap().text, "four");
+        });
+        send(&thread, "six", &[], cx);
+        assert_eq!(texts(&sent), ["five", "six"]);
+        thread.read_with(cx, |thread, _| assert!(!thread.holds_queue()));
+
+        // Or they're sent as they are.
+        send(&thread, "seven", &[], cx);
+        thread.update(cx, |thread, cx| thread.cancel(cx));
+        cancelled(&sent);
+        output(&thread, ended(StopReason::Cancelled, 4), cx);
+        thread.update(cx, |thread, cx| thread.release_queue(cx));
+        assert_eq!(texts(&sent), ["seven"]);
+    }
+
+    #[gpui_kit::test]
+    fn what_was_queued_outlives_an_agent_that_fails(cx: &mut TestAppContext) {
+        let (thread, sent) = ready(cx);
+        send(&thread, "one", &[], cx);
+        texts(&sent);
+        send(&thread, "two", &[], cx);
+        steerable(&thread, cx);
+        thread.update(cx, |thread, cx| thread.send_now(None, cx));
+        texts(&sent);
+        let failed = AgentOutput::Failed {
+            message: "it crashed".into(),
+            stderr_tail: String::new(),
+        };
+        output(&thread, failed, cx);
+        assert_eq!(waiting(&thread, cx), ["two"]);
+        thread.update(cx, |thread, cx| {
+            assert!(thread.holds_queue());
+            let id = thread.queued().next().unwrap().id;
+            assert!(thread.take_queued(id, cx).is_some(), "it isn't on its way");
+            assert!(!thread.holds_queue());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn all_of_a_turn_is_sent_again_after_signing_in(cx: &mut TestAppContext) {
+        let (thread, sent) = ready(cx);
+        send(&thread, "one", &[], cx);
+        texts(&sent);
+        send(&thread, "two", &[], cx);
+        send(&thread, "three", &[], cx);
+        output(&thread, ended(StopReason::EndTurn, 1), cx);
+        texts(&sent);
+        send(&thread, "four", &[], cx);
+        output(&thread, ended(StopReason::AuthRequired, 2), cx);
+        assert!(sent.is_empty());
+        output(&thread, AgentOutput::SignedIn, cx);
+        assert_eq!(texts(&sent), ["two", "three", "four"]);
+    }
+
+    /// The thread's agent lists these slash commands.
+    fn list(thread: &Entity<ThreadModel>, names: &[&str], cx: &mut TestAppContext) {
+        let commands = names
+            .iter()
+            .map(|name| SlashCommand {
+                name: name.to_string(),
+                description: String::new(),
+                input_hint: None,
+            })
+            .collect();
+        let events = vec![ThreadEvent::AvailableCommands { commands }];
+        thread.update(cx, |thread, cx| {
+            thread.handle_outputs(vec![AgentOutput::Events(events)], false, cx)
+        });
+    }
+
+    fn offered(thread: &Entity<ThreadModel>, cx: &mut TestAppContext) -> Vec<String> {
+        thread.read_with(cx, |thread, cx| {
+            let commands = thread.commands(cx);
+            commands
+                .iter()
+                .map(|command| command.name.clone())
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_new_thread_offers_what_its_agent_offered_last(cx: &mut TestAppContext) {
+        let none = Vec::<String>::new();
+        let (first, _sent) = ready(cx);
+        assert_eq!(offered(&first, cx), none, "nothing is known yet");
+        list(&first, &["review", "deploy"], cx);
+        assert_eq!(offered(&first, cx), ["review", "deploy"]);
+
+        let new = |root: &str, agent: &str, cx: &mut TestAppContext| {
+            let (root, harness) = (root.into(), Harness::unknown(agent));
+            cx.new(|_| ThreadModel::new(ProjectId::new(), "demo".into(), root, harness))
+        };
+        let here = std::env::temp_dir().display().to_string();
+        let second = new(&here, "Fake", cx);
+        assert_eq!(offered(&second, cx), ["review", "deploy"]);
+        assert_eq!(offered(&new(&here, "Other", cx), cx), none);
+
+        // Another project, with a command of its own.
+        let elsewhere = new("/work/app", "Fake", cx);
+        let _sent = connect(&elsewhere, cx);
+        list(&elsewhere, &["review", "seed"], cx);
+        assert_eq!(offered(&second, cx), ["review", "deploy"]);
+        assert_eq!(offered(&new("/work/third", "Fake", cx), cx), ["review"]);
+
+        // Once its own agent runs, only that one counts.
+        let _sent = connect(&second, cx);
+        list(&second, &["review", "deploy", "undo"], cx);
+        list(&first, &["review"], cx);
+        assert_eq!(offered(&second, cx), ["review", "deploy", "undo"]);
+    }
+
+    #[gpui_kit::test]
+    fn after_a_switch_the_new_agents_commands_are_offered(cx: &mut TestAppContext) {
+        let (thread, sent) = ready(cx);
+        send(&thread, "one", &[], cx);
+        got(&sent);
+        list(&thread, &["compact", "context"], cx);
+        end_turn(&thread, cx);
+        let switch = |agent: &str, cx: &mut TestAppContext| {
+            let harness = Harness::unknown(agent);
+            thread.update(cx, |thread, cx| thread.set_harness(harness, cx));
+        };
+
+        // Never seen: none are better than another agent's.
+        switch("Other", cx);
+        assert_eq!(offered(&thread, cx), Vec::<String>::new());
+        let _sent = connect(&thread, cx);
+        list(&thread, &["plan"], cx);
+        assert_eq!(offered(&thread, cx), ["plan"]);
+
+        switch("Fake", cx);
+        assert_eq!(offered(&thread, cx), ["compact", "context"]);
+        switch("Other", cx);
+        assert_eq!(offered(&thread, cx), ["plan"]);
+    }
+
+    #[gpui_kit::test]
+    fn another_agent_hears_what_was_attached(cx: &mut TestAppContext) {
+        let place = tempfile::tempdir().unwrap();
+        let (text, shot) = files(place.path());
+        let (thread, sent) = ready(cx);
+        send(&thread, "Make it look like this", &[&shot], cx);
+        got(&sent);
+        end_turn(&thread, cx);
+
+        thread.update(cx, |thread, cx| {
+            thread.set_harness(Harness::unknown("Other"), cx)
+        });
+        send(&thread, "And use these", &[&text], cx);
+        let sent = connect(&thread, cx);
+        let (prompt, files) = got(&sent);
+        let earlier = format!(
+            "User: Make it look like this\n(Attached: {})",
+            shot.path.display()
+        );
+        assert!(prompt.contains(&earlier), "{prompt}");
+        assert!(prompt.ends_with("</helm-context>\n\nAnd use these"));
+        assert_eq!(files.len(), 1, "what came with this one");
+        assert_eq!(files[0].path, text.path);
     }
 
     #[cfg(unix)]

@@ -26,6 +26,7 @@ futures.workspace = true
 helm-mcp.workspace = true
 helm-remote.workspace = true
 helm-remote-client.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

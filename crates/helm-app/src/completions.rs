@@ -192,8 +192,8 @@ fn existing_file(root: &Path, relative: &str) -> Option<FileLink> {
     }
     let path = std::path::absolute(&path).unwrap_or(path);
     Some(FileLink {
-        path,
         size: Some(metadata.len()),
+        ..FileLink::new(path)
     })
 }
 

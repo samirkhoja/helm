@@ -29,6 +29,41 @@ impl TurnOrigin {
     }
 }
 
+/// A photo or file the human sent with a message. What's in it isn't here,
+/// only where it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// What it's called: its file name, or "Pasted image".
+    pub name: String,
+    /// The file, wherever the human has it. A pasted image has none of its
+    /// own, so this is Helm's copy.
+    pub path: PathBuf,
+    /// The file's size in bytes.
+    pub size: u64,
+    /// Set for a picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<AttachedImage>,
+}
+
+/// Helm's copy of an attached picture: upright, no larger than agents take,
+/// and there however long the thread is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedImage {
+    pub path: PathBuf,
+    /// Such as `image/png`.
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    /// A small one to show in the thread.
+    pub thumbnail: PathBuf,
+}
+
+/// The names of what's attached, in a line. `None` without any.
+pub fn attachment_names(attachments: &[Attachment]) -> Option<String> {
+    let names: Vec<&str> = attachments.iter().map(|file| file.name.as_str()).collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
 /// One event in a thread's life. Streaming deltas are kept small; the
 /// [`crate::Transcript`] folds them into renderable items.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -40,6 +75,8 @@ pub enum ThreadEvent {
         text: String,
         #[serde(default)]
         origin: TurnOrigin,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     /// A chunk of a user message echoed or replayed by the agent.
     UserMessageChunk { text: String },

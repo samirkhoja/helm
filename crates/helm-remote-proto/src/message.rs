@@ -354,6 +354,8 @@ pub struct Snapshot {
 
 #[cfg(test)]
 mod tests {
+    use helm_core::Attachment;
+
     use super::*;
     use crate::Action;
 
@@ -455,6 +457,12 @@ mod tests {
                 origin: helm_core::TurnOrigin::Remote {
                     device: "iPhone".into(),
                 },
+                attachments: vec![Attachment {
+                    name: "notes.pdf".into(),
+                    path: "/work/notes.pdf".into(),
+                    size: 9,
+                    image: None,
+                }],
             }],
             meta: Some(TranscriptMeta::default()),
         }));

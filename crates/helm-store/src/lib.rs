@@ -6,6 +6,7 @@
 //! a long reply is stored as a handful of rows rather than thousands. Reads use
 //! their own connection.
 
+mod attachments;
 mod coalesce;
 mod migrations;
 mod records;
@@ -37,7 +38,7 @@ impl Store {
         prepare_file(path)?;
         let mut conn = open_connection(path)?;
         migrations::run(&mut conn).context("migrating the Helm database")?;
-        let ops = writer::spawn(conn)?;
+        let ops = writer::spawn(conn, attachments::dir(path))?;
         Ok(Self {
             path: path.to_path_buf(),
             ops,
@@ -61,6 +62,12 @@ impl Store {
         if !events.is_empty() {
             self.send(Op::AppendEvents { thread, events });
         }
+    }
+
+    /// Where Helm's copies of the pictures attached in `thread` go. The
+    /// folder may not exist yet. It's removed with the thread.
+    pub fn attachments_dir(&self, thread: ThreadId) -> PathBuf {
+        attachments::dir(&self.path).join(thread.to_string())
     }
 
     pub fn delete_thread(&self, thread: ThreadId) {

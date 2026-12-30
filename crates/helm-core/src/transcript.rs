@@ -6,9 +6,9 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ConfigCategory, ConfigKind, ConfigOption, NoticeSeverity, PermissionOutcome, PermissionRequest,
-    PlanEntry, SlashCommand, StopReason, ThreadEvent, ToolCall, ToolKind, ToolStatus, TurnOrigin,
-    TurnUsage, Usage,
+    Attachment, ConfigCategory, ConfigKind, ConfigOption, NoticeSeverity, PermissionOutcome,
+    PermissionRequest, PlanEntry, SlashCommand, StopReason, ThreadEvent, ToolCall, ToolKind,
+    ToolStatus, TurnOrigin, TurnUsage, Usage,
 };
 
 /// One renderable entry in a thread.
@@ -19,6 +19,8 @@ pub enum Item {
         turn: u32,
         text: String,
         origin: TurnOrigin,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
     },
     Agent {
         message_id: Option<String>,
@@ -201,30 +203,50 @@ impl Transcript {
         })
     }
 
-    /// The prompt that started `turn`, and who sent it.
-    pub fn prompt(&self, turn: u32) -> Option<(&str, TurnOrigin)> {
-        self.items.iter().rev().find_map(|item| match item {
+    /// The messages the agent got in `turn`, in order: those that started it,
+    /// and any sent while it ran. For each, its text, who sent it, and what
+    /// was attached.
+    pub fn prompts(&self, turn: u32) -> impl Iterator<Item = (&str, &TurnOrigin, &[Attachment])> {
+        self.items.iter().filter_map(move |item| match item {
             Item::User {
                 turn: prompt_turn,
                 text,
                 origin,
-            } if *prompt_turn == turn => Some((text.as_str(), origin.clone())),
+                attachments,
+            } if *prompt_turn == turn => Some((text.as_str(), origin, attachments.as_slice())),
             _ => None,
         })
+    }
+
+    /// Where the latest turn starts among the first `end` items: at the first
+    /// of its messages, as more can be sent while it runs.
+    pub fn last_turn_start(&self, end: usize) -> Option<usize> {
+        let mut start = None;
+        let mut latest = None;
+        for (index, item) in self.items[..end].iter().enumerate().rev() {
+            match item {
+                Item::User { turn, .. } if latest.is_none_or(|latest| latest == *turn) => {
+                    latest = Some(*turn);
+                    start = Some(index);
+                }
+                Item::User { .. } => break,
+                // An earlier turn's.
+                Item::TurnEnd { .. } if start.is_some() => break,
+                _ => {}
+            }
+        }
+        start
     }
 
     /// Whether the latest turn changed files with the agent's editing tools.
     /// What a command it ran may have changed isn't known.
     pub fn last_turn_edited_files(&self) -> bool {
-        self.items
-            .iter()
-            .rev()
-            .take_while(|item| !matches!(item, Item::User { .. }))
-            .any(|item| {
-                matches!(item, Item::Tool(call)
-                    if call.status == ToolStatus::Completed
-                        && matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move))
-            })
+        let start = self.last_turn_start(self.items.len()).unwrap_or(0);
+        self.items[start..].iter().any(|item| {
+            matches!(item, Item::Tool(call)
+                if call.status == ToolStatus::Completed
+                    && matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move))
+        })
     }
 
     /// The plan of the turn under way, else the last one there was.
@@ -252,14 +274,22 @@ impl Transcript {
 
     pub fn apply(&mut self, event: &ThreadEvent) -> Change {
         match event {
-            ThreadEvent::UserPrompt { turn, text, origin } => {
-                self.open_turn = Some(*turn);
-                // Each turn has its own.
-                self.plan.clear();
+            ThreadEvent::UserPrompt {
+                turn,
+                text,
+                origin,
+                attachments,
+            } => {
+                // Each turn has its own plan, which a message sent while it
+                // runs doesn't end.
+                if self.open_turn.replace(*turn) != Some(*turn) {
+                    self.plan.clear();
+                }
                 self.push(Item::User {
                     turn: *turn,
                     text: text.clone(),
                     origin: origin.clone(),
+                    attachments: attachments.clone(),
                 })
             }
             ThreadEvent::UserMessageChunk { text } => {
@@ -271,6 +301,7 @@ impl Transcript {
                     turn: 0,
                     text: text.clone(),
                     origin: TurnOrigin::User,
+                    attachments: Vec::new(),
                 })
             }
             ThreadEvent::AgentMessageChunk { message_id, text } => {
@@ -494,9 +525,9 @@ impl Transcript {
 
     /// The reply a message chunk carries on, if any: the last item when
     /// it's that reply. Agents can also keep streaming a reply while tool
-    /// calls (their subagents', say) and permission requests arrive; past
-    /// those, it's the same reply when the ids match or, without ids, when
-    /// it stopped mid-sentence.
+    /// calls (their subagents', say), permission requests and messages the
+    /// human sends meanwhile arrive; past those, it's the same reply when the
+    /// ids match or, without ids, when it stopped mid-sentence.
     fn reply_to_continue(&self, message_id: &Option<String>, text: &str) -> Option<usize> {
         let mut passed = false;
         for (index, item) in self.items.iter().enumerate().rev() {
@@ -514,6 +545,8 @@ impl Transcript {
                     return same.then_some(index);
                 }
                 Item::Tool(_) | Item::Permission { .. } => passed = true,
+                // Sent while the agent was writing, which goes on.
+                Item::User { turn, .. } if Some(*turn) == self.open_turn => passed = true,
                 _ => return None,
             }
         }
@@ -606,7 +639,8 @@ fn same_message(last: &Option<String>, next: &Option<String>) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        PermissionChoice, PermissionKind, PlanStatus, ToolCallPatch, ToolContent, ToolKind,
+        AttachedImage, PermissionChoice, PermissionKind, PlanStatus, ToolCallPatch, ToolContent,
+        ToolKind,
     };
 
     fn agent(text: &str) -> ThreadEvent {
@@ -628,6 +662,7 @@ mod tests {
             turn,
             text: text.into(),
             origin: TurnOrigin::User,
+            attachments: Vec::new(),
         }
     }
 
@@ -706,8 +741,71 @@ mod tests {
         assert!(!t.last_turn_edited_files());
         t.apply(&tool("c", ToolKind::Edit, ToolStatus::Completed));
         assert!(t.last_turn_edited_files());
+        t.apply(&prompt(1, "and the tests"));
+        assert!(t.last_turn_edited_files(), "still the same turn");
         t.apply(&prompt(2, "thanks"));
         assert!(!t.last_turn_edited_files());
+        t.apply(&prompt(2, "that's all"));
+        assert!(!t.last_turn_edited_files());
+    }
+
+    #[test]
+    fn a_message_sent_while_the_agent_works_joins_its_turn() {
+        let chunk = |id: Option<&str>, text: &str| ThreadEvent::AgentMessageChunk {
+            message_id: id.map(str::to_string),
+            text: text.into(),
+        };
+        let texts = |t: &Transcript| -> Vec<String> {
+            let items = t.items().iter();
+            items
+                .map(|item| match item {
+                    Item::User { text, .. } => format!("> {text}"),
+                    Item::Agent { text, .. } => text.clone(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        for id in [Some("m1"), None] {
+            let mut t = Transcript::new();
+            t.apply(&prompt(1, "fix it"));
+            t.apply(&ThreadEvent::Plan {
+                entries: vec![PlanEntry {
+                    content: "Fix".into(),
+                    status: PlanStatus::InProgress,
+                    priority: Default::default(),
+                }],
+            });
+            t.apply(&chunk(id, "I'll look at "));
+            t.apply(&prompt(1, "in the header"));
+            assert_eq!(t.plan.len(), 1, "its plan goes on");
+            assert_eq!(t.open_turn(), Some(1));
+            // The rest of what it was writing isn't cut off by the message.
+            t.apply(&chunk(id, "the price."));
+            t.apply(&chunk(id.map(|_| "m2"), "The header it is."));
+            assert_eq!(
+                texts(&t),
+                [
+                    "> fix it",
+                    "I'll look at the price.",
+                    "> in the header",
+                    "The header it is."
+                ],
+                "{id:?}"
+            );
+            let sent: Vec<&str> = t.prompts(1).map(|(text, _, _)| text).collect();
+            assert_eq!(sent, ["fix it", "in the header"]);
+            assert_eq!(t.last_turn_start(t.len()), Some(0));
+
+            t.apply(&ThreadEvent::TurnEnded {
+                turn: 1,
+                stop_reason: StopReason::EndTurn,
+                error: None,
+            });
+            t.apply(&prompt(2, "thanks"));
+            assert!(t.plan.is_empty());
+            assert_eq!(t.last_turn_start(t.len()), Some(5));
+            assert_eq!(t.last_turn_start(5), Some(0));
+        }
     }
 
     #[test]
@@ -1203,6 +1301,46 @@ mod tests {
         let json = serde_json::to_string(&events).unwrap();
         let back: Vec<ThreadEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(events, back);
+    }
+
+    #[test]
+    fn attachments_stay_with_their_message() {
+        let picture = Attachment {
+            name: "shot.png".into(),
+            path: "/work/shot.png".into(),
+            size: 9,
+            image: Some(AttachedImage {
+                path: "/helm/1.png".into(),
+                mime_type: "image/png".into(),
+                width: 4,
+                height: 3,
+                thumbnail: "/helm/1-small.png".into(),
+            }),
+        };
+        let sent = ThreadEvent::UserPrompt {
+            turn: 1,
+            text: String::new(),
+            origin: TurnOrigin::User,
+            attachments: vec![picture.clone()],
+        };
+        let json = serde_json::to_string(&sent).unwrap();
+        assert_eq!(serde_json::from_str::<ThreadEvent>(&json).unwrap(), sent);
+        let mut t = Transcript::new();
+        t.apply(&sent);
+        assert_eq!(
+            t.prompts(1).next(),
+            Some(("", &TurnOrigin::User, &[picture][..])),
+            "to send again after signing in"
+        );
+
+        // Saved by a Helm that had none, or sent to a phone that doesn't
+        // know them: a message without any looks as it always did.
+        let old = r#"{"type":"user_prompt","turn":1,"text":"hi","origin":"user"}"#;
+        assert_eq!(
+            serde_json::from_str::<ThreadEvent>(old).unwrap(),
+            prompt(1, "hi")
+        );
+        assert_eq!(serde_json::to_string(&prompt(1, "hi")).unwrap(), old);
     }
 
     #[test]

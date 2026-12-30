@@ -1,6 +1,7 @@
 //! The writer thread: owns the write connection and batches changes.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,7 @@ use anyhow::Result;
 use helm_core::{ProjectId, ThreadEvent, ThreadId};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
+use crate::attachments;
 use crate::coalesce::coalesce;
 use crate::records::{
     ArchDecisionRecord, ProjectRecord, RemoteAuditRecord, RemoteDeviceRecord, ThreadRecord, now_ms,
@@ -54,15 +56,16 @@ pub enum Op {
     Flush(mpsc::SyncSender<()>),
 }
 
-pub fn spawn(conn: Connection) -> Result<mpsc::Sender<Op>> {
+pub fn spawn(conn: Connection, attachments: PathBuf) -> Result<mpsc::Sender<Op>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("helm-store-writer".into())
-        .spawn(move || run(conn, receiver))?;
+        .spawn(move || run(conn, attachments, receiver))?;
     Ok(sender)
 }
 
-fn run(mut conn: Connection, ops: mpsc::Receiver<Op>) {
+fn run(mut conn: Connection, attachments: PathBuf, ops: mpsc::Receiver<Op>) {
+    attachments::sweep(&conn, &attachments);
     // Next sequence number per thread, learned from the database on first use.
     let mut next_seq: HashMap<ThreadId, i64> = HashMap::new();
     while let Ok(first) = ops.recv() {
@@ -77,14 +80,17 @@ fn run(mut conn: Connection, ops: mpsc::Receiver<Op>) {
         }
 
         let mut waiters = Vec::new();
+        let mut deleted = Vec::new();
         match conn.transaction() {
             Ok(tx) => {
-                if let Err(error) = apply(&tx, batch, &mut next_seq, &mut waiters) {
+                if let Err(error) = apply(&tx, batch, &mut next_seq, &mut waiters, &mut deleted) {
                     tracing::error!(%error, "could not save changes");
                     next_seq.clear();
                 } else if let Err(error) = tx.commit() {
                     tracing::error!(%error, "could not commit changes");
                     next_seq.clear();
+                } else {
+                    attachments::remove(&attachments, &deleted);
                 }
             }
             Err(error) => tracing::error!(%error, "could not start a transaction"),
@@ -100,6 +106,7 @@ fn apply(
     batch: Vec<Op>,
     next_seq: &mut HashMap<ThreadId, i64>,
     waiters: &mut Vec<mpsc::SyncSender<()>>,
+    deleted: &mut Vec<String>,
 ) -> Result<()> {
     // Gather each thread's events in order so chunks can be merged across ops.
     let mut pending: Vec<(ThreadId, Vec<ThreadEvent>)> = Vec::new();
@@ -124,7 +131,7 @@ fn apply(
                 flush_events(tx, &mut pending, next_seq)?;
                 // One bad change shouldn't lose the rest of the batch.
                 tx.execute_batch("SAVEPOINT op")?;
-                let result = apply_op(tx, other, next_seq, waiters);
+                let result = apply_op(tx, other, next_seq, waiters, deleted);
                 match result {
                     Ok(()) => tx.execute_batch("RELEASE op")?,
                     Err(error) => {
@@ -138,11 +145,13 @@ fn apply(
     flush_events(tx, &mut pending, next_seq)
 }
 
+/// `deleted` gets the ids of the threads that go.
 fn apply_op(
     tx: &Transaction<'_>,
     op: Op,
     next_seq: &mut HashMap<ThreadId, i64>,
     waiters: &mut Vec<mpsc::SyncSender<()>>,
+    deleted: &mut Vec<String>,
 ) -> Result<()> {
     match op {
         Op::SaveProject(project) => save_project(tx, &project)?,
@@ -153,6 +162,7 @@ fn apply_op(
                 params![thread.to_string()],
             )?;
             next_seq.remove(&thread);
+            deleted.push(thread.to_string());
         }
         Op::ArchiveThread(thread) => {
             tx.execute(
@@ -169,10 +179,10 @@ fn apply_op(
         Op::DeleteProject(project) => {
             // Its threads (with their events) and swarms (with their
             // messages) go too, by cascade.
-            tx.execute(
-                "DELETE FROM projects WHERE id = ?1",
-                params![project.to_string()],
-            )?;
+            let project = project.to_string();
+            let threads = thread_ids(tx, "project_id", &project)?;
+            tx.execute("DELETE FROM projects WHERE id = ?1", params![project])?;
+            deleted.extend(threads);
         }
         Op::SaveSwarm {
             id,
@@ -216,8 +226,10 @@ fn apply_op(
             // Its threads first: deleting the swarm alone would only unlink
             // them (`ON DELETE SET NULL`), leaving them as solo threads.
             // Their events and the swarm's messages go by cascade.
+            let threads = thread_ids(tx, "swarm_id", &id)?;
             tx.execute("DELETE FROM threads WHERE swarm_id = ?1", params![id])?;
             tx.execute("DELETE FROM swarms WHERE id = ?1", params![id])?;
+            deleted.extend(threads);
         }
         Op::SetSetting(key, value) => {
             tx.execute(
@@ -297,6 +309,13 @@ fn apply_op(
         Op::AppendEvents { .. } => unreachable!("handled above"),
     }
     Ok(())
+}
+
+/// The threads whose `column` is `id`.
+fn thread_ids(tx: &Transaction<'_>, column: &'static str, id: &str) -> Result<Vec<String>> {
+    let mut statement = tx.prepare(&format!("SELECT id FROM threads WHERE {column} = ?1"))?;
+    let ids = statement.query_map(params![id], |row| row.get(0))?;
+    Ok(ids.collect::<Result<_, _>>()?)
 }
 
 fn save_project(tx: &Transaction<'_>, project: &ProjectRecord) -> Result<()> {

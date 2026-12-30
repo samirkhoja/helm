@@ -1678,12 +1678,12 @@ impl Swarms {
 }
 
 /// Whether a thread can take a delivered turn now: not working, not waiting
-/// on the human, nothing queued.
+/// on the human, nothing queued (but for what the human keeps back).
 fn is_free(thread: &ThreadModel) -> bool {
     matches!(
         thread.status,
         ThreadStatus::Idle | ThreadStatus::Draft | ThreadStatus::Dormant | ThreadStatus::Exited
-    ) && thread.queued_count() == 0
+    ) && (thread.queued_count() == 0 || thread.holds_queue())
 }
 
 /// Merges peers' branches into the integration worktree, one at a time and

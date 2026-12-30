@@ -31,6 +31,7 @@ pub enum PaletteAction {
     ShowChanges,
     ShowFiles,
     ShowArch,
+    ArchFull,
     StopTurn,
     About,
 }
@@ -58,6 +59,11 @@ const ACTIONS: &[(PaletteAction, &str, IconName)] = &[
         PaletteAction::ShowArch,
         "Show architecture",
         IconName::Network,
+    ),
+    (
+        PaletteAction::ArchFull,
+        "Architecture full screen",
+        IconName::Expand,
     ),
     (
         PaletteAction::ToggleSidebar,

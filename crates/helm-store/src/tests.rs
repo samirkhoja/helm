@@ -107,6 +107,7 @@ fn threads_and_events_round_trip() {
             turn: 1,
             text: "hello".into(),
             origin: TurnOrigin::User,
+            attachments: Vec::new(),
         },
         ThreadEvent::AgentMessageChunk {
             message_id: None,
@@ -154,6 +155,7 @@ fn appends_continue_after_reopening() {
         turn,
         text: format!("turn {turn}"),
         origin: TurnOrigin::User,
+        attachments: Vec::new(),
     };
     {
         let store = Store::open(&path).unwrap();
@@ -182,6 +184,7 @@ fn deleting_a_thread_removes_its_events() {
             turn: 1,
             text: "x".into(),
             origin: TurnOrigin::User,
+            attachments: Vec::new(),
         }],
     );
     store.delete_thread(t.id);
@@ -257,6 +260,7 @@ fn deleting_a_project_deletes_its_threads_and_swarms() {
                 turn: 1,
                 text: "x".into(),
                 origin: TurnOrigin::User,
+                attachments: Vec::new(),
             }],
         );
     }
@@ -426,6 +430,7 @@ fn deleting_a_swarm_deletes_its_threads_and_messages() {
                 turn: 1,
                 text: "x".into(),
                 origin: TurnOrigin::User,
+                attachments: Vec::new(),
             }],
         );
     }
@@ -606,4 +611,66 @@ fn decisions_keep_their_review_and_lose_a_deleted_thread() {
     store.flush();
     let saved = store.load_arch_decisions().unwrap();
     assert_eq!((saved[0].thread, saved[0].reviewed_at), (None, Some(9)));
+}
+
+#[test]
+fn attached_pictures_go_when_their_thread_does() {
+    let (dir, store) = temp_store();
+    let (kept, gone) = (project("/tmp/kept"), project("/tmp/gone"));
+    let (first, second, other) = (thread(kept.id), thread(kept.id), thread(gone.id));
+    store.save_project(kept);
+    store.save_project(gone.clone());
+    for thread in [&first, &second, &other] {
+        store.save_thread(thread.clone());
+        let pictures = store.attachments_dir(thread.id);
+        assert!(pictures.starts_with(dir.path().join("nested/attachments")));
+        std::fs::create_dir_all(&pictures).unwrap();
+        std::fs::write(pictures.join("a.png"), "x").unwrap();
+    }
+    store.archive_thread(second.id);
+    store.flush();
+    let there = |thread: &ThreadRecord| store.attachments_dir(thread.id).exists();
+    assert!(there(&first) && there(&second) && there(&other));
+
+    store.delete_thread(first.id);
+    store.delete_project(gone.id);
+    store.flush();
+    assert!(!there(&first) && !there(&other));
+    assert!(there(&second), "an archived thread can come back");
+}
+
+// Windows doesn't open folders as files, to set their time.
+#[cfg(unix)]
+#[test]
+fn pictures_that_were_never_sent_are_cleared_after_a_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    let store = Store::open(&path).unwrap();
+    let p = project("/tmp/demo");
+    let saved = thread(p.id);
+    store.save_project(p);
+    store.save_thread(saved.clone());
+    store.flush();
+    let folder = |name: &str, hours: u64| {
+        let folder = dir.path().join("attachments").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.png"), "x").unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 60 * 60);
+        // The folder's own time, which `sweep` goes by.
+        std::fs::File::open(&folder)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        folder
+    };
+    let sent = folder(&saved.id.to_string(), 48);
+    let stale = folder(&ThreadId::new().to_string(), 48);
+    let fresh = folder(&ThreadId::new().to_string(), 1);
+    let theirs = folder("something-else", 48);
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    store.flush();
+    assert!(!stale.exists());
+    assert!(sent.exists() && fresh.exists() && theirs.exists());
 }

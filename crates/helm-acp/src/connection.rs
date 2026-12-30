@@ -5,16 +5,21 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema as acp;
-use agent_client_protocol::{Agent, ByteStreams, Client};
+use agent_client_protocol::{Agent, ByteStreams, Client, UntypedMessage};
 use async_channel::{Receiver, Sender};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use blocking::Unblock;
-use futures::FutureExt as _;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt as _, StreamExt as _};
 use helm_core::{
-    ConfigCategory, ConfigOption, LEGACY_MODE_OPTION_ID, PermissionRequest, StopReason, ThreadEvent,
+    ConfigCategory, ConfigOption, LEGACY_MODE_OPTION_ID, NoticeSeverity, PermissionRequest,
+    StopReason, ThreadEvent,
 };
 
 use crate::normalize::{
@@ -27,12 +32,15 @@ use crate::process::{AgentLaunch, AgentProcess};
 /// Commands the app sends to a running agent.
 #[derive(Clone, Debug)]
 pub enum AgentCommand {
-    /// Start a turn. Prompts sent while a turn runs are queued until it ends.
-    /// `files` go with the text as ACP `resource_link` blocks.
-    Prompt {
-        turn: u32,
-        text: String,
-        files: Vec<FileLink>,
+    /// Start a turn with one or more messages. Prompts sent while a turn runs
+    /// are queued until it ends.
+    Prompt { turn: u32, messages: Vec<Message> },
+    /// Give the agent more messages in the turn under way, which it reads at
+    /// its next step. Only for an agent that [takes them](AgentInfo::can_steer);
+    /// `ids` come back in [`AgentOutput::Steered`], which says how it went.
+    Steer {
+        ids: Vec<u64>,
+        messages: Vec<Message>,
     },
     /// Cancel the running turn, if any.
     Cancel,
@@ -52,13 +60,43 @@ pub enum AgentCommand {
     Shutdown,
 }
 
+/// A message for the agent: its text, and the files that go with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    pub files: Vec<FileLink>,
+}
+
+/// How messages sent into a turn went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Steered {
+    /// The agent has them, in the turn under way.
+    Joined,
+    /// There was no turn to join: it had just ended. They weren't taken.
+    NoTurn,
+    /// It didn't take them, and why.
+    Refused(String),
+}
+
 /// A file sent with a prompt, as an ACP `resource_link` the agent can read.
+/// Every agent takes those.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileLink {
     /// Where the file is: absolute.
     pub path: PathBuf,
     /// Its size in bytes, when known.
     pub size: Option<u64>,
+    /// For a picture: what an agent that takes images gets to see, ahead of
+    /// the link that says where it is.
+    pub image: Option<ImageFile>,
+}
+
+/// A picture as an agent gets it, as ACP `image` content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageFile {
+    pub path: PathBuf,
+    /// Such as `image/png`.
+    pub mime_type: String,
 }
 
 impl FileLink {
@@ -66,6 +104,7 @@ impl FileLink {
         Self {
             path: path.into(),
             size: None,
+            image: None,
         }
     }
 
@@ -73,28 +112,71 @@ impl FileLink {
     pub fn uri(&self) -> Option<String> {
         file_uri(&self.path)
     }
+
+    fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
 }
 
 fn file_uri(path: &Path) -> Option<String> {
     url::Url::from_file_path(path).ok().map(String::from)
 }
 
-/// The content of a prompt: the text, then a link to each file.
-fn prompt_blocks(text: String, files: &[FileLink]) -> Vec<acp::ContentBlock> {
-    let mut blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
-    blocks.extend(files.iter().filter_map(|file| {
-        let uri = file.uri()?;
-        let name = file
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| file.path.display().to_string());
-        let size = file.size.and_then(|size| i64::try_from(size).ok());
-        Some(acp::ContentBlock::ResourceLink(
-            acp::ResourceLink::new(name, uri).size(size),
-        ))
-    }));
-    blocks
+/// The content of a prompt with several messages, each as
+/// [`prompt_blocks`] has it. Blocking.
+fn message_blocks(
+    messages: Vec<Message>,
+    takes_images: bool,
+) -> (Vec<acp::ContentBlock>, Vec<String>) {
+    let mut blocks = Vec::new();
+    let mut unread = Vec::new();
+    for Message { text, files } in messages {
+        let (its_blocks, its_unread) = prompt_blocks(text, &files, takes_images);
+        blocks.extend(its_blocks);
+        unread.extend(its_unread);
+    }
+    (blocks, unread)
+}
+
+/// The content of a prompt: the text, if any, then a link to each file,
+/// with the picture itself before its link for an agent that takes images.
+/// Also says which pictures couldn't be read. Blocking.
+fn prompt_blocks(
+    text: String,
+    files: &[FileLink],
+    takes_images: bool,
+) -> (Vec<acp::ContentBlock>, Vec<String>) {
+    let mut blocks = Vec::new();
+    let mut unread = Vec::new();
+    // Models refuse an empty text.
+    if !text.is_empty() || files.is_empty() {
+        blocks.push(acp::ContentBlock::Text(acp::TextContent::new(text)));
+    }
+    for file in files {
+        let uri = file.uri();
+        if takes_images && let Some(image) = &file.image {
+            match std::fs::read(&image.path) {
+                Ok(bytes) => blocks.push(acp::ContentBlock::Image(
+                    acp::ImageContent::new(BASE64.encode(bytes), image.mime_type.clone())
+                        .uri(uri.clone()),
+                )),
+                Err(error) => unread.push(format!(
+                    "Helm couldn't read “{}” ({error}), so the agent got only a link to it.",
+                    file.name()
+                )),
+            }
+        }
+        if let Some(uri) = uri {
+            let size = file.size.and_then(|size| i64::try_from(size).ok());
+            blocks.push(acp::ContentBlock::ResourceLink(
+                acp::ResourceLink::new(file.name(), uri).size(size),
+            ));
+        }
+    }
+    (blocks, unread)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,6 +188,10 @@ pub struct AgentInfo {
     pub auth_methods: Vec<AuthChoice>,
     /// It can sign the user out ([`sign_out`]).
     pub can_sign_out: bool,
+    /// It takes pictures in a prompt. One that doesn't gets a link to each.
+    pub takes_images: bool,
+    /// It takes messages while it works ([`AgentCommand::Steer`]).
+    pub can_steer: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +268,9 @@ pub enum AgentOutput {
     },
     /// A mid-session [`AgentCommand::Authenticate`] succeeded.
     SignedIn,
+    /// How an [`AgentCommand::Steer`] went. Always before the end of the turn
+    /// it was for.
+    Steered { ids: Vec<u64>, outcome: Steered },
     /// The connection failed (startup error, authentication required, protocol error).
     Failed {
         message: String,
@@ -339,6 +428,13 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
+    /// A handle to the process `pid`, and the commands sent with it: the end
+    /// a connection reads.
+    pub fn channel(pid: u32) -> (Self, Receiver<AgentCommand>) {
+        let (commands, sent) = async_channel::unbounded();
+        (Self { commands, pid }, sent)
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -352,18 +448,25 @@ impl AgentHandle {
         self.prompt_with_files(turn, text, Vec::new())
     }
 
-    /// Sends `text` with a link to each of `files`.
+    /// Sends `text` with `files` (see [`FileLink`]).
     pub fn prompt_with_files(
         &self,
         turn: u32,
         text: impl Into<String>,
         files: Vec<FileLink>,
     ) -> bool {
-        self.send(AgentCommand::Prompt {
-            turn,
-            text: text.into(),
-            files,
-        })
+        let text = text.into();
+        self.prompt_with_messages(turn, vec![Message { text, files }])
+    }
+
+    /// Starts a turn with several messages at once.
+    pub fn prompt_with_messages(&self, turn: u32, messages: Vec<Message>) -> bool {
+        self.send(AgentCommand::Prompt { turn, messages })
+    }
+
+    /// Sends messages into the turn under way (see [`AgentCommand::Steer`]).
+    pub fn steer(&self, ids: Vec<u64>, messages: Vec<Message>) -> bool {
+        self.send(AgentCommand::Steer { ids, messages })
     }
 
     pub fn cancel(&self) -> bool {
@@ -443,8 +546,7 @@ pub fn start(
     impl Future<Output = ()> + Send + 'static,
 )> {
     let (process, pipes) = AgentProcess::spawn(&launch)?;
-    let pid = launch_pid(&process);
-    let (command_tx, command_rx) = async_channel::unbounded();
+    let (handle, command_rx) = AgentHandle::channel(launch_pid(&process));
     let (output_tx, output_rx) = async_channel::unbounded();
     let cwd = launch.cwd.clone();
     let shared = Shared::default();
@@ -544,14 +646,7 @@ pub fn start(
         let _ = output_tx.send(message).await;
     };
 
-    Ok((
-        AgentHandle {
-            commands: command_tx,
-            pid,
-        },
-        output_rx,
-        driver,
-    ))
+    Ok((handle, output_rx, driver))
 }
 
 fn launch_pid(process: &AgentProcess) -> u32 {
@@ -581,7 +676,10 @@ async fn run_session(
         load_session: init.agent_capabilities.load_session,
         auth_methods: auth_choices(&init.auth_methods),
         can_sign_out: init.agent_capabilities.auth.logout.is_some(),
+        takes_images: init.agent_capabilities.prompt_capabilities.image,
+        can_steer: can_steer(init.meta.as_ref()),
     };
+    let takes_images = agent.takes_images;
 
     let can_resume = init
         .agent_capabilities
@@ -726,25 +824,61 @@ async fn run_session(
             },
         };
         match command {
-            AgentCommand::Prompt { turn, text, files } => {
-                let request =
-                    acp::PromptRequest::new(session_id.clone(), prompt_blocks(text, &files));
+            AgentCommand::Prompt { turn, messages } => {
+                let blocks = read_messages(messages, takes_images, &output).await;
+                let request = acp::PromptRequest::new(session_id.clone(), blocks);
                 let prompt = connection.send_request(request).block_task().fuse();
                 futures::pin_mut!(prompt);
+                let mut steers = FuturesUnordered::new();
+                let mut unanswered: Vec<Vec<u64>> = Vec::new();
+                let answered = |unanswered: &mut Vec<Vec<u64>>, ids: Vec<u64>, outcome| {
+                    unanswered.retain(|other| *other != ids);
+                    let _ = output.try_send(AgentOutput::Steered { ids, outcome });
+                };
                 let result = loop {
                     futures::select! {
                         result = prompt => break result,
+                        (ids, outcome) = steers.select_next_some() => {
+                            answered(&mut unanswered, ids, outcome);
+                        }
                         command = commands.recv().fuse() => match command {
                             Ok(AgentCommand::Cancel) => {
                                 connection.send_notification(
                                     acp::CancelNotification::new(session_id.clone()),
                                 )?;
                             }
+                            Ok(AgentCommand::Steer { ids, messages }) => {
+                                unanswered.push(ids.clone());
+                                let (connection, session_id) = (&connection, &session_id);
+                                let output = &output;
+                                steers.push(async move {
+                                    let blocks =
+                                        read_messages(messages, takes_images, output).await;
+                                    (ids, steer(connection, session_id, blocks).await)
+                                });
+                            }
                             Ok(AgentCommand::Shutdown) | Err(_) => return Ok(()),
                             Ok(other) => deferred.push_back(other),
                         },
                     }
                 };
+                // Whether a message made it into the turn is told before the
+                // turn's end, so that it goes with the next one if it didn't.
+                if !steers.is_empty() {
+                    let late = blocking::unblock(|| std::thread::sleep(STEER_GRACE)).fuse();
+                    futures::pin_mut!(late);
+                    while !steers.is_empty() {
+                        futures::select! {
+                            (ids, outcome) = steers.select_next_some() => {
+                                answered(&mut unanswered, ids, outcome);
+                            }
+                            _ = late => break,
+                        }
+                    }
+                }
+                for ids in std::mem::take(&mut unanswered) {
+                    answered(&mut unanswered, ids, Steered::NoTurn);
+                }
                 let usage = result
                     .as_ref()
                     .ok()
@@ -793,6 +927,11 @@ async fn run_session(
                 }
             }
             AgentCommand::Cancel => {}
+            // The turn it was for has ended.
+            AgentCommand::Steer { ids, .. } => {
+                let outcome = Steered::NoTurn;
+                let _ = output.try_send(AgentOutput::Steered { ids, outcome });
+            }
             AgentCommand::Authenticate { method_id } => {
                 match connection
                     .send_request(acp::AuthenticateRequest::new(method_id))
@@ -831,6 +970,68 @@ async fn run_session(
     }
 }
 
+/// The messages as a prompt's content. What couldn't be read is said in the
+/// thread.
+async fn read_messages(
+    messages: Vec<Message>,
+    takes_images: bool,
+    output: &Sender<AgentOutput>,
+) -> Vec<acp::ContentBlock> {
+    let (blocks, unread) = blocking::unblock(move || message_blocks(messages, takes_images)).await;
+    if !unread.is_empty() {
+        let notes = unread.into_iter().map(|text| ThreadEvent::Notice {
+            severity: NoticeSeverity::Warning,
+            text,
+        });
+        let _ = output.try_send(AgentOutput::Events(notes.collect()));
+    }
+    blocks
+}
+
+/// The request that sends messages into a running turn. It isn't part of ACP
+/// itself: the adapters for Claude Code and Codex agreed on it, and an agent
+/// that has it says so in `initialize` (`_meta.steering.supported`).
+const STEER_METHOD: &str = "_session/steering";
+
+/// How long after a turn ends Helm waits to hear whether a message sent into
+/// it was taken. Agents answer at once.
+const STEER_GRACE: Duration = Duration::from_secs(2);
+
+fn can_steer(meta: Option<&acp::Meta>) -> bool {
+    meta.and_then(|meta| meta.get("steering"))
+        .and_then(|steering| steering.get("supported"))
+        .and_then(|supported| supported.as_bool())
+        .unwrap_or(false)
+}
+
+async fn steer(
+    connection: &ConnectionTo<Agent>,
+    session_id: &acp::SessionId,
+    prompt: Vec<acp::ContentBlock>,
+) -> Steered {
+    let request = UntypedMessage::new(
+        STEER_METHOD,
+        serde_json::json!({
+            "sessionId": session_id,
+            "prompt": prompt,
+            // With no turn to join, Helm starts one itself, to follow it.
+            "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+        }),
+    );
+    let answer = match request {
+        Ok(request) => connection.send_request(request).block_task().await,
+        Err(error) => Err(error),
+    };
+    match answer {
+        Ok(answer) => match answer.get("outcome").and_then(|outcome| outcome.as_str()) {
+            Some("injected" | "startedNewTurn") => Steered::Joined,
+            Some("promptRequired") => Steered::NoTurn,
+            _ => Steered::Refused(String::new()),
+        },
+        Err(error) => Steered::Refused(error.message),
+    }
+}
+
 /// Chooses `value` for `option_id`, if the session offers it, and says how
 /// that went: the agent's settings as they are now, and a note when the
 /// choice wasn't made.
@@ -843,7 +1044,7 @@ async fn set_config(
     shown: Option<&ConfigOption>,
 ) -> Vec<ThreadEvent> {
     let warning = |text: String| ThreadEvent::Notice {
-        severity: helm_core::NoticeSeverity::Warning,
+        severity: NoticeSeverity::Warning,
         text,
     };
     let now = offered.get();
@@ -1073,20 +1274,27 @@ async fn wait_for_sign_in(
 
 #[cfg(test)]
 mod tests {
-    use super::{FileLink, acp, prompt_blocks, provider_variable};
+    use serde_json::json;
+
+    use super::{
+        FileLink, ImageFile, Message, acp, can_steer, message_blocks, prompt_blocks,
+        provider_variable,
+    };
 
     #[test]
     fn a_prompt_is_its_text_then_a_link_per_file() {
-        let blocks = prompt_blocks(
+        let (blocks, unread) = prompt_blocks(
             "look at @src/main.rs".into(),
             &[
                 FileLink {
-                    path: "/work/my project/src/main.rs".into(),
                     size: Some(120),
+                    ..FileLink::new("/work/my project/src/main.rs")
                 },
                 FileLink::new("/work/notes.md"),
             ],
+            true,
         );
+        assert!(unread.is_empty());
         assert_eq!(blocks.len(), 3);
         let acp::ContentBlock::Text(text) = &blocks[0] else {
             panic!("text first: {blocks:?}");
@@ -1106,9 +1314,88 @@ mod tests {
     }
 
     #[test]
+    fn several_messages_keep_their_files_beside_them() {
+        let message = |text: &str, file: &str| Message {
+            text: text.into(),
+            files: vec![FileLink::new(file)],
+        };
+        let messages = vec![message("look", "/work/a.md"), message("and", "/work/b.md")];
+        let (blocks, _) = message_blocks(messages, true);
+        let order: Vec<&str> = blocks
+            .iter()
+            .map(|block| match block {
+                acp::ContentBlock::Text(text) => text.text.as_str(),
+                acp::ContentBlock::ResourceLink(link) => link.name.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(order, ["look", "a.md", "and", "b.md"]);
+    }
+
+    #[test]
+    fn an_agent_says_whether_it_takes_messages_while_it_works() {
+        let says = |meta: serde_json::Value| can_steer(meta.as_object());
+        assert!(says(json!({ "steering": { "supported": true } })));
+        assert!(!says(json!({ "steering": { "supported": false } })));
+        assert!(!says(json!({ "steering": true })));
+        assert!(!can_steer(None));
+    }
+
+    #[test]
     fn relative_paths_are_not_linked() {
-        let blocks = prompt_blocks("hi".into(), &[FileLink::new("src/main.rs")]);
+        let (blocks, _) = prompt_blocks("hi".into(), &[FileLink::new("src/main.rs")], true);
         assert_eq!(blocks.len(), 1);
+    }
+
+    /// A picture at `path`, sent from Helm's copy of it at `copy`.
+    fn picture(path: &std::path::Path, copy: &std::path::Path) -> FileLink {
+        FileLink {
+            image: Some(ImageFile {
+                path: copy.into(),
+                mime_type: "image/png".into(),
+            }),
+            ..FileLink::new(path)
+        }
+    }
+
+    #[test]
+    fn a_picture_goes_with_its_link_to_an_agent_that_takes_images() {
+        let place = tempfile::tempdir().unwrap();
+        let (file, copy) = (place.path().join("shot.heic"), place.path().join("1.png"));
+        std::fs::write(&copy, b"picture").unwrap();
+        let files = [picture(&file, &copy)];
+
+        // Without a word: only what's attached goes.
+        let (blocks, unread) = prompt_blocks(String::new(), &files, true);
+        assert!(unread.is_empty());
+        let [
+            acp::ContentBlock::Image(image),
+            acp::ContentBlock::ResourceLink(link),
+        ] = &blocks[..]
+        else {
+            panic!("the picture, then where it is: {blocks:?}");
+        };
+        assert_eq!(image.data, "cGljdHVyZQ==");
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(link.name, "shot.heic");
+        assert_eq!(image.uri.as_ref(), Some(&link.uri));
+
+        // An agent that doesn't take images gets the link alone.
+        let (blocks, unread) = prompt_blocks(String::new(), &files, false);
+        assert!(unread.is_empty());
+        assert!(matches!(
+            &blocks[..],
+            [acp::ContentBlock::ResourceLink(link)] if link.name == "shot.heic"
+        ));
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_is_reported() {
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("shot.png");
+        let (blocks, unread) = prompt_blocks("see".into(), &[picture(&file, &file)], true);
+        assert_eq!(blocks.len(), 2, "the text and a link");
+        assert!(unread[0].contains("“shot.png”"), "{unread:?}");
     }
 
     #[test]

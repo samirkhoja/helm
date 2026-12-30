@@ -22,8 +22,9 @@ helm-mcp.workspace = true
 helm-sim.workspace = true
 helm-remote = { workspace = true, features = ["host"] }
 helm-remote-proto.workspace = true
-# Simulator screenshots are JPEGs (the same image crate GPUI uses).
-image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+# Simulator screenshots, and the pictures people attach (the same image crate
+# GPUI uses).
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 gpui-kit.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
@@ -42,6 +43,8 @@ alacritty_terminal = "0.25"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 
 [dev-dependencies]
+# Headless windows, and a clipboard that isn't the real one.
+gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile = "3.27"
 
 [features]
