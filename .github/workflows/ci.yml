@@ -11,8 +11,8 @@ env:
   # Everything but the desktop app (helm-app), which builds on macOS only
   # until Phase 6 adds Linux and Windows desktop builds.
   CORE_CRATES: >-
-    -p helm-core -p helm-acp -p helm-arch -p helm-harness -p helm-store
-    -p helm-git -p helm-mcp -p helm-remote-proto -p helm-remote -p helm-remote-client
+    -p helm-core -p helm-acp -p helm-arch -p helm-harness -p helm-history
+    -p helm-store -p helm-git -p helm-mcp -p helm-remote-proto -p helm-remote -p helm-remote-client
     -p helm-testkit
   # aws-lc's assembly for Windows, without installing NASM.
   AWS_LC_SYS_PREBUILT_NASM: "1"

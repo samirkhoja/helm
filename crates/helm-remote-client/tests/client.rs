@@ -54,6 +54,7 @@ impl World {
                 unread: false,
                 updated_at: 1,
                 swarm: None,
+                issue: None,
             }],
             ..Overview::default()
         }

@@ -9,7 +9,7 @@ use helm_core::swarm::WorkSnapshot;
 use helm_core::{ConfigCategory, ConfigOption, ProjectId, SwarmId, ThreadId};
 use serde::{Deserialize, Serialize};
 
-use crate::{Bytes, GitRoot, NewSwarm};
+use crate::{Bytes, GitRoot, NewSwarm, Settled, Switch};
 
 /// What a signature covers starts with this, so one made for Helm can't pass
 /// for anything else.
@@ -73,6 +73,42 @@ pub enum Action {
     StartSwarm {
         plan: NewSwarm,
     },
+    /// Merges a finished issue, if its work is still what the human reviewed.
+    MergeIssue {
+        project: ProjectId,
+        number: u32,
+        /// As in [`Action::ApproveMerge`].
+        work: WorkSnapshot,
+    },
+    /// Lets agents go on without the human in more cases.
+    SwitchOn {
+        what: Switch,
+    },
+    /// Lets a board's agents run commands that start like this.
+    AllowCommand {
+        project: ProjectId,
+        command: String,
+    },
+    /// The same, for a command that Delegate turned down.
+    AllowRefused {
+        ruling: u64,
+        /// The command, as the human read it.
+        command: String,
+    },
+    /// Changes what Delegate goes by when it decides.
+    EditRecord {
+        id: u32,
+        title: String,
+        choice: String,
+        why: String,
+    },
+    RemoveRecord {
+        id: u32,
+        title: String,
+    },
+    SettleRecords {
+        how: Settled,
+    },
 }
 
 impl Action {
@@ -93,6 +129,18 @@ impl Action {
             Action::CommitAll { .. } => "Commit all changes".into(),
             Action::Push { branch, .. } => format!("Push {}", one_line(branch, 80)),
             Action::StartSwarm { .. } => "Start a swarm".into(),
+            Action::MergeIssue { number, .. } => format!("Merge T{number}"),
+            Action::SwitchOn { what } => format!("Switch on {}", what.label()),
+            Action::AllowCommand { command, .. } | Action::AllowRefused { command, .. } => {
+                format!("Always allow: {}", one_line(command, 120))
+            }
+            Action::EditRecord { title, .. } => {
+                format!("Change what Delegate knows: {}", one_line(title, 80))
+            }
+            Action::RemoveRecord { title, .. } => {
+                format!("Have Delegate forget: {}", one_line(title, 80))
+            }
+            Action::SettleRecords { .. } => "Settle what Delegate knows".into(),
         }
     }
 
@@ -117,6 +165,11 @@ impl Action {
     pub fn project(&self) -> Option<ProjectId> {
         match self {
             Action::StartSwarm { plan } => Some(plan.project),
+            Action::MergeIssue { project, .. }
+            | Action::AllowCommand { project, .. }
+            | Action::SwitchOn {
+                what: Switch::Auto { project } | Switch::BoardDelegate { project },
+            } => Some(*project),
             Action::Commit {
                 root: GitRoot::Project { id },
                 ..

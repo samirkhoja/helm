@@ -8,6 +8,7 @@
 
 mod attachments;
 mod coalesce;
+mod cto;
 mod migrations;
 mod records;
 mod writer;
@@ -16,10 +17,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use anyhow::{Context as _, Result};
+use helm_core::board::Board;
 use helm_core::swarm::{Swarm, SwarmMessage};
 use helm_core::{ProjectId, SwarmId, ThreadEvent, ThreadId};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
+pub use cto::{SavedCto, Switches};
 pub use records::{
     ArchDecisionRecord, ProjectRecord, RemoteAuditRecord, RemoteDeviceRecord, ThreadRecord, now_ms,
 };
@@ -126,6 +129,18 @@ impl Store {
         self.send(Op::DeleteSwarm(swarm.to_string()));
     }
 
+    /// Saves a project's board.
+    pub fn save_board(&self, board: &Board) {
+        match serde_json::to_string(board) {
+            Ok(data) => self.send(Op::SaveBoard {
+                project_id: board.project.to_string(),
+                data,
+                updated_at: now_ms(),
+            }),
+            Err(error) => tracing::error!(%error, "could not encode a board"),
+        }
+    }
+
     /// Blocks until every write sent before this call is committed.
     pub fn flush(&self) {
         let (done, wait) = mpsc::sync_channel(1);
@@ -204,17 +219,44 @@ impl Store {
         Ok(swarms)
     }
 
+    /// Every project's board. One that no longer parses is skipped.
+    pub fn load_boards(&self) -> Result<Vec<Board>> {
+        let conn = open_connection(&self.path)?;
+        let mut statement = conn.prepare("SELECT project_id, data FROM boards")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut boards = Vec::new();
+        for row in rows {
+            let (project, data) = row?;
+            match serde_json::from_str(&data) {
+                Ok(board) => boards.push(board),
+                Err(error) => tracing::warn!(%project, %error, "skipping an unreadable board"),
+            }
+        }
+        Ok(boards)
+    }
+
     /// A thread's events in order. Events that no longer parse are skipped.
     pub fn load_events(&self, thread: ThreadId) -> Result<Vec<ThreadEvent>> {
+        let events = self.load_dated_events(thread)?;
+        Ok(events.into_iter().map(|(_, event)| event).collect())
+    }
+
+    /// The same, each with when it was saved.
+    pub fn load_dated_events(&self, thread: ThreadId) -> Result<Vec<(i64, ThreadEvent)>> {
         let conn = open_connection(&self.path)?;
-        let mut statement =
-            conn.prepare("SELECT payload FROM thread_events WHERE thread_id = ?1 ORDER BY seq")?;
-        let rows =
-            statement.query_map(params![thread.to_string()], |row| row.get::<_, String>(0))?;
+        let mut statement = conn.prepare(
+            "SELECT created_at, payload FROM thread_events WHERE thread_id = ?1 ORDER BY seq",
+        )?;
+        let rows = statement.query_map(params![thread.to_string()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
         let mut events = Vec::new();
-        for payload in rows {
-            match serde_json::from_str(&payload?) {
-                Ok(event) => events.push(event),
+        for row in rows {
+            let (at, payload) = row?;
+            match serde_json::from_str(&payload) {
+                Ok(event) => events.push((at, event)),
                 Err(error) => tracing::warn!(%thread, %error, "skipping unreadable event"),
             }
         }

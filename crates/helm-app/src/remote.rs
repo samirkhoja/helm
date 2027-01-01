@@ -870,6 +870,8 @@ fn list_changes(sent: &mut Option<Overview>, now: Overview) -> Vec<Push> {
     let same_rows = |sent: &Overview| {
         sent.projects == now.projects
             && sent.swarms == now.swarms
+            && sent.boards == now.boards
+            && sent.delegate == now.delegate
             && sent.threads.len() == now.threads.len()
             && sent
                 .threads
@@ -1101,6 +1103,7 @@ mod tests {
             unread: false,
             updated_at: 1_000_000,
             swarm: None,
+            issue: None,
         }
     }
 

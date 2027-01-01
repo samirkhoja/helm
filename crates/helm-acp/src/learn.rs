@@ -48,6 +48,11 @@ pub async fn learn_models(
     let Some(setting) = model_setting(offered) else {
         return learned;
     };
+    // Agents that list their models the old way have no settings that depend
+    // on them, and don't answer with any.
+    if setting.id == helm_core::LEGACY_MODEL_OPTION_ID {
+        return learned;
+    }
     let Some(first) = setting.current_value().map(str::to_string) else {
         return learned;
     };
@@ -64,21 +69,22 @@ pub async fn learn_models(
     for model in others {
         let command = AgentCommand::SetConfig {
             option_id: setting.id.clone(),
-            value: model,
+            value: model.clone(),
             shown: None,
         };
-        if !handle.send(command) || !answered(outputs, &mut learned).await {
+        if !handle.send(command) || !answered(outputs, &model, &mut learned).await {
             break;
         }
     }
     learned
 }
 
-/// Waits for the agent's answer to choosing a model: its settings, kept
-/// under whichever model they're for (an agent that stays on another model
-/// doesn't hold things up), or Helm's notice that it refused. False once
+/// Waits for the agent's answer to choosing `model`: its settings with that
+/// model, or Helm's notice that it refused or stayed on another. Settings are
+/// kept under whichever model they're for. Those of an earlier one aren't the
+/// answer: Codex and Google Antigravity report each change twice. False once
 /// the agent has stopped.
-async fn answered(outputs: &Receiver<AgentOutput>, learned: &mut Learned) -> bool {
+async fn answered(outputs: &Receiver<AgentOutput>, model: &str, learned: &mut Learned) -> bool {
     while let Ok(output) = outputs.recv().await {
         let events = match output {
             AgentOutput::Events(events) => events,
@@ -88,16 +94,99 @@ async fn answered(outputs: &Receiver<AgentOutput>, learned: &mut Learned) -> boo
         if let Some(commands) = offered_commands(&events) {
             learned.commands = Some(commands.to_vec());
         }
+        let mut answer = false;
         for event in events {
             match event {
                 ThreadEvent::ConfigOptions { options } => {
                     learn_model_settings(&mut learned.models, &options);
-                    return true;
+                    let on = model_setting(&options).and_then(ConfigOption::current_value);
+                    answer |= on == Some(model);
                 }
-                ThreadEvent::Notice { .. } => return true,
+                ThreadEvent::Notice { .. } => answer = true,
                 _ => {}
             }
         }
+        if answer {
+            return true;
+        }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use helm_core::{ConfigCategory, ConfigChoice, ConfigKind, NoticeSeverity};
+
+    use super::*;
+
+    /// What an agent offers on a model: the model setting, and its levels.
+    fn on(model: &str) -> Vec<ConfigOption> {
+        let select = |id: &str, category, current: &str, values: &[&str]| ConfigOption {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            category: Some(category),
+            kind: ConfigKind::Select {
+                current: current.into(),
+                choices: values
+                    .iter()
+                    .map(|value| ConfigChoice {
+                        value: value.to_string(),
+                        name: value.to_string(),
+                        description: None,
+                        group: None,
+                    })
+                    .collect(),
+            },
+        };
+        let level = format!("{model}-level");
+        vec![
+            select(
+                "model",
+                ConfigCategory::Model,
+                model,
+                &["a", "b", "c", "d", "e"],
+            ),
+            select("effort", ConfigCategory::ThoughtLevel, &level, &[&level]),
+        ]
+    }
+
+    #[test]
+    fn learns_every_model_of_an_agent_that_reports_each_change_twice() {
+        for times in [1, 2, 3] {
+            let (handle, commands) = AgentHandle::channel(0);
+            let (say, outputs) = async_channel::unbounded();
+            let agent = std::thread::spawn(move || {
+                while let Ok(AgentCommand::SetConfig { value, .. }) = commands.recv_blocking() {
+                    let options = |model: &str| ThreadEvent::ConfigOptions { options: on(model) };
+                    // It won't go on this one, as Helm then notes.
+                    if value == "d" {
+                        let note = ThreadEvent::Notice {
+                            severity: NoticeSeverity::Warning,
+                            text: "Model: the agent set c instead of d.".into(),
+                        };
+                        let _ = say.send_blocking(AgentOutput::Events(vec![options("c"), note]));
+                        continue;
+                    }
+                    for _ in 0..times {
+                        let _ = say.send_blocking(AgentOutput::Events(vec![options(&value)]));
+                    }
+                }
+            });
+            let learned = futures::executor::block_on(learn_models(&handle, &outputs, &on("a")));
+            for model in ["a", "b", "c", "e"] {
+                let settings = &learned.models[model];
+                let level = helm_core::reasoning_setting(settings).unwrap();
+                assert_eq!(
+                    level.current_value(),
+                    Some(format!("{model}-level").as_str()),
+                    "{times}"
+                );
+            }
+            assert!(!learned.models.contains_key("d"));
+            handle.shutdown();
+            drop(handle);
+            agent.join().unwrap();
+        }
+    }
 }

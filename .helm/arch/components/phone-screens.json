@@ -1,0 +1,16 @@
+{
+  "name": "Screens and keys",
+  "kind": "module",
+  "summary": "The SwiftUI screens, with pairings in the Keychain and signing keys in the Secure Enclave.",
+  "parent": "phone-app",
+  "paths": [
+    "ios/HelmRemote",
+    "ios/HelmRemoteTests"
+  ],
+  "connections": [
+    {
+      "to": "phone-core",
+      "label": "draws and asks through"
+    }
+  ]
+}

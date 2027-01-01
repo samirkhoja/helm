@@ -1,0 +1,50 @@
+{
+  "title": "Approve a request from your iPhone",
+  "steps": [
+    {
+      "from": "acp-client",
+      "to": "threads",
+      "label": "The agent asks for permission"
+    },
+    {
+      "from": "remote-access",
+      "to": "link-host",
+      "label": "Sends the request to phones that follow along"
+    },
+    {
+      "from": "phone-core",
+      "to": "phone-screens",
+      "label": "Shows the whole call it's about"
+    },
+    {
+      "from": "phone-screens",
+      "to": "phone-core",
+      "label": "Signs exactly that, with Face ID"
+    },
+    {
+      "from": "link-device",
+      "to": "link-host",
+      "label": "Sends the signed approval"
+    },
+    {
+      "from": "link-host",
+      "to": "link-security",
+      "label": "Checks both signatures"
+    },
+    {
+      "from": "link-host",
+      "to": "remote-access",
+      "label": "Passes it on as an approved action"
+    },
+    {
+      "from": "remote-access",
+      "to": "threads",
+      "label": "Allows it, unless the request changed meanwhile"
+    },
+    {
+      "from": "threads",
+      "to": "acp-client",
+      "label": "Tells the agent to go ahead"
+    }
+  ]
+}

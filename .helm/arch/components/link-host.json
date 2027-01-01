@@ -1,0 +1,20 @@
+{
+  "name": "Computer's side",
+  "kind": "module",
+  "summary": "Lets only paired phones in, and passes on what they ask for and what was signed.",
+  "parent": "remote-link",
+  "paths": [
+    "crates/helm-remote/src/host.rs",
+    "crates/helm-remote/src/host"
+  ],
+  "connections": [
+    {
+      "to": "link-security",
+      "label": "checks proofs with"
+    },
+    {
+      "to": "link-messages",
+      "label": "speaks"
+    }
+  ]
+}

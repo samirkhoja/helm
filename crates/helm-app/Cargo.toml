@@ -16,6 +16,7 @@ helm-core.workspace = true
 helm-acp.workspace = true
 helm-arch.workspace = true
 helm-harness.workspace = true
+helm-history.workspace = true
 helm-store.workspace = true
 helm-git.workspace = true
 helm-mcp.workspace = true
@@ -37,6 +38,8 @@ qrcode = { version = "0.14.1", default-features = false }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 similar = "2.7"
+# Finds the files an agent names in its Markdown.
+pulldown-cmark = { version = "0.13.6", default-features = false }
 # The sign-in terminal (Apache-2.0): a terminal emulator and its PTY.
 alacritty_terminal = "0.25"
 # API keys in the OS credential store (Keychain on macOS).

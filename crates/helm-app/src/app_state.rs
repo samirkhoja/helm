@@ -33,6 +33,7 @@ const NOTIFICATIONS_KEY: &str = "notifications";
 const PREFS_KEY: &str = "harnesses";
 /// The setting that holds each agent's last offered settings.
 const AGENT_SETTINGS_KEY: &str = "agent-settings";
+const LEVELS_KEY: &str = "agent-levels";
 /// The setting that holds what each agent offers with each of its models.
 const MODEL_SETTINGS_KEY: &str = "agent-model-settings";
 /// The setting that lists the agents that can sign out.
@@ -85,6 +86,12 @@ pub struct AppState {
     /// it last started, so a new thread can show them before its agent runs.
     /// Saved between runs.
     agent_settings: HashMap<String, Vec<ConfigOption>>,
+    /// The same with the reasoning level the human last chose, for new threads
+    /// of theirs. Made from `agent_settings` and `levels`.
+    starting_settings: HashMap<String, Vec<ConfigOption>>,
+    /// The reasoning level the human last chose, by agent and model. Saved
+    /// between runs.
+    levels: HashMap<String, HashMap<String, String>>,
     /// What each agent offered with each of its models, by model, without
     /// the model setting: reasoning levels can differ between models. Saved
     /// between runs.
@@ -153,6 +160,8 @@ impl AppState {
             installs: HashMap::new(),
             install_errors: HashMap::new(),
             agent_settings: HashMap::new(),
+            starting_settings: HashMap::new(),
+            levels: HashMap::new(),
             model_settings: HashMap::new(),
             versions: HashMap::new(),
             learning: HashSet::new(),
@@ -220,6 +229,48 @@ impl AppState {
             .get(harness)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    /// What a new thread of the human's starts with on `harness`: what the
+    /// agent last offered, on the reasoning level they last chose for that
+    /// model.
+    pub fn starting_settings(&self, harness: &str) -> &[ConfigOption] {
+        self.starting_settings
+            .get(harness)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The reasoning level the human last chose for a model of `harness`.
+    pub fn level_for(&self, harness: &str, model: &str) -> Option<&str> {
+        self.levels.get(harness)?.get(model).map(String::as_str)
+    }
+
+    /// The human chose a reasoning level: new threads on that model start
+    /// with it. Agents have defaults of their own, but those change with
+    /// their versions and models.
+    pub fn remember_level(&mut self, harness: &str, model: &str, level: &str) {
+        self.levels
+            .entry(harness.to_string())
+            .or_default()
+            .insert(model.to_string(), level.to_string());
+        self.refresh_starting(harness);
+        if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.levels)) {
+            store.set_setting(LEVELS_KEY, &json);
+        }
+    }
+
+    fn refresh_starting(&mut self, harness: &str) {
+        let mut options = self.agent_settings(harness).to_vec();
+        let model = helm_core::model_setting(&options)
+            .and_then(ConfigOption::current_value)
+            .unwrap_or_default();
+        let level = helm_core::reasoning_setting(&options)
+            .map(|setting| setting.id.clone())
+            .zip(self.level_for(harness, model).map(str::to_string));
+        // Kept only if it's still offered.
+        helm_core::keep_choices(&mut options, level.as_slice());
+        self.starting_settings.insert(harness.to_string(), options);
     }
 
     /// `harness`'s model setting as it last offered it, if it has one.
@@ -368,6 +419,7 @@ impl AppState {
         }
         self.agent_settings
             .insert(harness.to_string(), options.to_vec());
+        self.refresh_starting(harness);
         if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.agent_settings))
         {
             store.set_setting(AGENT_SETTINGS_KEY, &json);
@@ -647,6 +699,12 @@ pub fn init_for_tests(cx: &mut App) {
     cx.set_global(AppState::new(None));
 }
 
+/// The same, with somewhere to save things.
+#[cfg(test)]
+pub fn init_with_store_for_tests(store: Store, cx: &mut App) {
+    cx.set_global(AppState::new(Some(store)));
+}
+
 pub fn init(cx: &mut App) {
     let store = open_store();
     if let Some(store) = store.clone() {
@@ -701,6 +759,12 @@ pub fn init(cx: &mut App) {
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
+        state.levels = store
+            .setting(LEVELS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
         state.can_sign_out = store
             .setting(SIGN_OUT_KEY)
             .ok()
@@ -731,6 +795,10 @@ pub fn init(cx: &mut App) {
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
+    }
+    let known: Vec<String> = state.agent_settings.keys().cloned().collect();
+    for harness in known {
+        state.refresh_starting(&harness);
     }
     state.rebuild();
     let stale = state
@@ -873,8 +941,24 @@ pub fn install_task(id: &str, env: Option<Environment>, cx: &mut App) -> Option<
 }
 
 /// Helm's data folder (`HELM_DATA_DIR`, or the platform's config folder).
+#[cfg(not(test))]
 pub fn data_dir() -> Option<PathBuf> {
     Some(helm_store::default_path()?.parent()?.to_path_buf())
+}
+
+/// A test keeps out of the real one.
+#[cfg(test)]
+pub fn data_dir() -> Option<PathBuf> {
+    Some(folder_for_tests().join("data"))
+}
+
+/// A folder of the running test's own, which goes away with it.
+#[cfg(test)]
+pub fn folder_for_tests() -> PathBuf {
+    thread_local! {
+        static FOLDER: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    FOLDER.with(|folder| folder.path().canonicalize().unwrap())
 }
 
 /// Where Helm installs agents it downloads: `<data>/harnesses`.

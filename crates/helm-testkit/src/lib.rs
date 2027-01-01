@@ -25,6 +25,22 @@
 //!   Helm's MCP tools, do the first one, and tell everyone. A lead's kickoff
 //!   (it mentions `worker_spawn`) plans two tasks and starts a worker for each.
 //! - `Your task from` (a worker's brief): write the task's file and complete it.
+//! - `Work on T` (an issue from a board): run the tests (asking permission),
+//!   write the issue's file and complete it. With `ask first` it asks for a
+//!   decision and waits for the answer; with `give up` it says it's stuck; with
+//!   `stop early` it has to be told to go on; and with `same file` it changes a
+//!   file others change too, so that branches conflict. A backquoted command in
+//!   the issue is asked for in place of `cargo test`.
+//! - `moments from the project` (a run that learns for the CTO): record a
+//!   principle for each message with "always" or "never" in it, and a decision
+//!   for each option that was picked, or note that it was seen again.
+//! - `An agent working on the project` (a question for the CTO): look it up,
+//!   pick the option a record names, or leave it to the human with a guess.
+//! - `It wants to run this` (a command for the CTO): allow `fmt`, refuse
+//!   `install`, leave the rest to the human.
+//! - `An agent finished this issue` (work for the CTO): find it good, but send
+//!   it back once when the issue says `needs work`, and leave it to the human
+//!   when it says `a matter of taste`.
 //! - A lead's delivery saying a worker finished: diff and merge its work, then
 //!   finish the swarm once every worker is merged.
 //! - `Tasks ready to claim` (a Helm note): claim the first task it can, run
@@ -97,6 +113,35 @@ pub mod keywords {
     pub const DELIVERY: &str = "<helm-messages>";
     pub const LEAD_KICKOFF: &str = "worker_spawn";
     pub const WORKER_BRIEF: &str = "Your task from";
+    /// How the prompt for an issue on a board starts.
+    pub const ISSUE_BRIEF: &str = "Work on T";
+    /// In an issue: ask for a decision before doing it.
+    pub const ISSUE_ASK: &str = "ask first";
+    pub const ISSUE_STUCK: &str = "give up";
+    /// In an issue: end the turn without finishing, until told to go on.
+    pub const ISSUE_STOP: &str = "stop early";
+    /// In an issue: change the file every such issue changes.
+    pub const ISSUE_CLASH: &str = "same file";
+    pub const ISSUE_ANSWER: &str = "The answer to your question";
+    pub const ISSUE_NUDGE: &str = "the issue isn't finished";
+    pub const ISSUE_BACK: &str = "wants changes";
+    pub const ISSUE_CONFLICT: &str = "Your work conflicts with";
+    pub const ISSUE_ON: &str = "Carry on";
+    /// In the prompt of a run that learns how the human decides.
+    pub const LEARN: &str = " moments from the project ";
+    /// In the prompt of a run that decides like them.
+    pub const DECIDE: &str = "An agent working on the project ";
+    /// In the prompt of a run that judges a command.
+    pub const JUDGE: &str = "It wants to run this in the issue's own folder:";
+    /// In the prompt of a run that looks at finished work.
+    pub const LOOK: &str = "An agent finished this issue in the project ";
+    /// In an issue that asks first: its question would be hard to undo.
+    pub const ISSUE_HARD: &str = "for good";
+    /// In an issue: its work is sent back once.
+    pub const ISSUE_NEEDS_WORK: &str = "needs work";
+    /// In an issue: its work is left to the human.
+    pub const ISSUE_UNSURE: &str = "a matter of taste";
+    pub const ISSUE_CHANGED: &str = "changed the answer to your question";
 }
 
 pub mod mcp {

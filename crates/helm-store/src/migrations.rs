@@ -102,6 +102,121 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         reviewed_at INTEGER
     );
     "#,
+    // v5: each project's board, as one JSON document: its issues, who has
+    // which, and what agents may run.
+    r#"
+    CREATE TABLE boards (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        data       TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    "#,
+    // v6: what the CTO knows. `cto_moments` is what past sessions showed,
+    // `cto_records` what was learned from it, and `cto_search` finds those by
+    // their words. `cto_files` is which sessions were read, and `cto_trials`
+    // how it did on questions the human had answered.
+    r#"
+    CREATE TABLE cto_files (
+        path     TEXT PRIMARY KEY,
+        size     INTEGER NOT NULL,
+        modified INTEGER NOT NULL
+    );
+
+    CREATE TABLE cto_moments (
+        id      TEXT PRIMARY KEY,
+        project TEXT NOT NULL,
+        at      INTEGER NOT NULL,
+        learned INTEGER NOT NULL DEFAULT 0,
+        data    TEXT NOT NULL
+    );
+    CREATE INDEX cto_moments_by_project ON cto_moments(project);
+
+    CREATE TABLE cto_records (
+        id   INTEGER PRIMARY KEY,
+        data TEXT NOT NULL
+    );
+
+    CREATE TABLE cto_links (
+        data TEXT PRIMARY KEY
+    );
+
+    CREATE VIRTUAL TABLE cto_search USING fts5(
+        title, body, topics, tokenize = 'porter unicode61'
+    );
+
+    CREATE TABLE cto_trials (
+        moment TEXT PRIMARY KEY,
+        data   TEXT NOT NULL
+    );
+    "#,
+    // v7: what the CTO decided for agents on the boards, and what the human
+    // changed of that.
+    r#"
+    CREATE TABLE cto_rulings (
+        id   INTEGER PRIMARY KEY,
+        at   INTEGER NOT NULL,
+        data TEXT NOT NULL
+    );
+    "#,
+    // v8: the log of what the CTO decided. An entry is never changed, and no
+    // number is used twice, so that a gap shows. `decision_log_quotes` has
+    // the moments entries rest on, apart from them so that the human can have
+    // those forgotten. It starts with the decisions made so far, without what
+    // wasn't kept about them.
+    r#"
+    CREATE TABLE decision_log (
+        id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        at      INTEGER NOT NULL,
+        project TEXT NOT NULL,
+        data    TEXT NOT NULL
+    );
+    CREATE TRIGGER decision_log_stays BEFORE UPDATE ON decision_log
+    BEGIN
+        SELECT RAISE(ABORT, 'an entry of the decision log is never changed');
+    END;
+
+    CREATE TABLE decision_log_quotes (
+        moment  TEXT PRIMARY KEY,
+        project TEXT NOT NULL,
+        data    TEXT NOT NULL
+    );
+
+    INSERT INTO decision_log (at, project, data)
+    SELECT at, project, data FROM (
+        SELECT
+            at,
+            0 AS later,
+            id,
+            json_extract(data, '$.project') AS project,
+            json_object(
+                'at', at,
+                'board', json_extract(data, '$.board'),
+                'project', json_extract(data, '$.project'),
+                'entry', 'decision',
+                'ruled', json_remove(data, '$.overruled')
+            ) AS data
+        FROM cto_rulings
+        UNION ALL
+        SELECT
+            json_extract(data, '$.overruled.at'),
+            1,
+            id,
+            json_extract(data, '$.project'),
+            json_object(
+                'at', json_extract(data, '$.overruled.at'),
+                'board', json_extract(data, '$.board'),
+                'project', json_extract(data, '$.project'),
+                'entry', 'changed',
+                'ruling', id,
+                'issue', json_extract(data, '$.issue'),
+                'was', '',
+                'to', json_extract(data, '$.overruled.to')
+            )
+        FROM cto_rulings
+        WHERE json_type(data, '$.overruled') = 'object'
+    )
+    ORDER BY at, later, id;
+    "#,
 ];
 
 #[cfg(test)]

@@ -79,7 +79,7 @@ pub struct Task {
     /// The handle working on it.
     #[serde(default)]
     pub owner: Option<String>,
-    /// Tasks that must be done before this one can be claimed.
+    /// Tasks that must be done, or cancelled, before this one can be claimed.
     #[serde(default)]
     pub deps: Vec<u32>,
     pub created_by: String,
@@ -187,8 +187,8 @@ impl Actor<'_> {
     }
 }
 
-const MAX_TITLE: usize = 200;
-const MAX_DETAIL: usize = 8 * 1024;
+pub const MAX_TITLE: usize = 200;
+pub const MAX_DETAIL: usize = 8 * 1024;
 const MAX_NOTE: usize = 4 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,16 +215,37 @@ impl TaskBoard {
         })
     }
 
-    /// Dependencies of `task` that aren't done yet.
+    /// Dependencies of `task` that are still to be done. One that was
+    /// cancelled never will be, so nothing waits for it.
     pub fn waiting_on(&self, task: &Task) -> Vec<u32> {
         task.deps
             .iter()
             .copied()
-            .filter(|dep| {
-                self.get(*dep)
-                    .is_none_or(|dep| dep.status != TaskStatus::Done)
-            })
+            .filter(|dep| self.get(*dep).is_some_and(|dep| !dep.status.is_closed()))
             .collect()
+    }
+
+    /// Whether `number` can't start before `other` is done, however many
+    /// tasks are in between.
+    pub fn waits_for(&self, number: u32, other: u32) -> bool {
+        let mut seen = Vec::new();
+        let mut next = vec![number];
+        while let Some(number) = next.pop() {
+            for dep in self
+                .get(number)
+                .map(|task| self.waiting_on(task))
+                .unwrap_or_default()
+            {
+                if dep == other {
+                    return true;
+                }
+                if !seen.contains(&dep) {
+                    seen.push(dep);
+                    next.push(dep);
+                }
+            }
+        }
+        false
     }
 
     /// Tasks that could be claimed right now.
@@ -258,28 +279,9 @@ impl TaskBoard {
         deps: &[u32],
         now: i64,
     ) -> Result<u32, BoardError> {
-        let title = title.trim();
-        if title.is_empty() {
-            return Err(BoardError::Invalid("A task needs a title.".into()));
-        }
-        if title.chars().count() > MAX_TITLE {
-            return Err(BoardError::Invalid(format!(
-                "Keep the title under {MAX_TITLE} characters; put the rest in the detail."
-            )));
-        }
-        if detail.len() > MAX_DETAIL {
-            return Err(BoardError::Invalid(format!(
-                "The detail is too long (over {} KB).",
-                MAX_DETAIL / 1024
-            )));
-        }
-        if let Some(missing) = deps.iter().find(|dep| self.get(**dep).is_none()) {
-            return Err(BoardError::BadDependency(*missing));
-        }
+        let title = checked(title, detail)?;
+        let deps = self.known(deps)?;
         let number = self.tasks.iter().map(|task| task.number).max().unwrap_or(0) + 1;
-        let mut deps = deps.to_vec();
-        deps.sort_unstable();
-        deps.dedup();
         self.tasks.push(Task {
             number,
             title: title.to_string(),
@@ -295,6 +297,53 @@ impl TaskBoard {
             version: 1,
         });
         Ok(number)
+    }
+
+    /// Changes what a task to do says.
+    pub fn edit(
+        &mut self,
+        number: u32,
+        title: &str,
+        detail: &str,
+        now: i64,
+    ) -> Result<(), BoardError> {
+        let title = checked(title, detail)?.to_string();
+        let task = self.get_mut(number)?;
+        task.title = title;
+        task.detail = detail.trim().to_string();
+        touch(task, now);
+        Ok(())
+    }
+
+    /// Changes what has to be done before a task.
+    pub fn set_deps(&mut self, number: u32, deps: &[u32], now: i64) -> Result<(), BoardError> {
+        let deps = self.known(deps)?;
+        for dep in &deps {
+            // A closed one holds nothing up, whatever it waited for.
+            let open = self.get(*dep).is_some_and(|dep| !dep.status.is_closed());
+            if *dep == number || (open && self.waits_for(*dep, number)) {
+                return Err(BoardError::Invalid(format!(
+                    "T{number} can't wait for T{dep}: neither would ever start."
+                )));
+            }
+        }
+        let task = self.get_mut(number)?;
+        if task.deps != deps {
+            task.deps = deps;
+            touch(task, now);
+        }
+        Ok(())
+    }
+
+    /// `deps` in order, each once, if they all exist.
+    fn known(&self, deps: &[u32]) -> Result<Vec<u32>, BoardError> {
+        if let Some(missing) = deps.iter().find(|dep| self.get(**dep).is_none()) {
+            return Err(BoardError::BadDependency(*missing));
+        }
+        let mut deps = deps.to_vec();
+        deps.sort_unstable();
+        deps.dedup();
+        Ok(deps)
     }
 
     /// Takes a task for `handle`. Fails if it isn't free to take.
@@ -471,6 +520,26 @@ impl TaskBoard {
         touch(task, now);
         Ok(())
     }
+}
+
+/// The title without space around it, if both can be used.
+fn checked<'a>(title: &'a str, detail: &str) -> Result<&'a str, BoardError> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(BoardError::Invalid("A task needs a title.".into()));
+    }
+    if title.chars().count() > MAX_TITLE {
+        return Err(BoardError::Invalid(format!(
+            "Keep the title under {MAX_TITLE} characters; put the rest in the detail."
+        )));
+    }
+    if detail.len() > MAX_DETAIL {
+        return Err(BoardError::Invalid(format!(
+            "The detail is too long (over {} KB).",
+            MAX_DETAIL / 1024
+        )));
+    }
+    Ok(title)
 }
 
 fn check_owner(task: &Task, actor: Actor<'_>) -> Result<(), BoardError> {

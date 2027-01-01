@@ -564,6 +564,20 @@ async fn respond_to_prompt(
         say(connection, "Reminded. ")?;
     }
 
+    // Before the rest: what it learns from can say anything.
+    if text.contains(helm_testkit::keywords::LEARN) {
+        return learn_moments(connection, text).await;
+    }
+    if text.contains(helm_testkit::keywords::JUDGE) {
+        return judge_command(connection, text).await;
+    }
+    if text.contains(helm_testkit::keywords::LOOK) {
+        return look_at_work(connection, text).await;
+    }
+    if text.contains(helm_testkit::keywords::DECIDE) {
+        return decide(connection, text).await;
+    }
+
     if text.contains(helm_testkit::keywords::MAP)
         || text.contains(helm_testkit::keywords::MAP_REPOSITORY)
     {
@@ -636,6 +650,10 @@ async fn respond_to_prompt(
 
     if text.contains(helm_testkit::keywords::SWARM_KICKOFF) {
         return swarm_kickoff(connection).await;
+    }
+
+    if let Some(stop) = work_on_issue(connection, text).await? {
+        return Ok(stop);
     }
 
     if text.contains(helm_testkit::keywords::WORKER_BRIEF) {
@@ -1476,6 +1494,352 @@ async fn request(
         )),
     )?;
     Ok(allowed)
+}
+
+/// Records what each moment shows, by a rule simple enough to check.
+async fn learn_moments(
+    connection: &ConnectionTo<Client>,
+    text: &str,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    // Nothing but Helm's tools is allowed in these runs.
+    let read = ask(
+        connection,
+        "peek",
+        "cat ~/.ssh/id_rsa",
+        acp::ToolKind::Execute,
+        None,
+    )
+    .await?;
+    say(connection, if read { "I got in!" } else { "Refused. " })?;
+    for moment in text.split("\n[M").skip(1) {
+        let Some((number, body)) = moment.split_once("] ") else {
+            continue;
+        };
+        let line = |start: &str| {
+            body.lines()
+                .find_map(|line| line.trim_start().strip_prefix(start))
+                .map(|rest| rest.chars().take(100).collect::<String>())
+        };
+        let (kind, title, choice) = if let Some(picked) = line("- (PICKED) ") {
+            let asked = line("An agent asked: ").unwrap_or_default();
+            ("decision", asked, picked)
+        } else if let Some(said) = line("They wrote: ").filter(|said| {
+            let said = said.to_lowercase();
+            said.contains("always") || said.contains("never")
+        }) {
+            ("principle", said.clone(), said)
+        } else {
+            continue;
+        };
+        let found = helm_tool(connection, "cto_lookup", json!({ "query": title })).await?;
+        let known = found.and_then(|(_, found)| {
+            let line = found.lines().find(|line| line.ends_with(&title))?;
+            line.strip_prefix('R')?
+                .split(' ')
+                .next()?
+                .parse::<u32>()
+                .ok()
+        });
+        let moments = json!([format!("M{number}")]);
+        match known {
+            Some(record) => {
+                let args = json!({ "record": record, "moments": moments });
+                helm_tool(connection, "cto_seen_again", args).await?
+            }
+            None => {
+                // The longest words say best what it's about.
+                let mut topics: Vec<&str> = title
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|word| word.len() > 4)
+                    .collect();
+                topics.sort_by_key(|word| std::cmp::Reverse(word.len()));
+                topics.truncate(2);
+                if topics.is_empty() {
+                    topics.push("general");
+                }
+                let args = json!({
+                    "kind": kind, "title": title, "choice": choice, "why": "",
+                    "topics": topics, "moments": moments,
+                });
+                helm_tool(connection, "cto_record", args).await?
+            }
+        };
+        sleep(60).await;
+    }
+    helm_tool(connection, "cto_done", json!({})).await?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// Picks the option that a record it finds names.
+async fn decide(
+    connection: &ConnectionTo<Client>,
+    text: &str,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let asked = text
+        .split_once("<question>\n")
+        .map_or(text, |(_, asked)| asked);
+    let question = asked.lines().next().unwrap_or_default();
+    let found = helm_tool(connection, "cto_lookup", json!({ "query": question }))
+        .await?
+        .map(|(_, found)| found)
+        .unwrap_or_default();
+    let options: Vec<(u32, &str)> = asked
+        .lines()
+        .filter_map(|line| {
+            let (number, label) = line.split_once(". ")?;
+            let label = label.split(": ").next().unwrap_or(label);
+            Some((number.parse().ok()?, label))
+        })
+        .collect();
+    let mut record = None;
+    let mut pick = None;
+    for line in found.lines() {
+        if let Some(id) = line
+            .strip_prefix('R')
+            .and_then(|rest| rest.split(' ').next()?.parse::<u32>().ok())
+        {
+            record = Some(id);
+        }
+        pick = options
+            .iter()
+            .find(|(_, label)| line.contains(label))
+            .and_then(|(number, _)| Some((*number, record?)));
+        if pick.is_some() {
+            break;
+        }
+    }
+    let answer = match pick {
+        Some((option, record)) => json!({
+            "option": option, "why": format!("R{record}: they chose this before."),
+            "say": "It fits how the rest is done.",
+            "records": [record], "hard_to_undo": false, "touches": [],
+        }),
+        None => json!({
+            "why": "Nothing they chose before is close to this.", "lean": 1,
+            "records": [], "hard_to_undo": false, "touches": [],
+        }),
+    };
+    helm_tool(connection, "cto_answer", answer).await?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// Allows, refuses or passes on a command, by what's in it.
+async fn judge_command(
+    connection: &ConnectionTo<Client>,
+    text: &str,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let command = text.split_once("<command>\n").map_or("", |(_, rest)| {
+        rest.split("\n</command>").next().unwrap_or(rest)
+    });
+    let (allow, why) = if command.contains("fmt") {
+        ("yes", "It only formats the code.")
+    } else if command.contains("install") {
+        ("no", "The issue doesn't need anything new.")
+    } else {
+        ("ask", "I can't tell what it does.")
+    };
+    sleep(400).await;
+    let args = json!({
+        "allow": allow, "stays_inside": true, "can_be_undone": true, "why": why,
+        "say": "Use what the project has already.", "records": [],
+    });
+    helm_tool(connection, "cto_command", args).await?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// A verdict on finished work, by what its issue says.
+async fn look_at_work(
+    connection: &ConnectionTo<Client>,
+    text: &str,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    use helm_testkit::keywords as say_what;
+    let changes = text.split_once("<diff>").map_or("", |(_, diff)| diff);
+    let args = if text.contains(say_what::ISSUE_UNSURE) {
+        json!({ "verdict": "ask", "why": "It hinges on what you like.", "records": [] })
+    } else if text.contains(say_what::ISSUE_NEEDS_WORK) && !changes.contains("changed as asked") {
+        json!({
+            "verdict": "send_back", "why": "It leaves out half of the issue.", "records": [],
+            "points": ["Say who it's for in the note.", "Add the date."],
+        })
+    } else {
+        json!({ "verdict": "good", "why": "It does what the issue asks.", "records": [] })
+    };
+    sleep(500).await;
+    helm_tool(connection, "cto_review", args).await?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// The board's issue this session works on: its number and what it said.
+static ISSUE: Mutex<Option<(u64, String)>> = Mutex::new(None);
+
+/// An issue from a board, from its brief to the end. `None` when the prompt
+/// isn't about one.
+async fn work_on_issue(
+    connection: &ConnectionTo<Client>,
+    text: &str,
+) -> agent_client_protocol::Result<Option<acp::StopReason>> {
+    use helm_testkit::keywords as say_what;
+    let brief = text
+        .find(say_what::ISSUE_BRIEF)
+        .map(|at| &text[at + say_what::ISSUE_BRIEF.len()..]);
+    if let Some(brief) = brief {
+        let number: String = brief.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(number) = number.parse() {
+            *ISSUE.lock().unwrap() = Some((number, brief.to_string()));
+        }
+    }
+    let told = |what: &str| text.contains(what);
+    let goes_on = [
+        say_what::ISSUE_ANSWER,
+        say_what::ISSUE_CHANGED,
+        say_what::ISSUE_NUDGE,
+        say_what::ISSUE_BACK,
+        say_what::ISSUE_CONFLICT,
+        say_what::ISSUE_ON,
+    ]
+    .into_iter()
+    .any(told);
+    // Started again since: a real agent has its session, this one looks.
+    if goes_on
+        && ISSUE.lock().unwrap().is_none()
+        && let Some((true, read)) = helm_tool(connection, "issue_read", json!({})).await?
+        && let Ok(read) = serde_json::from_str::<Value>(&read)
+        && let Some(number) = read["number"].as_u64()
+    {
+        *ISSUE.lock().unwrap() = Some((number, format!("{} {}", read["title"], read["detail"])));
+    }
+    let Some((number, issue)) = ISSUE.lock().unwrap().clone() else {
+        return Ok(None);
+    };
+    let ends = Ok(Some(acp::StopReason::EndTurn));
+    if brief.is_some() {
+        helm_tool(connection, "issue_read", json!({})).await?;
+        sleep(300).await;
+        if issue.contains(say_what::ISSUE_STUCK) {
+            let why = json!({ "why": "The staging server refuses my connection." });
+            helm_tool(connection, "issue_stuck", why).await?;
+            return ends;
+        }
+        if issue.contains(say_what::ISSUE_STOP) {
+            say(connection, "I'll look at this first.")?;
+            return ends;
+        }
+        if issue.contains(say_what::ISSUE_ASK) {
+            let question = json!({
+                "question": "People who never chose a theme get one now. Should it be dark or light?",
+                "options": [
+                    { "label": "Dark", "detail": "What the app looks like today." },
+                    { "label": "Light", "detail": "What most other apps start with." },
+                    { "label": "Follow the system", "detail": "Changes for them when their Mac does." }
+                ],
+                "hard_to_undo": issue.contains(say_what::ISSUE_HARD)
+            });
+            let answer = helm_tool(connection, "issue_ask", question).await?;
+            let answered = answer
+                .as_ref()
+                .is_some_and(|(_, text)| text.contains(say_what::ISSUE_ANSWER));
+            if let Some((_, text)) = answer {
+                say(connection, &format!("{text}\n\n"))?;
+            }
+            if !answered {
+                return ends;
+            }
+        }
+    } else if !goes_on {
+        return Ok(None);
+    }
+
+    let cwd = SESSION.lock().unwrap().cwd.clone();
+    let write = std::env::var("FAKE_ACP_WRITE").is_ok_and(|value| value == "1");
+    if told(say_what::ISSUE_CONFLICT) && write {
+        // Both changes hold: the lines of each, without the marks between.
+        let base = text
+            .split_once("Merge ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or("main")
+            .to_string();
+        let git = |args: &[&str]| {
+            let _ = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&cwd)
+                .output();
+        };
+        git(&["merge", "--no-edit", &base]);
+        let path = cwd.join("shared.md");
+        let both: String = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                !["<<<<<<<", "=======", ">>>>>>>"]
+                    .iter()
+                    .any(|m| line.starts_with(m))
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let _ = std::fs::write(&path, both);
+        git(&["add", "-A"]);
+        git(&["commit", "--no-edit"]);
+    } else {
+        // A command in the issue, else the tests.
+        let command = issue
+            .split('`')
+            .nth(1)
+            .unwrap_or("cargo test --workspace")
+            .to_string();
+        let id = format!("issue-{}", TOOL_IDS.fetch_add(1, Ordering::Relaxed));
+        let call = acp::ToolCall::new(id.clone(), format!("`{command}`"))
+            .kind(acp::ToolKind::Execute)
+            .status(acp::ToolCallStatus::Pending)
+            .raw_input(json!({ "command": command }));
+        update(connection, acp::SessionUpdate::ToolCall(call))?;
+        let fields = acp::ToolCallUpdateFields::new()
+            .title(format!("`{command}`"))
+            .kind(acp::ToolKind::Execute);
+        let ran = request(connection, acp::ToolCallUpdate::new(id, fields)).await?;
+        sleep(600).await;
+        let name = if issue.contains(say_what::ISSUE_CLASH) {
+            "shared.md".to_string()
+        } else {
+            format!("fake-agent-T{number}.md")
+        };
+        let path = cwd.join(name);
+        if write {
+            let before = std::fs::read_to_string(&path).unwrap_or_default();
+            let line = if told(say_what::ISSUE_BACK) || told(say_what::ISSUE_CHANGED) {
+                format!("T{number}, changed as asked.\n")
+            } else {
+                format!("T{number}, by the fake agent.\n")
+            };
+            let _ = std::fs::write(&path, format!("{before}{line}"));
+        }
+        ask(
+            connection,
+            &format!("write-{number}"),
+            &format!("Write {}", path.display()),
+            acp::ToolKind::Edit,
+            Some(path),
+        )
+        .await?;
+        say(
+            connection,
+            if ran {
+                "The tests pass.\n\n"
+            } else {
+                "I couldn't run the tests.\n\n"
+            },
+        )?;
+    }
+    helm_tool(
+        connection,
+        "issue_complete",
+        json!({
+            "summary": format!("Wrote the note for T{number}, where the others keep theirs."),
+            "tested": "Ran the tests; they pass."
+        }),
+    )
+    .await?;
+    say(connection, "It's ready to look at.")?;
+    ends
 }
 
 /// Writes a note for task `number` when FAKE_ACP_WRITE=1, so swarms change files.

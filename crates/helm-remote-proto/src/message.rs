@@ -7,7 +7,8 @@ use helm_core::{Item, ProjectId, SwarmId, ThreadEvent, ThreadId, ToolCall, Trans
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Address, Bytes, DiffSide, GitRoot, GitStatus, HarnessInfo, HostInfo, Overview, Review, Signed,
+    Address, AgentChoice, Bytes, DiffSide, GitRoot, GitStatus, HarnessInfo, HostInfo, IssueDetail,
+    IssueStep, Overview, RecordDetail, RecordInfo, Review, RulingInfo, SeatPick, Signed, Switch,
     ThreadInfo, ThreadState, WaitingItem,
 };
 
@@ -178,6 +179,98 @@ pub enum Request {
         paths: Vec<String>,
     },
 
+    /// Makes a project's board, if it has none yet; it's in the lists then.
+    OpenBoard {
+        project: ProjectId,
+    },
+    /// Everything about one issue.
+    Issue {
+        project: ProjectId,
+        number: u32,
+    },
+    /// What merging a finished one would bring in.
+    IssueReview {
+        project: ProjectId,
+        number: u32,
+    },
+    /// One file of that, as it was in the review.
+    IssueDiff {
+        project: ProjectId,
+        number: u32,
+        work: WorkSnapshot,
+        path: String,
+    },
+    AddIssue(NewIssue),
+    /// Changes what one asks for that hasn't started.
+    EditIssue {
+        project: ProjectId,
+        number: u32,
+        title: String,
+        detail: String,
+        /// As in [`NewIssue::agent`].
+        #[serde(default)]
+        agent: Option<AgentChoice>,
+    },
+    ChangeIssue {
+        project: ProjectId,
+        number: u32,
+        step: IssueStep,
+        /// What the human says with it.
+        #[serde(default)]
+        text: String,
+    },
+    AnswerQuestion {
+        project: ProjectId,
+        number: u32,
+        question: u64,
+        /// One of its options, by its place.
+        #[serde(default)]
+        choice: Option<u32>,
+        /// What they say with that, or instead of it.
+        #[serde(default)]
+        text: String,
+    },
+    StartBoard {
+        project: ProjectId,
+    },
+    PauseBoard {
+        project: ProjectId,
+    },
+    /// Who works on a board, in order. A place that isn't named is gone.
+    SetSeats {
+        project: ProjectId,
+        agents: Vec<SeatPick>,
+    },
+    /// Has agents ask again before they run a command. Allowing one needs a
+    /// signature.
+    RemoveCommand {
+        project: ProjectId,
+        command: String,
+    },
+    /// Switching the same thing on needs a signature.
+    SwitchOff {
+        what: Switch,
+    },
+
+    /// What Delegate decided lately, the latest first.
+    Rulings,
+    /// Changes one of those, unless that needs a signature.
+    Overrule {
+        ruling: u64,
+        #[serde(default)]
+        choice: Option<u32>,
+        #[serde(default)]
+        text: String,
+    },
+    /// What Delegate goes by: all of it, or what fits these words.
+    Records {
+        #[serde(default)]
+        query: String,
+    },
+    Record {
+        id: u32,
+    },
+
     /// An [`crate::Action`] and the human's signatures.
     Signed(Signed),
 }
@@ -199,6 +292,13 @@ impl Request {
             | Request::GitDiff { .. }
             | Request::FolderReview { .. }
             | Request::FolderDiff { .. }
+            | Request::OpenBoard { .. }
+            | Request::Issue { .. }
+            | Request::IssueReview { .. }
+            | Request::IssueDiff { .. }
+            | Request::Rulings
+            | Request::Records { .. }
+            | Request::Record { .. }
             // Described by the action it holds.
             | Request::Signed(_) => return None,
             Request::SendPrompt { .. } => "Send a message to a thread",
@@ -213,6 +313,28 @@ impl Request {
             Request::PauseSwarm { .. } => "Pause a swarm",
             Request::Stage { .. } => "Stage files",
             Request::Unstage { .. } => "Unstage files",
+            Request::AddIssue(_) => "Add an issue",
+            Request::EditIssue { .. } => "Change an issue",
+            Request::ChangeIssue { step, .. } => match step {
+                IssueStep::Later => "Set an issue aside",
+                IssueStep::Ready => "Put an issue in line",
+                IssueStep::Next => "Put an issue first",
+                IssueStep::Stop => "Stop an issue's agent",
+                IssueStep::GoOn => "Have a stuck issue go on",
+                IssueStep::SendBack => "Send an issue's work back",
+                IssueStep::Cancel => "Cancel an issue",
+            },
+            Request::AnswerQuestion { .. } => "Answer an issue's question",
+            Request::StartBoard { .. } => "Start a board",
+            Request::PauseBoard { .. } => "Pause a board",
+            Request::SetSeats { .. } => "Choose a board's agents",
+            Request::RemoveCommand { .. } => "Take back an allowed command",
+            Request::SwitchOff { what } => match what {
+                Switch::Auto { .. } => "Switch off Auto on a board",
+                Switch::BoardDelegate { .. } => "Switch off Delegate on a board",
+                Switch::Delegate => "Switch off Delegate",
+            },
+            Request::Overrule { .. } => "Overrule Delegate",
         })
     }
 }
@@ -227,6 +349,24 @@ pub struct NewThread {
     pub reasoning: Option<String>,
     /// The first message.
     pub text: String,
+}
+
+/// An issue for a project's board.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewIssue {
+    pub project: ProjectId,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    /// Set aside for now.
+    #[serde(default)]
+    pub later: bool,
+    /// The issues to wait for.
+    #[serde(default)]
+    pub after: Vec<u32>,
+    /// What its agent runs on. `None` leaves that to the board.
+    #[serde(default)]
+    pub agent: Option<AgentChoice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -258,6 +398,18 @@ pub enum Response {
     /// Something to show, such as "Pushed main."
     Message {
         text: String,
+    },
+    Issue {
+        issue: Box<IssueDetail>,
+    },
+    Rulings {
+        rulings: Vec<RulingInfo>,
+    },
+    Records {
+        records: Vec<RecordInfo>,
+    },
+    Record {
+        record: Box<RecordDetail>,
     },
 }
 
@@ -402,6 +554,30 @@ mod tests {
                 },
                 path: "src/a.rs".into(),
             },
+            Request::AddIssue(NewIssue {
+                project: ProjectId::new(),
+                title: "Fix the footer".into(),
+                detail: String::new(),
+                later: true,
+                after: vec![2],
+                agent: Some(AgentChoice {
+                    harness: "codex-acp".into(),
+                    model: Some("m".into()),
+                    reasoning: None,
+                }),
+            }),
+            Request::ChangeIssue {
+                project: ProjectId::new(),
+                number: 4,
+                step: IssueStep::SendBack,
+                text: "Keep the old name".into(),
+            },
+            Request::SwitchOff {
+                what: Switch::BoardDelegate {
+                    project: ProjectId::new(),
+                },
+            },
+            Request::Rulings,
             Request::Signed(Signed {
                 action: serde_json::to_string(&Action::Commit {
                     root: GitRoot::Project {
@@ -475,6 +651,40 @@ mod tests {
             nonce: vec![2].into(),
             address: Address::default(),
         });
+    }
+
+    #[test]
+    fn lists_from_a_host_without_boards_still_read() {
+        let old = r#"{"projects":[],"threads":[],"swarms":[],"waiting":[]}"#;
+        let overview: Overview = serde_json::from_str(old).unwrap();
+        assert!(overview.boards.is_empty() && overview.delegate.is_none());
+        // And a phone that knows none reads past them.
+        #[derive(Deserialize)]
+        struct Older {
+            threads: Vec<ThreadInfo>,
+        }
+        let now = serde_json::to_string(&Overview {
+            delegate: Some(crate::DelegateInfo {
+                on: true,
+                records: 3,
+                conflicts: 0,
+                busy: None,
+                score: None,
+                version: u64::MAX,
+            }),
+            ..Overview::default()
+        })
+        .unwrap();
+        let older: Older = serde_json::from_str(&now).unwrap();
+        assert!(older.threads.is_empty());
+        assert_eq!(
+            serde_json::from_str::<Overview>(&now)
+                .unwrap()
+                .delegate
+                .unwrap()
+                .version,
+            u64::MAX
+        );
     }
 
     #[test]

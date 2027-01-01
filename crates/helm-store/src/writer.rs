@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use crate::attachments;
 use crate::coalesce::coalesce;
+use crate::cto::{self, CtoOp};
 use crate::records::{
     ArchDecisionRecord, ProjectRecord, RemoteAuditRecord, RemoteDeviceRecord, ThreadRecord, now_ms,
 };
@@ -46,6 +47,11 @@ pub enum Op {
     },
     ArchiveSwarm(String),
     DeleteSwarm(String),
+    SaveBoard {
+        project_id: String,
+        data: String,
+        updated_at: i64,
+    },
     SetSetting(String, String),
     SaveRemoteDevice(RemoteDeviceRecord),
     RemoteDeviceSeen(String, i64),
@@ -53,6 +59,7 @@ pub enum Op {
     AddRemoteAudit(RemoteAuditRecord),
     SaveArchDecision(ArchDecisionRecord),
     ReviewArchDecision(String, i64),
+    Cto(CtoOp),
     Flush(mpsc::SyncSender<()>),
 }
 
@@ -231,6 +238,20 @@ fn apply_op(
             tx.execute("DELETE FROM swarms WHERE id = ?1", params![id])?;
             deleted.extend(threads);
         }
+        Op::SaveBoard {
+            project_id,
+            data,
+            updated_at,
+        } => {
+            tx.execute(
+                "INSERT INTO boards (project_id, data, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                    data = excluded.data,
+                    updated_at = excluded.updated_at",
+                params![project_id, data, updated_at],
+            )?;
+        }
+        Op::Cto(op) => cto::apply(tx, op)?,
         Op::SetSetting(key, value) => {
             tx.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)

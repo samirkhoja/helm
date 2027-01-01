@@ -523,6 +523,30 @@ impl Transcript {
         (calls >= 2 || end - start >= 3).then_some(start..end)
     }
 
+    /// What the agent is doing, going by its own output since it last said
+    /// something to the human: the heading of what it's thinking about, or
+    /// the kind of tool it's using now.
+    pub fn doing(&self) -> Option<Doing> {
+        let mut using = None;
+        for item in self.items.iter().rev() {
+            match item {
+                Item::Thought { text, .. } => {
+                    if let Some(heading) = thought_heading(text) {
+                        return Some(Doing::Thinking(heading));
+                    }
+                }
+                Item::Tool(call) => {
+                    if using.is_none() && !call.status.is_final() {
+                        using = Some(Doing::Using(call.kind));
+                    }
+                }
+                Item::Permission { .. } | Item::Notice { .. } => {}
+                Item::Agent { .. } | Item::User { .. } | Item::TurnEnd { .. } => break,
+            }
+        }
+        using
+    }
+
     /// The reply a message chunk carries on, if any: the last item when
     /// it's that reply. Agents can also keep streaming a reply while tool
     /// calls (their subagents', say), permission requests and messages the
@@ -590,6 +614,50 @@ impl Transcript {
             }
         }
     }
+}
+
+/// What an agent is doing, for a line that says so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Doing {
+    /// In the agent's own words.
+    Thinking(String),
+    Using(ToolKind),
+}
+
+/// The longest sentence that does as a heading, in characters.
+const MAX_HEADING: usize = 80;
+
+/// What a thought is about, in a few words of its own: its last heading, as
+/// some agents write them (`**Planning the fix**`), or else how its last
+/// paragraph begins, if that's a short sentence. Nothing that's still being
+/// written counts.
+fn thought_heading(text: &str) -> Option<String> {
+    let heading = text.lines().rev().find_map(|line| {
+        let heading = line.trim().strip_prefix("**")?.strip_suffix("**")?.trim();
+        (!heading.is_empty() && !heading.contains("**")).then_some(heading)
+    });
+    let words = match heading {
+        Some(heading) => heading,
+        None => text
+            .rsplit("\n\n")
+            .map(str::trim)
+            .find(|paragraph| !paragraph.is_empty())
+            .and_then(|paragraph| {
+                let line = paragraph.lines().next()?;
+                let end = line
+                    .char_indices()
+                    .find(|(at, c)| {
+                        let rest = &line[at + c.len_utf8()..];
+                        matches!(c, '.' | '!' | '?')
+                            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    })
+                    .map(|(at, _)| at)?;
+                Some(line[..end].trim_start_matches(['#', '-', '*', ' ']))
+            })?,
+    };
+    let words = words.replace('`', "");
+    let length = words.chars().count();
+    (2..=MAX_HEADING).contains(&length).then_some(words)
 }
 
 /// Whether a tool call joins the calls around it in one group: everything
@@ -890,6 +958,67 @@ mod tests {
             message_id: Some(id.into()),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn a_thoughts_heading_is_what_it_is_about() {
+        let about = |text: &str| thought_heading(text);
+        let is = |words: &str| Some(words.to_string());
+        assert_eq!(about("**Planning**\n\nI'll read it.\n"), is("Planning"));
+        assert_eq!(
+            about("**One**\n\nA.\n\n**Fixing `a.rs`**\n\nStill wri"),
+            is("Fixing a.rs")
+        );
+        // Without one, a short first sentence of the last paragraph.
+        assert_eq!(
+            about("First. More.\n\nThe store comes next. It has"),
+            is("The store comes next")
+        );
+        assert_eq!(
+            about("Look in src/main.rs next."),
+            is("Look in src/main.rs next")
+        );
+        // Not while it's being written, and not a whole paragraph.
+        assert_eq!(about("**Planni"), None);
+        assert_eq!(about("The store com"), None);
+        let long = format!("{}.", "long ".repeat(30));
+        assert_eq!(about(&long), None);
+        assert_eq!(about(""), None);
+    }
+
+    #[test]
+    fn says_what_the_agent_is_doing() {
+        let mut t = Transcript::new();
+        t.apply(&prompt(1, "go"));
+        assert_eq!(t.doing(), None);
+        let call = |id: &str, status| {
+            ThreadEvent::ToolCall(ToolCall {
+                id: id.into(),
+                kind: ToolKind::Read,
+                status,
+                ..Default::default()
+            })
+        };
+        t.apply(&call("a", ToolStatus::InProgress));
+        assert_eq!(t.doing(), Some(Doing::Using(ToolKind::Read)));
+        // Done with that, it may be thinking: nothing says so.
+        t.apply(&call("a", ToolStatus::Completed));
+        assert_eq!(t.doing(), None);
+        // Its own words say more than the tool it uses for them.
+        let thought = |text: &str| ThreadEvent::ThoughtChunk {
+            message_id: None,
+            text: text.into(),
+        };
+        t.apply(&thought("**Checking the store**\n\nIt"));
+        t.apply(&call("b", ToolStatus::InProgress));
+        let checking = Doing::Thinking("Checking the store".into());
+        assert_eq!(t.doing(), Some(checking));
+        // What it says to the human is on the screen already.
+        t.apply(&ThreadEvent::AgentMessageChunk {
+            message_id: None,
+            text: "Found it.".into(),
+        });
+        assert_eq!(t.doing(), None);
     }
 
     #[test]

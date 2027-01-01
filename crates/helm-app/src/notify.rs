@@ -50,6 +50,8 @@ pub enum Moment {
     Failed(String),
     /// It waits for the human to approve a tool call; names it.
     NeedsApproval(String),
+    /// An issue on a board needs the human; says what for.
+    Issue(String),
 }
 
 impl Moment {
@@ -75,6 +77,7 @@ impl Moment {
             Moment::Failed(why) if clip(why).is_empty() => "Failed".into(),
             Moment::Failed(why) => format!("Failed: {}", clip(why)),
             Moment::NeedsApproval(what) => format!("Needs approval: {}", clip(what)),
+            Moment::Issue(what) => clip(what),
         }
     }
 }
@@ -105,7 +108,11 @@ pub fn should_tell(
     role: Option<SwarmRole>,
     moment: &Moment,
 ) -> bool {
-    enabled && !in_front && (moment.is_approval() || matches!(role, None | Some(SwarmRole::Lead)))
+    enabled
+        && !in_front
+        && (moment.is_approval()
+            || matches!(moment, Moment::Issue(_))
+            || matches!(role, None | Some(SwarmRole::Lead)))
 }
 
 /// Whether a queued alert still says something true when it's due: the
@@ -113,6 +120,8 @@ pub fn should_tell(
 pub fn still_true(moment: &Moment, busy: bool, awaiting_approval: bool) -> bool {
     match moment {
         Moment::NeedsApproval(_) => awaiting_approval,
+        // Its agent may work on while it waits for an answer.
+        Moment::Issue(_) => true,
         _ => !busy,
     }
 }

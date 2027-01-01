@@ -3944,6 +3944,7 @@ dependencies = [
  "futures",
  "helm-core",
  "libc",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",
@@ -3966,6 +3967,7 @@ dependencies = [
  "helm-core",
  "helm-git",
  "helm-harness",
+ "helm-history",
  "helm-mcp",
  "helm-remote",
  "helm-remote-proto",
@@ -3978,6 +3980,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
+ "pulldown-cmark",
  "qrcode",
  "serde",
  "serde_json",
@@ -4030,6 +4033,19 @@ dependencies = [
  "tracing",
  "ureq",
  "zip",
+]
+
+[[package]]
+name = "helm-history"
+version = "0.2.4"
+dependencies = [
+ "helm-core",
+ "memchr",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -4113,6 +4129,7 @@ dependencies = [
  "anyhow",
  "helm-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",

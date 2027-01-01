@@ -1,0 +1,19 @@
+[package]
+name = "helm-history"
+description = "Finds where the human decided something in past agent sessions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+helm-core.workspace = true
+memchr = "2.8"
+regex = "1"
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27"

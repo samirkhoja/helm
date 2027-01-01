@@ -384,6 +384,107 @@ fn config_option_changes_round_trip() {
 }
 
 #[test]
+fn a_setting_changed_during_a_turn_is_taken_during_it() {
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_OPTIONS", "full")]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+    handle.prompt(1, "slow");
+    for (option_id, value) in [("model", "smart"), ("mode", "plan")] {
+        handle.send(AgentCommand::SetConfig {
+            option_id: option_id.into(),
+            value: value.into(),
+            shown: None,
+        });
+    }
+    let mut transcript = Transcript::new();
+    let mut changed_after_the_end = None;
+    let on = |transcript: &Transcript, id: &str, value: &str| {
+        let mut options = transcript.config.iter();
+        options.any(|option| option.id == id && option.current_value() == Some(value))
+    };
+    while changed_after_the_end.is_none() {
+        let Ok(AgentOutput::Events(events)) = futures::executor::block_on(outputs.recv()) else {
+            continue;
+        };
+        for event in events {
+            transcript.apply(&event);
+            let ended = matches!(event, ThreadEvent::TurnEnded { .. });
+            if on(&transcript, "mode", "plan") || ended {
+                changed_after_the_end = Some(ended);
+                break;
+            }
+        }
+    }
+    assert_eq!(changed_after_the_end, Some(false));
+    // In the order they were made: only the smart model has that mode.
+    assert!(on(&transcript, "model", "smart"));
+
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn an_agent_that_lists_its_models_the_old_way_has_a_model_setting() {
+    let legacy = || AgentLaunch {
+        program: env!("CARGO_BIN_EXE_legacy-acp-agent").into(),
+        ..launch()
+    };
+    for resume in [None, Some("legacy".to_string())] {
+        let (handle, outputs, driver) =
+            start(legacy(), resume, SessionSetup::default()).expect("spawn the agent");
+        let driver = run(driver);
+        let config = loop {
+            match futures::executor::block_on(outputs.recv()).expect("agent output") {
+                AgentOutput::Ready(ready) => break ready.config,
+                AgentOutput::Failed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        };
+        let model = helm_core::model_setting(&config).expect("a model setting");
+        assert_eq!(model.current_value(), Some("auto"));
+        assert_eq!(model.choices()[1].name, "Flash");
+        let (mode, asks) = helm_core::board::asking_mode(&config).expect("a mode that asks");
+        assert_eq!(asks, "default");
+        assert!(helm_core::board::auto_mode(&config).is_none());
+
+        for (option, value) in [(model, "flash"), (mode, "autoEdit")] {
+            handle.send(AgentCommand::SetConfig {
+                option_id: option.id.clone(),
+                value: value.into(),
+                shown: None,
+            });
+        }
+        handle.prompt(1, "which?");
+        let mut transcript = Transcript::new();
+        transcript.config = config.clone();
+        futures::executor::block_on(drive(
+            &outputs,
+            &mut transcript,
+            |_| {},
+            |event| matches!(event, ThreadEvent::TurnEnded { .. }),
+        ));
+        let said = transcript.items().iter().find_map(|item| match item {
+            helm_core::Item::Agent { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(said.as_deref(), Some("flash in autoEdit"));
+        let shown = helm_core::model_setting(&transcript.config).unwrap();
+        assert_eq!(shown.current_value(), Some("flash"));
+
+        // There's nothing to learn from trying each of them.
+        let learned = futures::executor::block_on(learn_models(&handle, &outputs, &config));
+        assert!(learned.commands.is_none());
+        handle.shutdown();
+        driver.join().unwrap();
+    }
+}
+
+#[test]
 fn learns_each_models_reasoning_levels_and_keeps_the_first_as_offered() {
     let (handle, outputs, driver) = start(
         launch_with(&[("FAKE_ACP_OPTIONS", "full"), ("FAKE_ACP_COMMANDS", "1")]),
@@ -392,11 +493,20 @@ fn learns_each_models_reasoning_levels_and_keeps_the_first_as_offered() {
     )
     .expect("spawn fake agent");
     let driver = run(driver);
-    let offered = ready(&outputs).config;
+    // They're listed as the session opens: before it's ready, or after.
+    let mut commands = None;
+    let offered = loop {
+        match futures::executor::block_on(outputs.recv()).expect("agent output") {
+            AgentOutput::Ready(ready) => break ready.config,
+            AgentOutput::Events(events) => {
+                commands = helm_acp::offered_commands(&events).map(<[_]>::to_vec);
+            }
+            other => panic!("expected ready, got {other:?}"),
+        }
+    };
 
     let learned = futures::executor::block_on(learn_models(&handle, &outputs, &offered));
-    // Listed as the session opened, so it came along the way.
-    let commands = learned.commands.expect("its slash commands");
+    let commands = learned.commands.or(commands).expect("its slash commands");
     assert_eq!(commands[0].name, "review");
     let learned = learned.models;
     let levels = |model: &str| -> Vec<String> {
@@ -989,6 +1099,8 @@ mod swarm {
                     handle: handle.into(),
                     role: agent.role,
                 }),
+                issue: None,
+                cto: None,
             })
             .unwrap();
         SessionSetup {
@@ -1169,6 +1281,8 @@ mod swarm {
                 agent: "Fake agent".into(),
                 arch: Some(dir.path().to_path_buf()),
                 member: None,
+                issue: None,
+                cto: None,
             })
             .unwrap();
         let setup = SessionSetup {

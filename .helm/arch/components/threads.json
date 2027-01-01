@@ -1,0 +1,61 @@
+{
+  "name": "Threads",
+  "kind": "module",
+  "summary": "One chat bound to one agent session: its queue, turns, approvals and transcript.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/thread.rs",
+    "crates/helm-app/src/thread_view.rs",
+    "crates/helm-app/src/thread_view",
+    "crates/helm-app/src/handoff.rs",
+    "crates/helm-app/src/attachments.rs",
+    "crates/helm-app/src/completions.rs",
+    "crates/helm-app/src/slash_commands.rs"
+  ],
+  "connections": [
+    {
+      "to": "acp-client",
+      "label": "runs its agent through"
+    },
+    {
+      "to": "transcript",
+      "label": "folds events with"
+    },
+    {
+      "to": "swarm-rules",
+      "label": "checks requests with"
+    },
+    {
+      "to": "boards",
+      "label": "asks what an issue's agent may do"
+    },
+    {
+      "to": "swarms",
+      "label": "gets briefing and tools from"
+    },
+    {
+      "to": "delegate",
+      "label": "gets its runs' briefing from"
+    },
+    {
+      "to": "agent-settings",
+      "label": "gets launches and keys from"
+    },
+    {
+      "to": "arch-tab",
+      "label": "asks if the map is kept"
+    },
+    {
+      "to": "simulator",
+      "label": "offers Xcode's tools from"
+    },
+    {
+      "to": "thread-sync",
+      "label": "keeps a feed for phones in"
+    },
+    {
+      "to": "store",
+      "label": "saves to"
+    }
+  ]
+}

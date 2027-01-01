@@ -27,6 +27,23 @@
 //!   300 ms: `archive` (the open thread), `show` (open every Archived list),
 //!   `restore` or `delete` (the most recently archived thread, without asking),
 //!   or `confirm` (ask to delete it). Clicks go through `HELM_DEV_CLICK`.
+//! - `HELM_DEV_BOARD=<op>@<ms>;…`: on the active project's board at those
+//!   times after launch: `add:<title>[:<detail>]`, `allow:<command>`,
+//!   `auto`, `ask`, `delegate[:off]`,
+//!   `seats:<harness>[=<model>],…`, `agent:T1[:<harness>[=<model>]]`,
+//!   `after:T2[:T1,…]` (what it waits for), `cancel:T1`, `start`, `approve:T1`,
+//!   `answer:T1:<option>` (from 0), `back:T1:<what to change>`, `merge:T1`,
+//!   `show[:T1]`, `new`, `settings`, `import`, or `stages` to print where each
+//!   issue is.
+//! - `HELM_DEV_CTO=<op>@<ms>;…`: on the CTO's page: `open`,
+//!   `agent:<harness>[=<model>]`, `exclude:<project>`, `include:<project>`,
+//!   `start`, `pause`, `resume`, `forget`, `records`, `check`, `sources`,
+//!   `select:<record>`, `search:<words>`, `edit`, `work[:off]`, `again`,
+//!   `rulings`, `overrule[:<option>]` (the newest that can be; without an
+//!   option its form opens), `decided` to print the rulings, `log` to print
+//!   the log of decisions, `clearlog`, or `stage` to print how far it is.
+//! - `HELM_DEV_HISTORY=<dir>`: learn from the made-up sessions in
+//!   `<dir>/claude` and `<dir>/codex` instead of the real ones.
 //! - `HELM_DEV_RESUME=1`: resume swarms that came back paused.
 //! - `HELM_DEV_ARCHIVE=1`: archive finished swarms at startup.
 //! - `HELM_DEV_DELETE_SWARMS=1`: delete every swarm at startup, without asking.
@@ -318,6 +335,30 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
         let _ = window.update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| workspace.dev_palette(query, window, cx))
         });
+    }
+
+    if let Ok(ops) = std::env::var("HELM_DEV_BOARD") {
+        for op in ops.split(';') {
+            let Some((op, at)) = op.rsplit_once('@') else {
+                continue;
+            };
+            let (op, at) = (op.trim().to_string(), at.trim().parse().unwrap_or(0));
+            after(at, window, &workspace, cx, move |workspace, window, cx| {
+                workspace.dev_board(&op, window, cx)
+            });
+        }
+    }
+
+    if let Ok(ops) = std::env::var("HELM_DEV_CTO") {
+        for op in ops.split(';') {
+            let Some((op, at)) = op.rsplit_once('@') else {
+                continue;
+            };
+            let (op, at) = (op.trim().to_string(), at.trim().parse().unwrap_or(0));
+            after(at, window, &workspace, cx, move |workspace, window, cx| {
+                workspace.dev_cto(&op, window, cx)
+            });
+        }
     }
 
     if let Some((text, at)) = timed("HELM_DEV_DRAFT", Some(1000)) {

@@ -15,6 +15,7 @@ helm-core = { path = "crates/helm-core" }
 helm-acp = { path = "crates/helm-acp" }
 helm-arch = { path = "crates/helm-arch" }
 helm-harness = { path = "crates/helm-harness" }
+helm-history = { path = "crates/helm-history" }
 helm-store = { path = "crates/helm-store" }
 helm-git = { path = "crates/helm-git" }
 helm-mcp = { path = "crates/helm-mcp" }

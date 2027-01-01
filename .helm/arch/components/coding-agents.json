@@ -1,0 +1,11 @@
+{
+  "name": "Coding agents",
+  "kind": "external",
+  "summary": "Claude Code, Codex, Gemini CLI and others that speak ACP, each its own process.",
+  "connections": [
+    {
+      "to": "mcp-bridge",
+      "label": "call Helm's tools through"
+    }
+  ]
+}

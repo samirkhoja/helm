@@ -1,0 +1,50 @@
+{
+  "title": "Send a prompt",
+  "steps": [
+    {
+      "from": "threads",
+      "to": "swarms",
+      "label": "Asks for Helm's briefing and tools, if its agent gets any"
+    },
+    {
+      "from": "threads",
+      "to": "agent-settings",
+      "label": "Asks how to start its agent, with your API keys"
+    },
+    {
+      "from": "agent-settings",
+      "to": "agent-catalog",
+      "label": "Finds the agent, or installs it on first use"
+    },
+    {
+      "from": "threads",
+      "to": "acp-client",
+      "label": "Starts the agent, then sends the prompt"
+    },
+    {
+      "from": "acp-client",
+      "to": "coding-agents",
+      "label": "Opens or resumes the session and starts a turn"
+    },
+    {
+      "from": "coding-agents",
+      "to": "acp-client",
+      "label": "Streams replies, tool calls and requests"
+    },
+    {
+      "from": "acp-client",
+      "to": "threads",
+      "label": "Passes them on as Helm's own events"
+    },
+    {
+      "from": "threads",
+      "to": "transcript",
+      "label": "Folds them into what you see"
+    },
+    {
+      "from": "threads",
+      "to": "store",
+      "label": "Saves every event, in small batches"
+    }
+  ]
+}

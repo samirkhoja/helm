@@ -1,0 +1,19 @@
+{
+  "name": "ACP client",
+  "kind": "library",
+  "summary": "Starts an agent, speaks ACP over its stdio, and turns its updates into Helm's events.",
+  "parent": "agent-runner",
+  "paths": [
+    "crates/helm-acp"
+  ],
+  "connections": [
+    {
+      "to": "coding-agents",
+      "label": "starts and talks to"
+    },
+    {
+      "to": "transcript",
+      "label": "turns updates into"
+    }
+  ]
+}

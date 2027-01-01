@@ -284,6 +284,25 @@ pub fn usage_label(usage: &helm_core::TurnUsage) -> String {
     parts.join(" · ")
 }
 
+/// What the agent is doing, in a few words.
+pub fn doing_label(doing: Option<helm_core::Doing>) -> String {
+    use helm_core::Doing;
+    match doing {
+        Some(Doing::Thinking(words)) => words,
+        Some(Doing::Using(kind)) => match kind {
+            ToolKind::Read => "Reading files",
+            ToolKind::Search => "Searching",
+            ToolKind::Execute => "Running a command",
+            ToolKind::Fetch => "Reading a web page",
+            ToolKind::Edit | ToolKind::Delete | ToolKind::Move => "Changing files",
+            ToolKind::Think | ToolKind::SwitchMode => "Working",
+            ToolKind::Other => "Using a tool",
+        }
+        .into(),
+        None => "Working".into(),
+    }
+}
+
 pub fn duration_label(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     if seconds == 0 {
@@ -300,6 +319,15 @@ pub fn display_path(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .map(|relative| relative.display().to_string())
         .unwrap_or_else(|_| path.display().to_string())
+}
+
+/// `path` as text, with the home folder as `~`.
+pub fn home_path(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| Some(path.strip_prefix(home).ok()?.to_path_buf())) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 pub fn mono_block(text: impl Into<SharedString>, cx: &App) -> Div {

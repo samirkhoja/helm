@@ -8,12 +8,14 @@
 
 uniffi::setup_scaffolding!("helm");
 
+mod board;
 mod client;
 mod diff;
 mod markdown;
 mod pairing;
 mod view;
 
+pub use board::*;
 pub use client::*;
 pub use diff::*;
 pub use markdown::*;

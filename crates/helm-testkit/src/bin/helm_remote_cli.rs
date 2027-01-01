@@ -127,6 +127,12 @@ fn run(code: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn number(text: &str) -> Result<u32, String> {
+    text.trim_start_matches('T')
+        .parse()
+        .map_err(|_| "which issue?".into())
+}
+
 fn read_code(argument: &str) -> Result<String, String> {
     if argument.starts_with("HELM") {
         return Ok(argument.to_string());
@@ -366,6 +372,122 @@ impl Phone {
                     matches!(phone.client.link(), Link::Online { .. })
                 })?;
             }
+            // The first project's board, and one of its issues.
+            "board" => {
+                text(self.client.open_board(self.project()?))?;
+                self.wait("the board", |phone| phone.board().is_ok())?;
+                self.show_board()?;
+            }
+            "add" => {
+                let (title, detail) = rest.split_once("::").unwrap_or((rest, ""));
+                text(self.client.add_issue(IssueForm {
+                    project: self.project()?,
+                    title: title.trim().into(),
+                    detail: detail.trim().into(),
+                    later: false,
+                    agent: None,
+                }))?;
+            }
+            "issue" => self.show_issue(number(rest)?)?,
+            "answer" => {
+                let (issue, rest) = rest.split_once(' ').ok_or("answer <issue> <choice>")?;
+                let issue = text(self.client.issue(self.project()?, number(issue)?))?;
+                let question = issue.questions.first().ok_or("it asks nothing")?;
+                let choice = rest.parse().ok();
+                let said = if choice.is_some() { "" } else { rest };
+                text(self.client.answer_question(
+                    self.project()?,
+                    issue.number,
+                    question.id,
+                    choice,
+                    said.into(),
+                ))?;
+            }
+            "step" => {
+                let mut words = rest.splitn(3, ' ');
+                let issue = number(words.next().unwrap_or_default())?;
+                let step = match words.next().unwrap_or_default() {
+                    "later" => IssueStep::Later,
+                    "ready" => IssueStep::Ready,
+                    "next" => IssueStep::Next,
+                    "stop" => IssueStep::Stop,
+                    "go-on" => IssueStep::GoOn,
+                    "send-back" => IssueStep::SendBack,
+                    "cancel" => IssueStep::Cancel,
+                    other => return Err(format!("no such step: {other}")),
+                };
+                let said = words.next().unwrap_or_default().to_string();
+                text(self.client.change_issue(self.project()?, issue, step, said))?;
+            }
+            "look-issue" => {
+                let (project, issue) = (self.project()?, number(rest)?);
+                let review = text(self.client.issue_review(project.clone(), issue))?;
+                for file in &review.files {
+                    let (work, path) = (review.work.clone(), file.path.clone());
+                    let lines = text(self.client.issue_diff(project.clone(), issue, work, path))?;
+                    println!("  {} {} ({} lines)", file.letter, file.path, lines.len());
+                }
+                self.review = Some(review);
+            }
+            "merge-issue" => {
+                let work = self.review.clone().ok_or("look first")?.work;
+                text(
+                    self.client
+                        .merge_issue(self.project()?, number(rest)?, work),
+                )?;
+            }
+            "start-board" => text(self.client.start_board(self.project()?))?,
+            "pause-board" => text(self.client.pause_board(self.project()?))?,
+            "switch" => {
+                let (what, on) = rest.split_once(' ').ok_or("switch <what> on|off")?;
+                let project = self.project()?;
+                let what = match what {
+                    "auto" => Switch::Auto { project },
+                    "board-delegate" => Switch::BoardDelegate { project },
+                    _ => Switch::Delegate,
+                };
+                text(self.client.switch(what, on == "on"))?;
+            }
+            "allow-command" => text(self.client.allow_command(self.project()?, rest.into()))?,
+            "remove-command" => text(self.client.remove_command(self.project()?, rest.into()))?,
+            // What was decided for the human, and what that goes by.
+            "rulings" => {
+                println!("  {:?}", self.client.lists().delegate);
+                for ruling in text(self.client.rulings())? {
+                    println!(
+                        "  {} T{} {:?}: {} → {} ({:?})",
+                        ruling.id,
+                        ruling.issue,
+                        ruling.about,
+                        ruling.text,
+                        ruling.outcome,
+                        ruling.change
+                    );
+                }
+            }
+            "overrule" => {
+                let (id, choice) = rest.split_once(' ').unwrap_or((rest, ""));
+                let ruling = text(self.client.rulings())?
+                    .into_iter()
+                    .find(|ruling| ruling.id.to_string() == id)
+                    .ok_or("no such decision")?;
+                let said = text(
+                    self.client
+                        .overrule(ruling, choice.parse().ok(), String::new()),
+                )?;
+                println!("  {}", said.unwrap_or("done".into()));
+            }
+            "records" => {
+                for record in text(self.client.records(rest.into()))? {
+                    println!("  R{} {}: {}", record.id, record.title, record.choice);
+                }
+            }
+            "wait-board" => self.wait(rest, |phone| {
+                let issues = phone.board().map(|board| board.issues).unwrap_or_default();
+                issues.iter().any(|issue| {
+                    format!("T{} {:?} {}", issue.number, issue.column, issue.line).contains(rest)
+                })
+            })?,
             "link" => println!("  {:?}", self.client.link()),
             "pause" => std::thread::sleep(Duration::from_millis(
                 rest.parse().map_err(|_| "pause <ms>")?,
@@ -435,6 +557,54 @@ impl Phone {
             model: None,
             reasoning: None,
         })
+    }
+
+    fn board(&self) -> Result<BoardRow, String> {
+        let project = self.project()?;
+        let mut boards = self.client.lists().boards.into_iter();
+        boards
+            .find(|board| board.project == project)
+            .ok_or("no board yet".into())
+    }
+
+    fn show_board(&self) -> Result<(), String> {
+        let board = self.board()?;
+        println!(
+            "  {} · auto {} · delegating {:?} · allows {:?}",
+            board.line, board.auto, board.delegating, board.commands
+        );
+        for issue in board.issues {
+            println!(
+                "  T{} {:?} · {} · {}{}",
+                issue.number,
+                issue.column,
+                issue.title,
+                issue.line,
+                if issue.waits { " · waits" } else { "" }
+            );
+        }
+        Ok(())
+    }
+
+    fn show_issue(&self, number: u32) -> Result<(), String> {
+        let issue = text(self.client.issue(self.project()?, number))?;
+        println!("  {}: {} {:?}", issue.title, issue.stands, issue.steps);
+        for question in &issue.questions {
+            let options: Vec<_> = question.options.iter().map(|o| &o.label[..]).collect();
+            println!("  Asks: {} [{}]", question.text, options.join(" | "));
+        }
+        for (what, said) in [("Stuck", &issue.stuck), ("Not merged", &issue.merge_error)] {
+            if let Some(said) = said {
+                println!("  {what}: {said}");
+            }
+        }
+        if !issue.summary.is_empty() {
+            println!("  Did: {}", plain(&issue.summary));
+        }
+        for line in &issue.history {
+            println!("  - {}: {}", line.by, line.text.replace('\n', " "));
+        }
+        Ok(())
     }
 
     fn open(&mut self, thread: String) {

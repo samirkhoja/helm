@@ -1,0 +1,10 @@
+{
+  "name": "Simulator and Xcode",
+  "kind": "module",
+  "summary": "Shows the iOS Simulator live, and hands Xcode's own tools to agents.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/simulator.rs",
+    "crates/helm-sim"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "name": "Thread sync",
+  "kind": "module",
+  "summary": "Sends a phone only the events it missed, or the transcript again if that's too long ago.",
+  "parent": "remote-link",
+  "paths": [
+    "crates/helm-remote/src/sync.rs"
+  ],
+  "connections": [
+    {
+      "to": "transcript",
+      "label": "folds events with"
+    },
+    {
+      "to": "link-messages",
+      "label": "speaks"
+    }
+  ]
+}

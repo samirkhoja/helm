@@ -1,5 +1,6 @@
 //! The per-agent connection actor.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -18,13 +19,13 @@ use blocking::Unblock;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 use helm_core::{
-    ConfigCategory, ConfigOption, LEGACY_MODE_OPTION_ID, NoticeSeverity, PermissionRequest,
-    StopReason, ThreadEvent,
+    ConfigCategory, ConfigOption, LEGACY_MODE_OPTION_ID, LEGACY_MODEL_OPTION_ID, NoticeSeverity,
+    PermissionRequest, StopReason, ThreadEvent,
 };
 
 use crate::normalize::{
-    config_options, legacy_modes, normalize_update, permission_choices, stop_reason, tool_patch,
-    turn_usage,
+    LegacyModels, config_options, legacy_models, legacy_modes, normalize_update,
+    permission_choices, stop_reason, tool_patch, turn_usage, with_legacy,
 };
 
 use crate::process::{AgentLaunch, AgentProcess};
@@ -226,6 +227,17 @@ pub struct PendingPermission {
 }
 
 impl PendingPermission {
+    /// A request whose answer goes to `reply`, once.
+    pub fn new(
+        request: PermissionRequest,
+        reply: impl FnOnce(Option<String>) + Send + 'static,
+    ) -> Self {
+        Self {
+            request,
+            reply: Some(Box::new(reply)),
+        }
+    }
+
     /// Answers with the chosen option, or `None` to cancel.
     pub fn respond(mut self, option_id: Option<String>) {
         if let Some(reply) = self.reply.take() {
@@ -566,7 +578,13 @@ pub fn start(
                         if shared.replaying.load(Ordering::SeqCst) {
                             return Ok(());
                         }
-                        let events = normalize_update(notification.update);
+                        let mut events = normalize_update(notification.update);
+                        for event in &mut events {
+                            if let ThreadEvent::ConfigOptions { options } = event {
+                                let now = shared.offered.get();
+                                *options = with_legacy(std::mem::take(options), &now);
+                            }
+                        }
                         shared.offered.follow(&events);
                         if !events.is_empty() {
                             let _ = output.try_send(AgentOutput::Events(events));
@@ -706,7 +724,7 @@ async fn run_session(
         })
         .map(|method| method.id.clone());
     let mut deferred: std::collections::VecDeque<AgentCommand> = Default::default();
-    let (session_id, offered_options, modes, origin) = loop {
+    let (session_id, offered_options, modes, models, origin) = loop {
         let opened = match resume.clone() {
             Some(id) => {
                 reopen_session(
@@ -728,20 +746,18 @@ async fn run_session(
         if let Some(opened) = opened {
             break opened;
         }
-        match connection
-            .send_request(
-                acp::NewSessionRequest::new(cwd.clone())
-                    .mcp_servers(servers.clone())
-                    .system_prompt(system_prompt.clone()),
-            )
-            .block_task()
-            .await
-        {
-            Ok(session) => {
+        let request = acp::NewSessionRequest::new(cwd.clone())
+            .mcp_servers(servers.clone())
+            .system_prompt(system_prompt.clone());
+        let session: Result<(acp::NewSessionResponse, _), _> =
+            open_session(&connection, "session/new", &request).await;
+        match session {
+            Ok((session, models)) => {
                 break (
                     session.session_id,
                     session.config_options,
                     session.modes,
+                    models,
                     SessionOrigin::New,
                 );
             }
@@ -801,6 +817,11 @@ async fn run_session(
     {
         config.push(legacy_modes(modes));
     }
+    if let Some(models) = models.and_then(legacy_models)
+        && helm_core::model_setting(&config).is_none()
+    {
+        config.push(models);
+    }
     shared.offered.set(config.clone());
     let _ = output.try_send(AgentOutput::Ready(SessionReady {
         session_id: session_id.0.to_string(),
@@ -831,6 +852,20 @@ async fn run_session(
                 futures::pin_mut!(prompt);
                 let mut steers = FuturesUnordered::new();
                 let mut unanswered: Vec<Vec<u64>> = Vec::new();
+                // Settings changed meanwhile, one after the other: what one
+                // offers can depend on the one before. They don't wait for the
+                // turn: it may be waiting itself, for an approval that another
+                // mode is meant to save.
+                let mut changes = VecDeque::new();
+                let mut changing = FuturesUnordered::new();
+                let change = |(option_id, value, shown): (String, String, Option<ConfigOption>)| {
+                    let (connection, session_id) = (&connection, &session_id);
+                    let offered = &shared.offered;
+                    async move {
+                        let shown = shown.as_ref();
+                        set_config(connection, session_id, offered, &option_id, &value, shown).await
+                    }
+                };
                 let answered = |unanswered: &mut Vec<Vec<u64>>, ids: Vec<u64>, outcome| {
                     unanswered.retain(|other| *other != ids);
                     let _ = output.try_send(AgentOutput::Steered { ids, outcome });
@@ -840,6 +875,10 @@ async fn run_session(
                         result = prompt => break result,
                         (ids, outcome) = steers.select_next_some() => {
                             answered(&mut unanswered, ids, outcome);
+                        }
+                        events = changing.select_next_some() => {
+                            let _ = output.try_send(AgentOutput::Events(events));
+                            changing.extend(changes.pop_front().map(&change));
                         }
                         command = commands.recv().fuse() => match command {
                             Ok(AgentCommand::Cancel) => {
@@ -856,6 +895,12 @@ async fn run_session(
                                         read_messages(messages, takes_images, output).await;
                                     (ids, steer(connection, session_id, blocks).await)
                                 });
+                            }
+                            Ok(AgentCommand::SetConfig { option_id, value, shown }) => {
+                                changes.push_back((option_id, value, shown));
+                                if changing.is_empty() {
+                                    changing.extend(changes.pop_front().map(&change));
+                                }
                             }
                             Ok(AgentCommand::Shutdown) | Err(_) => return Ok(()),
                             Ok(other) => deferred.push_back(other),
@@ -924,6 +969,17 @@ async fn run_session(
                         methods: methods.clone(),
                         error: None,
                     });
+                }
+                // Settings the agent hasn't answered about go first of what
+                // comes next.
+                while !changing.is_empty() {
+                    futures::select! {
+                        events = changing.select_next_some() => {
+                            let _ = output.try_send(AgentOutput::Events(events));
+                            changing.extend(changes.pop_front().map(&change));
+                        }
+                        _ = connection.incoming_closed().fuse() => return Ok(()),
+                    }
                 }
             }
             AgentCommand::Cancel => {}
@@ -1084,6 +1140,27 @@ async fn set_config(
             ))],
         };
     }
+    if option_id == LEGACY_MODEL_OPTION_ID {
+        let chosen = serde_json::json!({ "sessionId": session_id, "modelId": value });
+        let answer = match UntypedMessage::new("session/set_model", chosen) {
+            Ok(request) => connection.send_request(request).block_task().await,
+            Err(error) => Err(error),
+        };
+        return match answer {
+            Ok(_) => {
+                let event = ThreadEvent::ConfigValueChanged {
+                    option_id,
+                    value: value.to_string(),
+                };
+                offered.follow(std::slice::from_ref(&event));
+                vec![event]
+            }
+            Err(error) => vec![warning(format!(
+                "Could not change the model: {}",
+                error.message
+            ))],
+        };
+    }
     match connection
         .send_request(acp::SetSessionConfigOptionRequest::new(
             session_id.clone(),
@@ -1094,7 +1171,7 @@ async fn set_config(
         .await
     {
         Ok(response) => {
-            let options = config_options(response.config_options);
+            let options = with_legacy(config_options(response.config_options), &now);
             let ignored = helm_core::check_applied(&options, &option_id, value, shown);
             offered.set(options.clone());
             let mut events = vec![ThreadEvent::ConfigOptions { options }];
@@ -1170,8 +1247,26 @@ type OpenedSession = (
     acp::SessionId,
     Option<Vec<acp::SessionConfigOption>>,
     Option<acp::SessionModeState>,
+    Option<LegacyModels>,
     SessionOrigin,
 );
+
+/// Sends one of the requests that open a session. The protocol no longer has
+/// the models that some agents still list beside it, so they're read here.
+async fn open_session<R: serde::de::DeserializeOwned>(
+    connection: &ConnectionTo<Agent>,
+    method: &'static str,
+    request: &impl serde::Serialize,
+) -> Result<(R, Option<LegacyModels>), agent_client_protocol::Error> {
+    let request = UntypedMessage::new(method, request)?;
+    let answer = connection.send_request(request).block_task().await?;
+    let models = answer
+        .get("models")
+        .and_then(|models| serde_json::from_value(models.clone()).ok());
+    let session = serde_json::from_value(answer)
+        .map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()))?;
+    Ok((session, models))
+}
 
 struct Reopen<'a> {
     can_resume: bool,
@@ -1189,20 +1284,18 @@ async fn reopen_session(
     replaying: &AtomicBool,
 ) -> Option<OpenedSession> {
     if reopen.can_resume {
-        match connection
-            .send_request(
-                acp::ResumeSessionRequest::new(id.clone(), cwd.to_path_buf())
-                    .mcp_servers(reopen.servers.to_vec())
-                    .system_prompt(reopen.system_prompt.clone()),
-            )
-            .block_task()
-            .await
-        {
-            Ok(resumed) => {
+        let request = acp::ResumeSessionRequest::new(id.clone(), cwd.to_path_buf())
+            .mcp_servers(reopen.servers.to_vec())
+            .system_prompt(reopen.system_prompt.clone());
+        let resumed: Result<(acp::ResumeSessionResponse, _), _> =
+            open_session(connection, "session/resume", &request).await;
+        match resumed {
+            Ok((resumed, models)) => {
                 return Some((
                     acp::SessionId::new(id),
                     resumed.config_options,
                     resumed.modes,
+                    models,
                     SessionOrigin::Resumed,
                 ));
             }
@@ -1211,21 +1304,19 @@ async fn reopen_session(
     }
     if reopen.can_load {
         replaying.store(true, Ordering::SeqCst);
-        let loaded = connection
-            .send_request(
-                acp::LoadSessionRequest::new(id.clone(), cwd.to_path_buf())
-                    .mcp_servers(reopen.servers.to_vec())
-                    .system_prompt(reopen.system_prompt.clone()),
-            )
-            .block_task()
-            .await;
+        let request = acp::LoadSessionRequest::new(id.clone(), cwd.to_path_buf())
+            .mcp_servers(reopen.servers.to_vec())
+            .system_prompt(reopen.system_prompt.clone());
+        let loaded: Result<(acp::LoadSessionResponse, _), _> =
+            open_session(connection, "session/load", &request).await;
         replaying.store(false, Ordering::SeqCst);
         match loaded {
-            Ok(loaded) => {
+            Ok((loaded, models)) => {
                 return Some((
                     acp::SessionId::new(id),
                     loaded.config_options,
                     loaded.modes,
+                    models,
                     SessionOrigin::Loaded,
                 ));
             }

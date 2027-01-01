@@ -1,0 +1,54 @@
+{
+  "name": "Remote access",
+  "kind": "module",
+  "summary": "Pairs phones, keeps them up to date, and does what they ask as if you had clicked.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/remote.rs",
+    "crates/helm-app/src/remote_settings.rs",
+    "crates/helm-app/src/workspace/remote.rs",
+    "crates/helm-app/src/workspace/remote_board.rs"
+  ],
+  "connections": [
+    {
+      "to": "link-host",
+      "label": "serves phones through"
+    },
+    {
+      "to": "thread-sync",
+      "label": "sends transcripts with"
+    },
+    {
+      "to": "link-messages",
+      "label": "speaks"
+    },
+    {
+      "to": "threads",
+      "label": "acts on"
+    },
+    {
+      "to": "swarms",
+      "label": "acts on"
+    },
+    {
+      "to": "boards",
+      "label": "acts on"
+    },
+    {
+      "to": "delegate",
+      "label": "acts on"
+    },
+    {
+      "to": "agent-settings",
+      "label": "keeps its keys with"
+    },
+    {
+      "to": "git",
+      "label": "reads and commits with"
+    },
+    {
+      "to": "store",
+      "label": "saves to"
+    }
+  ]
+}

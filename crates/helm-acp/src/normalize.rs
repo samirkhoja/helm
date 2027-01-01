@@ -6,10 +6,10 @@
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema as acp;
 use helm_core::{
-    ConfigCategory, ConfigChoice, ConfigKind, ConfigOption, LEGACY_MODE_OPTION_ID, Location,
-    NoticeSeverity, PermissionChoice, PermissionKind, PlanEntry, PlanStatus, SlashCommand,
-    StopReason, ThreadEvent, ToolCall, ToolCallPatch, ToolContent, ToolKind, ToolStatus, TurnUsage,
-    Usage,
+    ConfigCategory, ConfigChoice, ConfigKind, ConfigOption, LEGACY_MODE_OPTION_ID,
+    LEGACY_MODEL_OPTION_ID, Location, NoticeSeverity, PermissionChoice, PermissionKind, PlanEntry,
+    PlanStatus, SlashCommand, StopReason, ThreadEvent, ToolCall, ToolCallPatch, ToolContent,
+    ToolKind, ToolStatus, TurnUsage, Usage,
 };
 
 /// Translates one `session/update` payload.
@@ -248,15 +248,96 @@ fn config_option(option: acp::SessionConfigOption) -> Option<ConfigOption> {
         id: option.id.0.to_string(),
         name: option.name,
         description: option.description,
-        category: option.category.map(|category| match category {
-            acp::SessionConfigOptionCategory::Mode => ConfigCategory::Mode,
-            acp::SessionConfigOptionCategory::Model => ConfigCategory::Model,
-            acp::SessionConfigOptionCategory::ModelConfig => ConfigCategory::ModelConfig,
-            acp::SessionConfigOptionCategory::ThoughtLevel => ConfigCategory::ThoughtLevel,
-            acp::SessionConfigOptionCategory::Other(other) => ConfigCategory::Other(other),
-            other => ConfigCategory::Other(format!("{other:?}")),
-        }),
+        category: match option.category {
+            Some(category) => Some(match category {
+                acp::SessionConfigOptionCategory::Mode => ConfigCategory::Mode,
+                acp::SessionConfigOptionCategory::Model => ConfigCategory::Model,
+                acp::SessionConfigOptionCategory::ModelConfig => ConfigCategory::ModelConfig,
+                acp::SessionConfigOptionCategory::ThoughtLevel => ConfigCategory::ThoughtLevel,
+                acp::SessionConfigOptionCategory::Other(other) => ConfigCategory::Other(other),
+                other => ConfigCategory::Other(format!("{other:?}")),
+            }),
+            None => category_by_id(&option.id.0),
+        },
         kind,
+    })
+}
+
+/// What a setting is about when its agent doesn't say, which it needn't: by
+/// what agents call theirs.
+fn category_by_id(id: &str) -> Option<ConfigCategory> {
+    let id: String = id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match id.as_str() {
+        "model" => Some(ConfigCategory::Model),
+        "mode" => Some(ConfigCategory::Mode),
+        "effort" | "effortlevel" | "reasoningeffort" | "reasoninglevel" | "thinkingeffort"
+        | "thinkinglevel" | "thoughtlevel" => Some(ConfigCategory::ThoughtLevel),
+        _ => None,
+    }
+}
+
+/// `options` with what `now` has from beside the session (its older modes and
+/// models), which an agent's list of settings doesn't mention.
+pub(crate) fn with_legacy(
+    mut options: Vec<ConfigOption>,
+    now: &[ConfigOption],
+) -> Vec<ConfigOption> {
+    for legacy in now {
+        let ours = [LEGACY_MODE_OPTION_ID, LEGACY_MODEL_OPTION_ID].contains(&legacy.id.as_str());
+        if ours
+            && !options
+                .iter()
+                .any(|option| option.category == legacy.category)
+        {
+            options.push(legacy.clone());
+        }
+    }
+    options
+}
+
+/// The models an agent lists beside a session, from before they were one of
+/// its settings.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyModels {
+    available_models: Vec<LegacyModel>,
+    current_model_id: String,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyModel {
+    model_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// Folds them into a select option, as [`legacy_modes`] does with modes.
+pub(crate) fn legacy_models(models: LegacyModels) -> Option<ConfigOption> {
+    (!models.available_models.is_empty()).then(|| ConfigOption {
+        id: LEGACY_MODEL_OPTION_ID.into(),
+        name: "Model".into(),
+        description: None,
+        category: Some(ConfigCategory::Model),
+        kind: ConfigKind::Select {
+            current: models.current_model_id,
+            choices: models
+                .available_models
+                .into_iter()
+                .map(|model| ConfigChoice {
+                    name: model.name.unwrap_or_else(|| model.model_id.clone()),
+                    value: model.model_id,
+                    description: model.description,
+                    group: None,
+                })
+                .collect(),
+        },
     })
 }
 
@@ -455,6 +536,64 @@ mod tests {
         };
         assert_eq!(choices.len(), 2);
         assert_eq!(choices[1].group.as_deref(), Some("Anthropic"));
+    }
+
+    #[test]
+    fn a_setting_without_a_category_is_known_by_its_id() {
+        let about = |id: &str, category: Option<&str>| {
+            let mut option = serde_json::json!({
+                "id": id, "name": "x", "type": "select", "currentValue": "a",
+                "options": [{"value": "a", "name": "A"}]
+            });
+            if let Some(category) = category {
+                option["category"] = category.into();
+            }
+            let events = update(serde_json::json!({
+                "sessionUpdate": "config_option_update", "configOptions": [option]
+            }));
+            match &events[0] {
+                ThreadEvent::ConfigOptions { options } => options[0].category.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        // Kiro's, Codex's, goose's and OpenCode's names for it.
+        for id in [
+            "effortLevel",
+            "reasoning_effort",
+            "thinking_effort",
+            "effort",
+        ] {
+            assert_eq!(about(id, None), Some(ConfigCategory::ThoughtLevel), "{id}");
+        }
+        assert_eq!(about("model", None), Some(ConfigCategory::Model));
+        assert_eq!(about("mode", None), Some(ConfigCategory::Mode));
+        assert_eq!(about("provider", None), None);
+        // What the agent says goes first.
+        let other = Some(ConfigCategory::Other("speed".into()));
+        assert_eq!(about("mode", Some("speed")), other);
+    }
+
+    #[test]
+    fn what_came_beside_the_session_stays_with_its_settings() {
+        let models = serde_json::from_value(serde_json::json!({
+            "currentModelId": "auto",
+            "availableModels": [
+                {"modelId": "auto", "name": "Auto", "description": "Picks one"},
+                {"modelId": "flash"}
+            ]
+        }))
+        .unwrap();
+        let models = legacy_models(models).unwrap();
+        assert_eq!(models.current_value(), Some("auto"));
+        assert_eq!(models.choices()[1].name, "flash");
+        let mut effort = models.clone();
+        (effort.id, effort.category) = ("effort".into(), Some(ConfigCategory::ThoughtLevel));
+        let now = [models.clone(), effort.clone()];
+        // The agent's own list is whole; only what's from beside it is added.
+        assert_eq!(with_legacy(Vec::new(), &now), now[..1]);
+        let mut own = models;
+        own.id = "model".into();
+        assert_eq!(with_legacy(vec![own.clone()], &now), [own]);
     }
 
     #[test]

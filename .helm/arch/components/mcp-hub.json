@@ -1,0 +1,28 @@
+{
+  "name": "Hub",
+  "kind": "service",
+  "summary": "A private local socket in the app; a token says who's calling and which tools they have.",
+  "parent": "mcp",
+  "paths": [
+    "crates/helm-mcp/src/hub.rs",
+    "crates/helm-mcp/src/protocol.rs"
+  ],
+  "connections": [
+    {
+      "to": "swarm-rules",
+      "label": "offers tools from"
+    },
+    {
+      "to": "board-rules",
+      "label": "offers tools from"
+    },
+    {
+      "to": "delegate-rules",
+      "label": "offers tools from"
+    },
+    {
+      "to": "arch-model",
+      "label": "offers tools from"
+    }
+  ]
+}

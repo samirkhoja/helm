@@ -1,0 +1,14 @@
+{
+  "name": "Local store",
+  "kind": "store",
+  "summary": "One SQLite file, helm.db, with threads, swarms, boards, settings and what Delegate knows.",
+  "paths": [
+    "crates/helm-store"
+  ],
+  "connections": [
+    {
+      "to": "core",
+      "label": "stores the types of"
+    }
+  ]
+}

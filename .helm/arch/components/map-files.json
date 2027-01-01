@@ -1,0 +1,18 @@
+{
+  "name": "Map files",
+  "kind": "library",
+  "summary": "Reads and writes a repository's architecture map in .helm/arch.",
+  "paths": [
+    "crates/helm-arch"
+  ],
+  "connections": [
+    {
+      "to": "arch-model",
+      "label": "checks changes with"
+    },
+    {
+      "to": "git",
+      "label": "finds the repository with"
+    }
+  ]
+}

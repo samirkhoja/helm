@@ -1,0 +1,23 @@
+{
+  "name": "Phone's side",
+  "kind": "module",
+  "summary": "Pairs with a computer, connects to it and asks it for things.",
+  "parent": "remote-link",
+  "paths": [
+    "crates/helm-remote/src/device.rs"
+  ],
+  "connections": [
+    {
+      "to": "link-host",
+      "label": "connects to"
+    },
+    {
+      "to": "link-security",
+      "label": "proves itself with"
+    },
+    {
+      "to": "link-messages",
+      "label": "speaks"
+    }
+  ]
+}

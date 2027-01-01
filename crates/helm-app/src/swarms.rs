@@ -17,6 +17,7 @@ use std::time::Duration;
 use gpui_kit::{App, Context, Entity, EventEmitter, Global, Subscription, Task};
 use helm_acp::{McpServerSpec, SessionSetup};
 use helm_core::arch;
+use helm_core::cto::Job;
 use helm_core::swarm::{
     APP_TOOLS, AfterTurn, HELM, HUMAN, MergeDecision, MergeJob, MergeRequest, MergeResult,
     MessageKind, Offered, Recipient, Swarm, SwarmEffect, SwarmMessage, SwarmRole, SwarmState,
@@ -24,7 +25,7 @@ use helm_core::swarm::{
 };
 use helm_core::{ConfigChoice, ConfigOption, reasoning_setting};
 use helm_core::{ProjectId, SwarmId, ThreadId, TurnOrigin};
-use helm_mcp::{Backend, Caller, Hub, Member};
+use helm_mcp::{Backend, Caller, Hub, IssueSeat, Member};
 use helm_store::{Store, now_ms};
 use serde_json::Value;
 
@@ -535,13 +536,16 @@ impl Swarms {
     }
 
     /// Helm's MCP server and briefing for a thread's next session: for its
-    /// place in a swarm, for keeping the architecture of the checkout at
-    /// `arch`, or both. Each call issues a fresh token and retires the old one.
+    /// place in a swarm, the board's issue it works on, for keeping the
+    /// architecture of the checkout at `arch`, or more than one, or for a run
+    /// of the CTO's. Each call issues a fresh token and retires the old one.
     pub fn session_setup(
         &self,
         thread: ThreadId,
         agent_name: &str,
         arch: Option<PathBuf>,
+        issue: Option<(IssueSeat, String)>,
+        cto: Option<(Job, String)>,
     ) -> SessionSetup {
         let mut briefing = Vec::new();
         let member = self.all().find_map(|swarm| {
@@ -553,11 +557,20 @@ impl Swarms {
                 role: agent.role,
             })
         });
+        let issue = issue.map(|(seat, text)| {
+            briefing.push(text);
+            seat
+        });
+        let cto = cto.map(|(job, text)| {
+            briefing.push(text);
+            job
+        });
         if arch.is_some() {
             briefing.push(arch::BRIEFING.into());
             match member.as_ref().map(|member| member.role) {
                 Some(SwarmRole::Lead) => briefing.push(arch::BRIEFING_LEAD.into()),
                 Some(_) => briefing.push(arch::BRIEFING_MEMBER.into()),
+                None if issue.is_some() => briefing.push(arch::BRIEFING_ISSUE.into()),
                 None => {}
             }
         }
@@ -576,6 +589,8 @@ impl Swarms {
                 agent: agent_name.to_string(),
                 arch,
                 member,
+                issue,
+                cto,
             };
             match hub.register(caller) {
                 Ok(token) => setup.mcp_servers.push(McpServerSpec {
@@ -1373,6 +1388,28 @@ impl Swarms {
                 arguments,
                 reply,
             } => {
+                if caller.cto.is_some() {
+                    cx.defer(move |cx| {
+                        if let Some(cto) = crate::cto::cto(cx) {
+                            cto.update(cx, |cto, cx| {
+                                cto.call_tool(caller.thread, &tool, &arguments, reply, cx)
+                            });
+                        }
+                    });
+                    return;
+                }
+                if let Some(seat) = caller.issue {
+                    // Once this is done: the board asks for threads of its own.
+                    cx.defer(move |cx| {
+                        let Some(boards) = crate::boards::boards(cx) else {
+                            return;
+                        };
+                        boards.update(cx, |boards, cx| {
+                            boards.call_tool(seat, &tool, &arguments, reply, cx)
+                        });
+                    });
+                    return;
+                }
                 let place = caller
                     .member
                     .and_then(|member| Some((self.index(member.swarm)?, member.handle)));
@@ -1679,7 +1716,7 @@ impl Swarms {
 
 /// Whether a thread can take a delivered turn now: not working, not waiting
 /// on the human, nothing queued (but for what the human keeps back).
-fn is_free(thread: &ThreadModel) -> bool {
+pub(crate) fn is_free(thread: &ThreadModel) -> bool {
     matches!(
         thread.status,
         ThreadStatus::Idle | ThreadStatus::Draft | ThreadStatus::Dormant | ThreadStatus::Exited
@@ -1759,7 +1796,7 @@ pub(crate) fn merge_into_checkout(
 }
 
 /// The last notice in a thread, which says why it failed.
-fn last_notice(thread: &ThreadModel) -> String {
+pub(crate) fn last_notice(thread: &ThreadModel) -> String {
     thread
         .transcript
         .items()
@@ -1853,7 +1890,12 @@ fn merge_worker(
 /// Merges a branch. The architecture map never holds up the code: where both
 /// sides changed the same item on it, and nothing else conflicts, the
 /// branch's version is kept.
-fn merge_branch(repo: &helm_git::Repo, branch: &str, message: &str, squash: bool) -> MergeResult {
+pub(crate) fn merge_branch(
+    repo: &helm_git::Repo,
+    branch: &str,
+    message: &str,
+    squash: bool,
+) -> MergeResult {
     match repo.merge_taking(branch, message, squash, helm_arch::FOLDER) {
         Ok((helm_git::MergeOutcome::Merged(commit), taken)) => {
             MergeResult::Merged { commit, taken }
@@ -1941,7 +1983,7 @@ pub fn slug(title: &str, id: SwarmId) -> String {
 
 /// Where Helm puts a swarm's worktrees: `<data>/worktrees/<project>/<slug>`.
 pub fn worktree_folder(project_name: &str, slug: &str) -> Option<PathBuf> {
-    let data = helm_store::default_path()?.parent()?.to_path_buf();
+    let data = crate::app_state::data_dir()?;
     let project: String = project_name
         .chars()
         .map(|c| {

@@ -1,0 +1,9 @@
+{
+  "name": "Swarm rules",
+  "kind": "module",
+  "summary": "A swarm's tasks, mail and merges, what its agents may do, and the guard against loops.",
+  "parent": "core",
+  "paths": [
+    "crates/helm-core/src/swarm"
+  ]
+}

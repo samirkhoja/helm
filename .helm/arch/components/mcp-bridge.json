@@ -1,0 +1,15 @@
+{
+  "name": "Bridge",
+  "kind": "module",
+  "summary": "helm mcp-bridge, which each agent launches: a plain pipe from its stdio to the hub.",
+  "parent": "mcp",
+  "paths": [
+    "crates/helm-mcp/src/bridge.rs"
+  ],
+  "connections": [
+    {
+      "to": "mcp-hub",
+      "label": "pipes tool calls to"
+    }
+  ]
+}

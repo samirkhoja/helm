@@ -1,0 +1,30 @@
+{
+  "name": "Test kit",
+  "kind": "library",
+  "summary": "A scripted fake agent and a command-line phone, for tests and demos.",
+  "paths": [
+    "crates/helm-testkit"
+  ],
+  "connections": [
+    {
+      "to": "acp-client",
+      "label": "tests with fake agents"
+    },
+    {
+      "to": "mcp",
+      "label": "runs in tests"
+    },
+    {
+      "to": "map-files",
+      "label": "tests map tools in"
+    },
+    {
+      "to": "phone-core",
+      "label": "drives as a phone"
+    },
+    {
+      "to": "remote-link",
+      "label": "signs as a phone with"
+    }
+  ]
+}

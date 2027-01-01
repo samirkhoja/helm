@@ -1,0 +1,52 @@
+{
+  "name": "Swarm coordinator",
+  "kind": "module",
+  "summary": "Runs swarms: delivers mail, starts and merges workers, and takes every agent's tool calls.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/swarms.rs",
+    "crates/helm-app/src/swarm_view.rs"
+  ],
+  "connections": [
+    {
+      "to": "threads",
+      "label": "prompts and watches"
+    },
+    {
+      "to": "swarm-rules",
+      "label": "decides with"
+    },
+    {
+      "to": "mcp-hub",
+      "label": "answers agents through"
+    },
+    {
+      "to": "boards",
+      "label": "passes tool calls to"
+    },
+    {
+      "to": "delegate",
+      "label": "passes tool calls to"
+    },
+    {
+      "to": "arch-tab",
+      "label": "reports map changes to"
+    },
+    {
+      "to": "map-files",
+      "label": "runs map tools in"
+    },
+    {
+      "to": "git",
+      "label": "works on branches with"
+    },
+    {
+      "to": "agent-settings",
+      "label": "lists agents from"
+    },
+    {
+      "to": "store",
+      "label": "saves to"
+    }
+  ]
+}

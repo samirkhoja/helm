@@ -377,6 +377,10 @@ pub struct ConfigOption {
 /// select-type [`ConfigOption`] so the UI has a single picker path.
 pub const LEGACY_MODE_OPTION_ID: &str = "helm.legacy_mode";
 
+/// The same for the models that agents listed beside a session before models
+/// were one of its settings, as Gemini CLI still does.
+pub const LEGACY_MODEL_OPTION_ID: &str = "helm.legacy_model";
+
 /// The first select-type option in `category` among an agent's settings.
 pub fn select_setting<'a>(
     options: &'a [ConfigOption],
@@ -613,6 +617,40 @@ pub fn keep_choices(
         })
         .cloned()
         .collect()
+}
+
+/// The model and reasoning level an agent was on (`before`) and came back
+/// without (`now`), as option id and value, in the order to set them. Its
+/// other settings, such as what it may do without asking, stay as it starts.
+pub fn lost_choices(before: &[ConfigOption], now: &[ConfigOption]) -> Vec<(String, String)> {
+    let was = |setting: Option<&ConfigOption>| {
+        let setting = setting?;
+        Some((setting.id.clone(), setting.current_value()?.to_string()))
+    };
+    // Whether the agent has the same setting, and it's on, or offers, a value.
+    let has = |setting: Option<&ConfigOption>, id: &str, value: &str| {
+        let same = setting.filter(|setting| setting.id == id);
+        (
+            same.is_some_and(|setting| setting.current_value() == Some(value)),
+            same.is_some_and(|setting| setting.offers(value)),
+        )
+    };
+    let mut lost = Vec::new();
+    if let Some((id, model)) = was(model_setting(before)) {
+        let (on, offered) = has(model_setting(now), &id, &model);
+        if offered && !on {
+            lost.push((id, model));
+        }
+    }
+    if let Some((id, level)) = was(reasoning_setting(before)) {
+        let (on, offered) = has(reasoning_setting(now), &id, &level);
+        // Another model can have other levels, and starts on its own: with
+        // one on its way, what's offered now says nothing.
+        if !lost.is_empty() || (offered && !on) {
+            lost.push((id, level));
+        }
+    }
+    lost
 }
 
 /// Tokens one turn used, as the agent reports them.
@@ -921,6 +959,66 @@ mod tests {
             reasoning_setting(&flash).unwrap().current_value(),
             Some("high")
         );
+    }
+
+    #[test]
+    fn what_an_agent_came_back_without_is_found() {
+        let select = |category, id: &str, current: &str, values: &[&str]| ConfigOption {
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            category: Some(category),
+            kind: ConfigKind::Select {
+                current: current.into(),
+                choices: values
+                    .iter()
+                    .map(|value| ConfigChoice {
+                        value: value.to_string(),
+                        name: value.to_string(),
+                        description: None,
+                        group: None,
+                    })
+                    .collect(),
+            },
+        };
+        let on = |model: &str, level: &str, mode: &str| {
+            vec![
+                select(ConfigCategory::Mode, "mode", mode, &["ask", "bypass"]),
+                select(ConfigCategory::Model, "model", model, &["default", "opus"]),
+                select(
+                    ConfigCategory::ThoughtLevel,
+                    "effort",
+                    level,
+                    &["medium", "xhigh"],
+                ),
+            ]
+        };
+        let lost = |before: &[ConfigOption], now: &[ConfigOption]| {
+            lost_choices(before, now)
+                .into_iter()
+                .map(|(id, value)| format!("{id}={value}"))
+                .collect::<Vec<_>>()
+        };
+        let before = on("opus", "xhigh", "bypass");
+        // The model first. What it may do without asking isn't brought back.
+        assert_eq!(
+            lost(&before, &on("default", "medium", "ask")),
+            ["model=opus", "effort=xhigh"]
+        );
+        assert_eq!(
+            lost(&before, &on("opus", "medium", "ask")),
+            ["effort=xhigh"]
+        );
+        assert!(lost(&before, &before).is_empty());
+        // The level goes with the model, which may start on its own.
+        assert_eq!(
+            lost(&before, &on("default", "xhigh", "ask")),
+            ["model=opus", "effort=xhigh"]
+        );
+        // What's no longer offered stays gone.
+        let gone = [select(ConfigCategory::Model, "model", "new", &["new"])];
+        assert!(lost(&before, &gone).is_empty());
+        assert!(lost(&[], &before).is_empty());
     }
 
     #[test]

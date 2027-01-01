@@ -12,6 +12,7 @@ use helm_remote::sync::{CUT_MARK, Replica, is_cut, own_input};
 use helm_remote_proto as proto;
 use helm_remote_proto::needs_signature;
 
+use crate::board::{BoardRow, DelegateRow, IssueTone, board_row, delegate_row};
 use crate::diff::{DiffLine, change_lines};
 use crate::markdown::{Block, markdown};
 
@@ -21,6 +22,9 @@ pub struct Lists {
     pub threads: Vec<ThreadRow>,
     pub swarms: Vec<SwarmRow>,
     pub waiting: Vec<Waiting>,
+    pub boards: Vec<BoardRow>,
+    /// `None` when Helm on the computer is too old to have boards.
+    pub delegate: Option<DelegateRow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -58,6 +62,8 @@ pub struct ThreadRow {
     /// The swarm it's in, and its handle there.
     pub swarm: Option<String>,
     pub handle: Option<String>,
+    /// The issue it's for, on its project's board.
+    pub issue: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -115,6 +121,15 @@ pub enum Waiting {
         from: String,
         blocks: Vec<Block>,
         at: i64,
+    },
+    /// An issue on a board that can't go on: it asks something, is stuck, or
+    /// is ready to merge.
+    Issue {
+        project: String,
+        number: u32,
+        title: String,
+        line: String,
+        tone: IssueTone,
     },
 }
 
@@ -360,6 +375,21 @@ impl From<Side> for proto::DiffSide {
 }
 
 pub(crate) fn lists(overview: &proto::Overview) -> Lists {
+    let boards: Vec<BoardRow> = overview
+        .boards
+        .iter()
+        .map(|board| board_row(board, &overview.threads))
+        .collect();
+    let issues = boards.iter().flat_map(|board| {
+        let waiting = board.issues.iter().filter(|issue| issue.waits);
+        waiting.map(|issue| Waiting::Issue {
+            project: board.project.clone(),
+            number: issue.number,
+            title: issue.title.clone(),
+            line: issue.line.clone(),
+            tone: issue.tone,
+        })
+    });
     Lists {
         projects: overview
             .projects
@@ -372,7 +402,9 @@ pub(crate) fn lists(overview: &proto::Overview) -> Lists {
             .collect(),
         threads: overview.threads.iter().map(thread_row).collect(),
         swarms: overview.swarms.iter().map(swarm_row).collect(),
-        waiting: overview.waiting.iter().map(waiting).collect(),
+        waiting: overview.waiting.iter().map(waiting).chain(issues).collect(),
+        boards: boards.clone(),
+        delegate: overview.delegate.as_ref().map(delegate_row),
     }
 }
 
@@ -398,6 +430,7 @@ fn thread_row(info: &proto::ThreadInfo) -> ThreadRow {
         updated_at: info.updated_at,
         swarm: info.swarm.as_ref().map(|seat| seat.swarm.to_string()),
         handle: info.swarm.as_ref().map(|seat| seat.handle.clone()),
+        issue: info.issue,
     }
 }
 

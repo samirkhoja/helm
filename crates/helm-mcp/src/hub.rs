@@ -9,9 +9,9 @@ use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{ListenerOptions, Stream};
 use serde_json::Value;
 
-use helm_core::arch;
 use helm_core::swarm::{SwarmRole, ToolDef, ToolReply, tools_for};
-use helm_core::{SwarmId, ThreadId};
+use helm_core::{ProjectId, SwarmId, ThreadId};
+use helm_core::{arch, board, cto};
 
 use crate::Shared;
 use crate::protocol::{self, Handling};
@@ -29,6 +29,18 @@ pub struct Caller {
     pub arch: Option<PathBuf>,
     /// Its place in a swarm; `None` for a solo thread.
     pub member: Option<Member>,
+    /// The issue it works on, from a project's board.
+    pub issue: Option<IssueSeat>,
+    /// What it does for the CTO, when it's one of its runs. It has no other
+    /// tools then.
+    pub cto: Option<cto::Job>,
+}
+
+/// The issue on a project's board that an agent works on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IssueSeat {
+    pub project: ProjectId,
+    pub number: u32,
 }
 
 /// An agent's place in a swarm.
@@ -42,11 +54,17 @@ pub struct Member {
 impl Caller {
     /// The tools it can call.
     pub fn tools(&self) -> Vec<ToolDef> {
+        if let Some(job) = self.cto {
+            return cto::tool_defs(job);
+        }
         let mut tools = self
             .member
             .as_ref()
             .map(|member| tools_for(member.role))
             .unwrap_or_default();
+        if self.issue.is_some() {
+            tools.extend(board::tool_defs());
+        }
         if self.arch.is_some() {
             tools.extend(arch::tool_defs());
         }

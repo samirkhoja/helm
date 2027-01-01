@@ -1,0 +1,19 @@
+{
+  "name": "Delegate rules",
+  "kind": "module",
+  "summary": "What counts as a record of how you decide, and which answers from it count.",
+  "parent": "core",
+  "paths": [
+    "crates/helm-core/src/cto"
+  ],
+  "connections": [
+    {
+      "to": "arch-model",
+      "label": "draws its graph with"
+    },
+    {
+      "to": "swarm-rules",
+      "label": "defines tools with"
+    }
+  ]
+}

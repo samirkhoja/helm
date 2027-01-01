@@ -21,6 +21,7 @@ icon_assets!(
         CircleDot,
         CircleStop,
         Clock,
+        Compass,
         Database,
         Download,
         Expand,

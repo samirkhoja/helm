@@ -1,0 +1,10 @@
+{
+  "name": "Phone link",
+  "kind": "library",
+  "summary": "The encrypted peer-to-peer connection between the computer and a paired phone.",
+  "paths": [
+    "crates/helm-remote",
+    "crates/helm-remote-proto",
+    "docs/design/remote.md"
+  ]
+}
