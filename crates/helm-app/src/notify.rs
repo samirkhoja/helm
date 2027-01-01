@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, SystemNotification, Task, Window};
+use helm_core::background::{BackgroundTask, TaskEnd, TaskKind};
 use helm_core::swarm::SwarmRole;
 use helm_core::{StopReason, ThreadId};
 
@@ -48,6 +49,8 @@ pub enum Moment {
     Stopped(String),
     /// The agent failed; says why, when it said.
     Failed(String),
+    /// Something it left running ended by itself; says what and how.
+    TaskEnded(String),
     /// It waits for the human to approve a tool call; names it.
     NeedsApproval(String),
     /// An issue on a board needs the human; says what for.
@@ -65,6 +68,18 @@ impl Moment {
         }
     }
 
+    /// What the end of a background task means. Of a turn the agent took by
+    /// itself to read what came of one, it's the turn that's news.
+    pub fn task_ended(task: &BackgroundTask) -> Self {
+        let failed = task.end == Some(TaskEnd::Failed);
+        match (task.kind, failed) {
+            (TaskKind::Turn, false) => Moment::Finished,
+            (TaskKind::Turn, true) => Moment::Failed(String::new()),
+            (_, false) => Moment::TaskEnded(format!("Finished: {}", task.name)),
+            (_, true) => Moment::TaskEnded(format!("Failed: {}", task.name)),
+        }
+    }
+
     pub fn is_approval(&self) -> bool {
         matches!(self, Moment::NeedsApproval(_))
     }
@@ -77,7 +92,7 @@ impl Moment {
             Moment::Failed(why) if clip(why).is_empty() => "Failed".into(),
             Moment::Failed(why) => format!("Failed: {}", clip(why)),
             Moment::NeedsApproval(what) => format!("Needs approval: {}", clip(what)),
-            Moment::Issue(what) => clip(what),
+            Moment::Issue(what) | Moment::TaskEnded(what) => clip(what),
         }
     }
 }

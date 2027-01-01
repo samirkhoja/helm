@@ -18,12 +18,13 @@ use helm_acp::{
     AgentCommand, AgentHandle, AgentOutput, AuthChoice, McpServerSpec, Message, PendingPermission,
     SessionOrigin, SessionSetup, Steered,
 };
+use helm_core::background::{Background, BackgroundEvent, TaskEnd, TaskKind};
 use helm_core::board::Verdict;
 use helm_core::cto::Job;
 use helm_core::{
     Attachment, Change, ConfigCategory, ConfigOption, Item, NoticeSeverity, PermissionOutcome,
     PermissionRequest, ProjectId, SlashCommand, StopReason, ThreadEvent, ThreadId, ToolKind,
-    Transcript, TurnOrigin,
+    ToolStatus, Transcript, TurnOrigin,
 };
 use helm_harness::{Availability, Harness};
 use helm_mcp::IssueSeat;
@@ -45,6 +46,9 @@ use crate::notify::Moment;
 use crate::swarms::{self, Membership};
 
 pub use helm_core::ThreadStatus;
+
+/// Codex, as Helm lists it.
+const CODEX: &str = "codex-acp";
 
 /// What a thread view must refresh.
 #[derive(Clone, Debug)]
@@ -190,6 +194,8 @@ pub struct ThreadModel {
     agent_run: u64,
     /// Requests waiting for the human.
     permissions: HashMap<u64, Asked>,
+    /// What the agent left running, if it says.
+    background: Background,
     /// The latest events, once a paired phone has followed this thread.
     feed: Option<Feed>,
     queued: VecDeque<Prompt>,
@@ -258,6 +264,7 @@ impl ThreadModel {
             handle: None,
             agent_run: 0,
             permissions: HashMap::new(),
+            background: Background::default(),
             feed: None,
             queued: VecDeque::new(),
             shown: None,
@@ -311,6 +318,7 @@ impl ThreadModel {
             handle: None,
             agent_run: 0,
             permissions: HashMap::new(),
+            background: Background::default(),
             feed: None,
             queued: VecDeque::new(),
             shown: None,
@@ -483,6 +491,29 @@ impl ThreadModel {
     /// How long the agent has been on this step of its plan.
     pub fn step_elapsed(&self) -> Option<Duration> {
         self.step_started.map(|started| started.elapsed())
+    }
+
+    /// What the agent left running.
+    pub fn background(&self) -> &Background {
+        &self.background
+    }
+
+    /// Has the agent stop something it left running.
+    pub fn stop_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        if self.background.stop(id) {
+            handle.send(AgentCommand::StopTask { id: id.into() });
+            cx.emit(ThreadModelEvent::Status);
+            cx.notify();
+        }
+    }
+
+    /// Takes a task that failed off the list.
+    pub fn dismiss_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.background.dismiss(id);
+        cx.notify();
     }
 
     /// Permission requests waiting for the human, oldest first. Agents often
@@ -674,6 +705,7 @@ impl ThreadModel {
         self.can_steer = false;
         self.asks_once = None;
         self.interrupting = false;
+        self.background.clear();
         for prompt in &mut self.queued {
             prompt.sending = false;
         }
@@ -1359,8 +1391,8 @@ impl ThreadModel {
             .permissions
             .values()
             .any(|asked| asked.with_cto.is_none());
-        if !theirs && self.status == ThreadStatus::NeedsApproval {
-            self.set_status(ThreadStatus::Running, cx);
+        if !theirs {
+            self.goes_on(cx);
         }
         cx.notify();
     }
@@ -1420,8 +1452,23 @@ impl ThreadModel {
             }],
             cx,
         );
-        if self.permissions.is_empty() && self.status == ThreadStatus::NeedsApproval {
+        if self.permissions.is_empty() {
+            self.goes_on(cx);
+        }
+    }
+
+    /// The agent has its answers, and goes on with its turn. An agent can also
+    /// ask between turns, when it's at work on what came of a background task:
+    /// then there's no turn whose end Helm would hear of.
+    fn goes_on(&mut self, cx: &mut Context<Self>) {
+        if self.status != ThreadStatus::NeedsApproval {
+            return;
+        }
+        if self.turn_started.is_some() {
             self.set_status(ThreadStatus::Running, cx);
+        } else {
+            self.set_status(ThreadStatus::Idle, cx);
+            self.dispatch_next(cx);
         }
     }
 
@@ -1672,6 +1719,8 @@ impl ThreadModel {
         let mut asked = None;
         // The agent, or the connection to it, had something to say.
         let mut refused = false;
+        // The last background task that ended by itself.
+        let mut finished = None;
         for output in outputs {
             match output {
                 AgentOutput::NeedsAuth { methods, error } => {
@@ -1758,7 +1807,15 @@ impl ThreadModel {
                     };
                     save = true;
                 }
-                AgentOutput::Events(batch) => {
+                AgentOutput::Events(mut batch) => {
+                    for event in &mut batch {
+                        if let ThreadEvent::ToolCallUpdate(patch) = event
+                            && patch.status == Some(ToolStatus::Failed)
+                            && self.background.was_stopped(&patch.id)
+                        {
+                            patch.status = Some(ToolStatus::Cancelled);
+                        }
+                    }
                     refused |= batch
                         .iter()
                         .any(|event| matches!(event, ThreadEvent::Notice { .. }));
@@ -1791,9 +1848,26 @@ impl ThreadModel {
                             .values()
                             .any(|asked| asked.with_cto.is_none());
                         if !theirs && self.status == ThreadStatus::NeedsApproval {
-                            self.status = ThreadStatus::Running;
+                            self.status = match self.turn_started {
+                                Some(_) => ThreadStatus::Running,
+                                None => ThreadStatus::Idle,
+                            };
                         }
                     }
+                }
+                AgentOutput::Background(event) => {
+                    if let BackgroundEvent::NotStopped { id } = &event
+                        && let Some(task) = self.background.get(id)
+                    {
+                        events.push(ThreadEvent::Notice {
+                            severity: NoticeSeverity::Warning,
+                            text: format!("{} couldn't stop “{}”.", self.harness.name, task.name),
+                        });
+                    }
+                    let ended = self.background.apply(event, now_ms());
+                    finished = ended
+                        .filter(|task| task.end != Some(TaskEnd::Stopped))
+                        .or(finished);
                 }
                 AgentOutput::Permission(mut pending) => {
                     // The tool call it is about arrived just before; apply it
@@ -1977,6 +2051,14 @@ impl ThreadModel {
                 })
                 .collect();
         }
+        // It has read what came of a task, and said so.
+        if finished
+            .as_ref()
+            .is_some_and(|task| task.kind == TaskKind::Turn)
+        {
+            self.unread = true;
+            save = true;
+        }
         if self.status == ThreadStatus::Idle {
             self.dispatch_next(cx);
         }
@@ -1992,7 +2074,10 @@ impl ThreadModel {
             (Some(failure), _, _) => Some(Moment::Failed(failure)),
             (None, Some(_), _) if self.status.is_busy() => None,
             (None, Some(turn_end), _) => Some(turn_end),
-            (None, None, asked) => asked.map(Moment::NeedsApproval),
+            (None, None, Some(asked)) => Some(Moment::NeedsApproval(asked)),
+            (None, None, None) => finished
+                .filter(|_| !self.status.is_busy() && self.background.own_turn().is_none())
+                .map(|task| Moment::task_ended(&task)),
         };
         if let Some(moment) = moment {
             cx.emit(ThreadModelEvent::Attention(moment));
@@ -2344,6 +2429,7 @@ impl ThreadModel {
             );
         }
         messages[0].text = for_agent;
+        self.background.seen();
         if handle.prompt_with_messages(turn, messages) {
             self.turn_started = Some(Instant::now());
             self.turn_started_ms = Some(now_ms());
@@ -2671,6 +2757,7 @@ async fn session_setup(
         });
     }
     setup.api_keys = keys.iter().map(|(variable, _)| variable.clone()).collect();
+    setup.command_output = harness.id == CODEX;
     (setup, keys, keeps_arch)
 }
 
@@ -2761,18 +2848,19 @@ mod tests {
     use async_channel::Receiver;
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use helm_acp::{
-        AgentCommand, AgentHandle, AgentInfo, AgentOutput, FileLink, Message, SessionOrigin,
-        SessionReady, Steered,
+        AgentCommand, AgentHandle, AgentInfo, AgentOutput, FileLink, Message, PendingPermission,
+        SessionOrigin, SessionReady, Steered,
     };
+    use helm_core::background::{BackgroundEvent, BackgroundTask, TaskEnd, TaskKind};
     use helm_core::{
         Attachment, ConfigCategory, ConfigChoice, ConfigKind, ConfigOption, Item,
         PermissionRequest, ProjectId, SlashCommand, StopReason, ThreadEvent, ToolCallPatch,
-        ToolKind, Transcript, TurnOrigin,
+        ToolKind, ToolStatus, Transcript, TurnOrigin,
     };
     use helm_harness::Harness;
     use helm_mcp::IssueSeat;
 
-    use super::{ThreadModel, ThreadStatus, name_request, resolve_existing};
+    use super::{ThreadModel, ThreadModelEvent, ThreadStatus, name_request, resolve_existing};
     use crate::app_state::AppState;
     use crate::attachments;
 
@@ -3294,6 +3382,185 @@ mod tests {
             other => panic!("expected its mode to be set: {other:?}"),
         }
         assert!(sent.is_empty(), "nothing to do until then");
+    }
+
+    fn left_running(id: &str, kind: TaskKind) -> AgentOutput {
+        AgentOutput::Background(BackgroundEvent::Started(BackgroundTask {
+            id: id.into(),
+            name: format!("npm run {id}"),
+            kind,
+            can_stop: true,
+            ..BackgroundTask::default()
+        }))
+    }
+
+    fn task_ended(id: &str, end: TaskEnd) -> AgentOutput {
+        AgentOutput::Background(BackgroundEvent::Ended {
+            id: id.into(),
+            end,
+            summary: None,
+        })
+    }
+
+    /// What's told of a thread, from now on.
+    fn told(
+        thread: &Entity<ThreadModel>,
+        cx: &mut TestAppContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let heard = told.clone();
+        cx.update(|cx| {
+            cx.subscribe(thread, move |_, event: &ThreadModelEvent, _| {
+                if let ThreadModelEvent::Attention(moment) = event {
+                    heard.borrow_mut().push(moment.body());
+                }
+            })
+            .detach()
+        });
+        told
+    }
+
+    /// What an agent asks between turns has no turn whose end would be heard.
+    #[gpui_kit::test]
+    fn a_thread_is_ready_again_after_an_approval_between_turns(cx: &mut TestAppContext) {
+        use helm_core::{PermissionChoice, PermissionKind};
+        let (thread, sent) = ready(cx);
+        let asks = |request_id| {
+            AgentOutput::Permission(PendingPermission::new(
+                PermissionRequest {
+                    request_id,
+                    tool_call_id: None,
+                    title: "npm test".into(),
+                    tool_kind: ToolKind::Execute,
+                    options: vec![PermissionChoice {
+                        id: "yes".into(),
+                        name: "Allow".into(),
+                        kind: PermissionKind::AllowOnce,
+                    }],
+                },
+                |_| {},
+            ))
+        };
+        let status = |cx: &mut TestAppContext| thread.read_with(cx, |thread, _| thread.status);
+        let answer = |id, cx: &mut TestAppContext| {
+            thread.update(cx, |thread, cx| {
+                thread.respond_permission(id, Some("yes".into()), cx)
+            })
+        };
+        output(&thread, left_running("turn", TaskKind::Turn), cx);
+        output(&thread, asks(1), cx);
+        assert_eq!(status(cx), ThreadStatus::NeedsApproval);
+        // Typed meanwhile, it goes once that's answered.
+        thread.update(cx, |thread, cx| thread.send_prompt("and lint".into(), cx));
+        assert!(sent.is_empty());
+        answer(1, cx);
+        assert!(matches!(sent.try_recv(), Ok(AgentCommand::Prompt { .. })));
+        assert_eq!(status(cx), ThreadStatus::Running);
+
+        // In a turn, it goes on with that.
+        output(&thread, asks(2), cx);
+        answer(2, cx);
+        assert_eq!(status(cx), ThreadStatus::Running);
+        output(&thread, ended(StopReason::EndTurn, 1), cx);
+
+        output(&thread, asks(3), cx);
+        answer(3, cx);
+        assert_eq!(status(cx), ThreadStatus::Idle);
+    }
+
+    #[gpui_kit::test]
+    fn the_end_of_what_was_left_running_is_news(cx: &mut TestAppContext) {
+        let (thread, _sent) = ready(cx);
+        let told = told(&thread, cx);
+        let news = || std::mem::take(&mut *told.borrow_mut());
+        for id in ["dev", "build", "lint"] {
+            output(&thread, left_running(id, TaskKind::Command), cx);
+        }
+        // The human stopped it, or the agent did.
+        output(&thread, task_ended("dev", TaskEnd::Stopped), cx);
+        assert!(news().is_empty());
+        output(&thread, task_ended("build", TaskEnd::Completed), cx);
+        assert_eq!(news(), ["Finished: npm run build"]);
+        output(&thread, task_ended("lint", TaskEnd::Failed), cx);
+        assert_eq!(news(), ["Failed: npm run lint"]);
+        thread.read_with(cx, |thread, _| {
+            assert!(!thread.unread, "nothing new to read");
+            assert_eq!(thread.background().tasks().len(), 1);
+        });
+
+        // The agent had a look at it, and said so.
+        output(&thread, left_running("turn", TaskKind::Turn), cx);
+        output(&thread, task_ended("turn", TaskEnd::Completed), cx);
+        assert_eq!(news(), ["Finished"]);
+        assert!(thread.read_with(cx, |thread, _| thread.unread));
+
+        // What failed has been seen once the human goes on; and nothing runs
+        // on without the agent.
+        thread.update(cx, |thread, cx| thread.send_prompt("go on".into(), cx));
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.background().tasks().is_empty())
+        });
+        output(&thread, left_running("dev", TaskKind::Command), cx);
+        let gone = AgentOutput::Exited {
+            code: Some(0),
+            stderr_tail: String::new(),
+        };
+        output(&thread, gone, cx);
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.background().tasks().is_empty())
+        });
+    }
+
+    /// Codex says that a command failed when it was stopped.
+    #[gpui_kit::test]
+    fn what_the_human_stopped_didnt_fail(cx: &mut TestAppContext) {
+        let (thread, _sent) = ready(cx);
+        let failed = |id: &str| {
+            AgentOutput::Events(vec![ThreadEvent::ToolCallUpdate(ToolCallPatch {
+                id: id.into(),
+                title: Some("npm run dev".into()),
+                status: Some(ToolStatus::Failed),
+                ..ToolCallPatch::default()
+            })])
+        };
+        let dev = BackgroundTask {
+            id: "dev".into(),
+            tool_call: Some("exec-1".into()),
+            can_stop: true,
+            ..BackgroundTask::default()
+        };
+        output(
+            &thread,
+            AgentOutput::Background(BackgroundEvent::Started(dev)),
+            cx,
+        );
+        thread.update(cx, |thread, cx| thread.stop_task("dev", cx));
+        output(&thread, task_ended("dev", TaskEnd::Stopped), cx);
+        output(&thread, failed("exec-1"), cx);
+        output(&thread, failed("exec-2"), cx);
+        thread.read_with(cx, |thread, _| {
+            let status = |id| thread.transcript.tool_call(id).unwrap().status;
+            assert_eq!(status("exec-1"), ToolStatus::Cancelled);
+            assert_eq!(status("exec-2"), ToolStatus::Failed);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn says_when_a_task_couldnt_be_stopped(cx: &mut TestAppContext) {
+        let (thread, sent) = ready(cx);
+        output(&thread, left_running("dev", TaskKind::Command), cx);
+        thread.update(cx, |thread, cx| thread.stop_task("dev", cx));
+        assert!(matches!(sent.try_recv(), Ok(AgentCommand::StopTask { id }) if id == "dev"));
+        let refused = BackgroundEvent::NotStopped { id: "dev".into() };
+        output(&thread, AgentOutput::Background(refused), cx);
+        thread.read_with(cx, |thread, _| {
+            let last = thread.transcript.items().last();
+            assert!(
+                matches!(last, Some(Item::Notice { text, .. }) if text.contains("couldn't stop “npm run dev”")),
+                "{last:?}"
+            );
+            assert!(!thread.background().tasks()[0].stopping);
+        });
     }
 
     #[gpui_kit::test]

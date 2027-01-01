@@ -1,0 +1,14 @@
+{
+  "title": "Background tasks aren't saved or sent to phones",
+  "choice": "What an agent left running is kept in memory beside its thread, not in the transcript, the database or what phones get.",
+  "why": "It ends with the agent's process, so there's nothing to bring back. Older phone apps and databases keep working.",
+  "alternatives": [
+    "As transcript events: older phone apps couldn't read the thread"
+  ],
+  "components": [
+    "transcript",
+    "threads"
+  ],
+  "agent": "Claude Code",
+  "at": 1798825786787
+}

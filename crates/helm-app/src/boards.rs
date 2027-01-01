@@ -2563,6 +2563,16 @@ mod tests {
 
     /// The issue's agent asks to run something; what it's told arrives.
     fn wants(setup: &Setup, command: &str, cx: &mut TestAppContext) -> Receiver<Option<String>> {
+        wants_as(setup, command, helm_core::ToolKind::Execute, cx)
+    }
+
+    /// The same with the kind that its request gives.
+    fn wants_as(
+        setup: &Setup,
+        command: &str,
+        tool_kind: helm_core::ToolKind,
+        cx: &mut TestAppContext,
+    ) -> Receiver<Option<String>> {
         use helm_core::{
             PermissionChoice, PermissionKind, PermissionRequest, ToolCall, ToolKind, ToolStatus,
         };
@@ -2584,7 +2594,7 @@ mod tests {
             request_id: 7,
             tool_call_id: Some(id),
             title: format!("`{command}`"),
-            tool_kind: ToolKind::Execute,
+            tool_kind,
             options: vec![
                 choice("yes", PermissionKind::AllowOnce),
                 choice("no", PermissionKind::RejectOnce),
@@ -2606,6 +2616,33 @@ mod tests {
         setup
             .thread
             .read_with(cx, |thread, _| thread.pending_requests().len())
+    }
+
+    /// The adapters for Claude Code and Codex leave the kind out of a request
+    /// to a client that takes their background tasks: the call has it.
+    #[gpui_kit::test]
+    fn a_request_that_doesnt_say_its_kind_is_judged_by_its_call(cx: &mut TestAppContext) {
+        let setup = setup(cx);
+        setup.told();
+        let project = setup.seat.project;
+        setup.boards.update(cx, |boards, cx| {
+            boards.change(project, cx, |board| {
+                board.settings.commands = vec!["npm test".into()];
+                ((), Vec::new())
+            })
+        });
+        let other = helm_core::ToolKind::Other;
+        let heard = wants_as(&setup, "npm test", other, cx);
+        assert_eq!(heard.try_recv(), Ok(Some("yes".into())), "it's on the list");
+        for command in ["git push", "npm publish", "rm -rf ../elsewhere"] {
+            let heard = wants_as(&setup, command, other, cx);
+            assert!(heard.is_empty(), "{command} is the human's");
+            assert_eq!(pending(&setup, cx), 1);
+            setup.thread.update(cx, |thread, cx| {
+                assert!(thread.ask_note(7).is_some(), "{command} was judged");
+                thread.respond_permission(7, Some("no".into()), cx);
+            });
+        }
     }
 
     #[gpui_kit::test]

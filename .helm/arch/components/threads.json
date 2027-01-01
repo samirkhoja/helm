@@ -1,7 +1,7 @@
 {
   "name": "Threads",
   "kind": "module",
-  "summary": "One chat bound to one agent session: its queue, turns, approvals and transcript.",
+  "summary": "One chat bound to one agent session: its queue, turns, approvals, transcript and background tasks.",
   "parent": "desktop-app",
   "paths": [
     "crates/helm-app/src/thread.rs",

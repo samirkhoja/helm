@@ -6,6 +6,7 @@
 //! connection and must be driven by the caller's executor, which keeps this
 //! crate independent of any UI framework or async runtime.
 
+mod background;
 mod connection;
 mod learn;
 pub mod log_file;

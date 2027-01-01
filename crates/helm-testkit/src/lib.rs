@@ -14,6 +14,11 @@
 //! - `show commands`: run one, then reply with code blocks: commands of
 //!   several kinds, one with a hidden character, and one that isn't a command.
 //!   With `half` too, the turn ends three seconds into another command.
+//! - `leave it running`: start a command (a backquoted one, else a dev server)
+//!   and end the turn while it runs, `for 3 s` or until it's stopped. With `it
+//!   fails` it ends badly. Then take a turn of its own to look at it, asking to
+//!   run something with `then ask`. Only for a client that takes background
+//!   tasks; for others, it just starts.
 //! - `use the mail tool`: ask to use a connected tool the way Codex does, so
 //!   that only the call says which tool, and only its input what for. With
 //!   `long` too, that's a long message.
@@ -92,6 +97,8 @@ pub mod keywords {
     /// Five steps, a couple of seconds each, on a plan that keeps up.
     pub const PLAN: &str = "follow a plan";
     pub const CONNECTED_TOOL: &str = "use the mail tool";
+    /// A command that goes on after the turn.
+    pub const BACKGROUND: &str = "leave it running";
     /// A command that needs the human's word, asked for the way Claude Code
     /// asks for one.
     pub const COMMAND: &str = "run a command";
