@@ -54,7 +54,8 @@ struct SwitchRow: View {
     @State private var isBusy = false
 
     var body: some View {
-        Toggle(title, isOn: Binding(get: { isOn }, set: flip))
+        // `set: flip` crashes the compiler in Xcode 26.6.
+        Toggle(title, isOn: Binding(get: { isOn }, set: { flip($0) }))
             .disabled(isBusy)
             .accessibilityHint(isOn ? "" : "Takes Face ID")
     }
