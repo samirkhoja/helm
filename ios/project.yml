@@ -1,0 +1,73 @@
+# The Xcode project's source: `xcodegen` in this folder writes
+# HelmRemote.xcodeproj from it.
+name: HelmRemote
+options:
+  bundleIdPrefix: com.sk.helm
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+packages:
+  HelmRemoteCore:
+    path: HelmRemoteCore
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.2.3"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    SWIFT_EMIT_LOC_STRINGS: YES
+    CODE_SIGN_STYLE: Automatic
+targets:
+  HelmRemote:
+    type: application
+    platform: iOS
+    sources: [HelmRemote]
+    dependencies:
+      - package: HelmRemoteCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sk.helm.remote
+        PRODUCT_NAME: HelmRemote
+        MARKETING_VERSION: "0.2.6"
+        # Helm's own. Set yours in Xcode to run it on an iPhone.
+        DEVELOPMENT_TEAM: AHT4E6AC3G
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # The Rust core is built for Apple silicon.
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    info:
+      path: HelmRemote/Info.plist
+      properties:
+        CFBundleDisplayName: Helm
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.developer-tools
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: Helm scans the pairing code your computer shows.
+        NSFaceIDUsageDescription: Helm asks for Face ID to open, and before it approves anything on your computer.
+        NSLocalNetworkUsageDescription: Helm connects straight to your computer when you're on the same network.
+  HelmRemoteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [HelmRemoteTests]
+    dependencies:
+      - target: HelmRemote
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+schemes:
+  HelmRemote:
+    build:
+      targets:
+        HelmRemote: all
+        HelmRemoteTests: [test]
+    test:
+      targets: [HelmRemoteTests]

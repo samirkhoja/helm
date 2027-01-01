@@ -1,0 +1,619 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		11609047A8003AA319BB09C2 /* SigningKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE7F8BDB5D852079BFF110B6 /* SigningKeys.swift */; };
+		210939E146A41B7284855E23 /* ReviewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1485DB7DBC7558D7ECD58850 /* ReviewModel.swift */; };
+		246890D09ABC836DBA1C45FC /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20918DA0891F7FE0CE830A14 /* Keychain.swift */; };
+		2CB1CB02F26E7AF0E2F074DE /* IssueModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EE5760A1992F022EF2DDF64 /* IssueModel.swift */; };
+		2E0D4306A886FB1F4A8CDE58 /* RecordsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BF0A5A5A819EFF6EDC8FB67 /* RecordsScreen.swift */; };
+		2EEB81FC637A7F38B3FC2AA0 /* ThreadModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5716C84F0D1DE9306B574111 /* ThreadModel.swift */; };
+		3C905F7665BFDBE0D8620FB6 /* BoardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FDA3AE07423CE2382C9219F /* BoardTests.swift */; };
+		410D83287539B91C4117BDD4 /* Pieces.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA51EAFB8B97572925CE483A /* Pieces.swift */; };
+		4453CD150E8D9AC87DC9637A /* ReviewScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C9134C17D0A4C0213A3AA7B /* ReviewScreen.swift */; };
+		534D1B44E801B7E1476D8209 /* IssueScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D798D4EBB56AD72668C9C129 /* IssueScreen.swift */; };
+		58241EF58EB61EFF7D8BE9FD /* RequestScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D1F182DB02793B15A30E5D3 /* RequestScreen.swift */; };
+		617C7E676B40F08E2ABB55BC /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2C248FBD5EC7D1DFE769A40 /* AppModel.swift */; };
+		695AED3D9FDBBED2A1FA71AA /* HelmRemoteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F413072354BE16D2F96ED87C /* HelmRemoteApp.swift */; };
+		7201D9A8085DD3FA0E120363 /* Navigator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6962F7A7426885D66FCCCCD7 /* Navigator.swift */; };
+		771FAF3BFC83400E9C9D5A67 /* BoardScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8034C30C18A1866150531ED /* BoardScreen.swift */; };
+		791E1ABFC9FD711CC89D3CD3 /* MarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0966AF79DFB7416483DF89AD /* MarkdownView.swift */; };
+		809815E5228BC180D94EF93F /* ModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B43E130B5357B1892EEF01DD /* ModelTests.swift */; };
+		8340799FE91FE18E021D364C /* WaitingCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE30736BCFD0A32DD1EAED57 /* WaitingCards.swift */; };
+		8C70259AD8F68BF775AA6F75 /* ChangesScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD6327217C93D3499B349599 /* ChangesScreen.swift */; };
+		8FA2A5BE2B7DCD3CBBF5DD7C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 82A706F7000E3D069615878F /* Assets.xcassets */; };
+		94567A5F71656F7324DB6384 /* SwarmScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE161BAD5155C565DC1B703D /* SwarmScreen.swift */; };
+		977998D55D5D1DD4EC0726AD /* StepsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C30EBBD880C281E52A89AEF /* StepsView.swift */; };
+		98733CD34BEED40F8F37E942 /* HelmRemoteCore in Frameworks */ = {isa = PBXBuildFile; productRef = 1C3154404D7414FFA3BB2075 /* HelmRemoteCore */; };
+		98F28E4F3C2D2A59B8083190 /* BoardSettingsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC32BFCD48B4E8D7A2571994 /* BoardSettingsScreen.swift */; };
+		9CAF03BCBF1DC143A3F3FC4C /* ThreadsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBCFA24C5D8B836C75E60F86 /* ThreadsScreen.swift */; };
+		A186E6FBDDE32FADC8758BBE /* HomeLists.swift in Sources */ = {isa = PBXBuildFile; fileRef = D83D1634B3186CCF72A3BA3A /* HomeLists.swift */; };
+		A4E6DABB9B30656490F161E1 /* HomeScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F16F016DCFB6F0358CBDDFB /* HomeScreen.swift */; };
+		A8A83F1B7649B564183CE829 /* PairingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B5140CDB30C8ACAF01E45DE /* PairingView.swift */; };
+		AA633DE4E8AE35AF1376DC37 /* DelegateScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E52B3FA2B813D2329AC46B5 /* DelegateScreen.swift */; };
+		C3985089A67D80A3EB5BF460 /* Styles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2542988819D8CB3DCB3B0459 /* Styles.swift */; };
+		C8184F63372F10E1BDBED19F /* NewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A88CBFE358218FA72BDD2725 /* NewSheet.swift */; };
+		DAD2BE4EA509BF26CE9BCB49 /* ComputerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE7E89AF8DCDB048F044CB97 /* ComputerModel.swift */; };
+		EA473112BBE0243EA1BDD7F4 /* DiffView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23D3CFCC59C603E1E5B020D9 /* DiffView.swift */; };
+		EB5247E180420B2CC2DED951 /* NewWork.swift in Sources */ = {isa = PBXBuildFile; fileRef = F46F860545F8A8E576523353 /* NewWork.swift */; };
+		EC35E04CE4805C62519AEF61 /* ThreadScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DAFEFB0B92DC81124F10EA2 /* ThreadScreen.swift */; };
+		EE34B92DD9283B74612D8019 /* Asking.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9CA2C57F48860F77EE13B2F /* Asking.swift */; };
+		F628203CA5FAF552192C095F /* ComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0357B3C6BB0CEE2484917108 /* ComposerView.swift */; };
+		FDE5C214BDFA7D801245210C /* ComputersSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76EE1466B80A4637FEB128D3 /* ComputersSheet.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		7E26AAEBE38E2CD5602D43B8 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1BB3A5863A4C11EE391389A6 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 77C97C69AEEA13ECDE0E61DF;
+			remoteInfo = HelmRemote;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		0357B3C6BB0CEE2484917108 /* ComposerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerView.swift; sourceTree = "<group>"; };
+		0966AF79DFB7416483DF89AD /* MarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownView.swift; sourceTree = "<group>"; };
+		0DAFEFB0B92DC81124F10EA2 /* ThreadScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadScreen.swift; sourceTree = "<group>"; };
+		1485DB7DBC7558D7ECD58850 /* ReviewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewModel.swift; sourceTree = "<group>"; };
+		199DFD1623298845BE170341 /* HelmRemote.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HelmRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		20918DA0891F7FE0CE830A14 /* Keychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Keychain.swift; sourceTree = "<group>"; };
+		23D3CFCC59C603E1E5B020D9 /* DiffView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffView.swift; sourceTree = "<group>"; };
+		2542988819D8CB3DCB3B0459 /* Styles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Styles.swift; sourceTree = "<group>"; };
+		2BF0A5A5A819EFF6EDC8FB67 /* RecordsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordsScreen.swift; sourceTree = "<group>"; };
+		2C9134C17D0A4C0213A3AA7B /* ReviewScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewScreen.swift; sourceTree = "<group>"; };
+		3FDA3AE07423CE2382C9219F /* BoardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardTests.swift; sourceTree = "<group>"; };
+		4E52B3FA2B813D2329AC46B5 /* DelegateScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DelegateScreen.swift; sourceTree = "<group>"; };
+		4EE5760A1992F022EF2DDF64 /* IssueModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IssueModel.swift; sourceTree = "<group>"; };
+		5716C84F0D1DE9306B574111 /* ThreadModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadModel.swift; sourceTree = "<group>"; };
+		6962F7A7426885D66FCCCCD7 /* Navigator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Navigator.swift; sourceTree = "<group>"; };
+		6F16F016DCFB6F0358CBDDFB /* HomeScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeScreen.swift; sourceTree = "<group>"; };
+		76EE1466B80A4637FEB128D3 /* ComputersSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputersSheet.swift; sourceTree = "<group>"; };
+		7C30EBBD880C281E52A89AEF /* StepsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StepsView.swift; sourceTree = "<group>"; };
+		82A706F7000E3D069615878F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		8D1F182DB02793B15A30E5D3 /* RequestScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequestScreen.swift; sourceTree = "<group>"; };
+		904B04D3EF98B1E1C98F09D8 /* HelmRemoteCore */ = {isa = PBXFileReference; lastKnownFileType = folder; path = HelmRemoteCore; sourceTree = SOURCE_ROOT; };
+		9B5140CDB30C8ACAF01E45DE /* PairingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingView.swift; sourceTree = "<group>"; };
+		A88CBFE358218FA72BDD2725 /* NewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewSheet.swift; sourceTree = "<group>"; };
+		B43E130B5357B1892EEF01DD /* ModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelTests.swift; sourceTree = "<group>"; };
+		B619844F1DE713E30E57D391 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		BA51EAFB8B97572925CE483A /* Pieces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pieces.swift; sourceTree = "<group>"; };
+		BE30736BCFD0A32DD1EAED57 /* WaitingCards.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaitingCards.swift; sourceTree = "<group>"; };
+		C2C248FBD5EC7D1DFE769A40 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		C8034C30C18A1866150531ED /* BoardScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardScreen.swift; sourceTree = "<group>"; };
+		D798D4EBB56AD72668C9C129 /* IssueScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IssueScreen.swift; sourceTree = "<group>"; };
+		D83D1634B3186CCF72A3BA3A /* HomeLists.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeLists.swift; sourceTree = "<group>"; };
+		D9CA2C57F48860F77EE13B2F /* Asking.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Asking.swift; sourceTree = "<group>"; };
+		DBCFA24C5D8B836C75E60F86 /* ThreadsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadsScreen.swift; sourceTree = "<group>"; };
+		DC32BFCD48B4E8D7A2571994 /* BoardSettingsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardSettingsScreen.swift; sourceTree = "<group>"; };
+		DD6327217C93D3499B349599 /* ChangesScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangesScreen.swift; sourceTree = "<group>"; };
+		EE7E89AF8DCDB048F044CB97 /* ComputerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComputerModel.swift; sourceTree = "<group>"; };
+		F413072354BE16D2F96ED87C /* HelmRemoteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HelmRemoteApp.swift; sourceTree = "<group>"; };
+		F46F860545F8A8E576523353 /* NewWork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewWork.swift; sourceTree = "<group>"; };
+		FBC4EDF121556437DE53BB6C /* HelmRemoteTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = HelmRemoteTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		FE161BAD5155C565DC1B703D /* SwarmScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwarmScreen.swift; sourceTree = "<group>"; };
+		FE7F8BDB5D852079BFF110B6 /* SigningKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigningKeys.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		8C665765581138DED601C77E /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				98733CD34BEED40F8F37E942 /* HelmRemoteCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		03D54488B6603809ACC76B18 = {
+			isa = PBXGroup;
+			children = (
+				F85353645C6521C8BE44C6A9 /* HelmRemote */,
+				FA6A036E24BA1DC9523452BD /* HelmRemoteTests */,
+				05866B6A0B34F0133BC85CA0 /* Packages */,
+				2761D3F7A2629202AAC0C755 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		05866B6A0B34F0133BC85CA0 /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				904B04D3EF98B1E1C98F09D8 /* HelmRemoteCore */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		2761D3F7A2629202AAC0C755 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				199DFD1623298845BE170341 /* HelmRemote.app */,
+				FBC4EDF121556437DE53BB6C /* HelmRemoteTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		4A40A4A8DD5827EBFF014CD5 /* Model */ = {
+			isa = PBXGroup;
+			children = (
+				C2C248FBD5EC7D1DFE769A40 /* AppModel.swift */,
+				D9CA2C57F48860F77EE13B2F /* Asking.swift */,
+				EE7E89AF8DCDB048F044CB97 /* ComputerModel.swift */,
+				D83D1634B3186CCF72A3BA3A /* HomeLists.swift */,
+				4EE5760A1992F022EF2DDF64 /* IssueModel.swift */,
+				20918DA0891F7FE0CE830A14 /* Keychain.swift */,
+				6962F7A7426885D66FCCCCD7 /* Navigator.swift */,
+				F46F860545F8A8E576523353 /* NewWork.swift */,
+				1485DB7DBC7558D7ECD58850 /* ReviewModel.swift */,
+				FE7F8BDB5D852079BFF110B6 /* SigningKeys.swift */,
+				5716C84F0D1DE9306B574111 /* ThreadModel.swift */,
+			);
+			path = Model;
+			sourceTree = "<group>";
+		};
+		F0E1BB9D31FFDD1D37ACF001 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				DD6327217C93D3499B349599 /* ChangesScreen.swift */,
+				0357B3C6BB0CEE2484917108 /* ComposerView.swift */,
+				76EE1466B80A4637FEB128D3 /* ComputersSheet.swift */,
+				23D3CFCC59C603E1E5B020D9 /* DiffView.swift */,
+				6F16F016DCFB6F0358CBDDFB /* HomeScreen.swift */,
+				0966AF79DFB7416483DF89AD /* MarkdownView.swift */,
+				A88CBFE358218FA72BDD2725 /* NewSheet.swift */,
+				9B5140CDB30C8ACAF01E45DE /* PairingView.swift */,
+				BA51EAFB8B97572925CE483A /* Pieces.swift */,
+				8D1F182DB02793B15A30E5D3 /* RequestScreen.swift */,
+				2C9134C17D0A4C0213A3AA7B /* ReviewScreen.swift */,
+				7C30EBBD880C281E52A89AEF /* StepsView.swift */,
+				2542988819D8CB3DCB3B0459 /* Styles.swift */,
+				FE161BAD5155C565DC1B703D /* SwarmScreen.swift */,
+				2BF0A5A5A819EFF6EDC8FB67 /* RecordsScreen.swift */,
+				D798D4EBB56AD72668C9C129 /* IssueScreen.swift */,
+				4E52B3FA2B813D2329AC46B5 /* DelegateScreen.swift */,
+				DC32BFCD48B4E8D7A2571994 /* BoardSettingsScreen.swift */,
+				C8034C30C18A1866150531ED /* BoardScreen.swift */,
+				0DAFEFB0B92DC81124F10EA2 /* ThreadScreen.swift */,
+				DBCFA24C5D8B836C75E60F86 /* ThreadsScreen.swift */,
+				BE30736BCFD0A32DD1EAED57 /* WaitingCards.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		F85353645C6521C8BE44C6A9 /* HelmRemote */ = {
+			isa = PBXGroup;
+			children = (
+				82A706F7000E3D069615878F /* Assets.xcassets */,
+				F413072354BE16D2F96ED87C /* HelmRemoteApp.swift */,
+				B619844F1DE713E30E57D391 /* Info.plist */,
+				4A40A4A8DD5827EBFF014CD5 /* Model */,
+				F0E1BB9D31FFDD1D37ACF001 /* Views */,
+			);
+			path = HelmRemote;
+			sourceTree = "<group>";
+		};
+		FA6A036E24BA1DC9523452BD /* HelmRemoteTests */ = {
+			isa = PBXGroup;
+			children = (
+				B43E130B5357B1892EEF01DD /* ModelTests.swift */,
+				3FDA3AE07423CE2382C9219F /* BoardTests.swift */,
+			);
+			path = HelmRemoteTests;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		77C97C69AEEA13ECDE0E61DF /* HelmRemote */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E6849F367701E824DB80F3A6 /* Build configuration list for PBXNativeTarget "HelmRemote" */;
+			buildPhases = (
+				DE148D152B46A80477AC92D6 /* Sources */,
+				B7F030A97E6F29E7EB97F395 /* Resources */,
+				8C665765581138DED601C77E /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = HelmRemote;
+			packageProductDependencies = (
+				1C3154404D7414FFA3BB2075 /* HelmRemoteCore */,
+			);
+			productName = HelmRemote;
+			productReference = 199DFD1623298845BE170341 /* HelmRemote.app */;
+			productType = "com.apple.product-type.application";
+		};
+		7BDD0D1E0169E254260F96A6 /* HelmRemoteTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = ABF28B3DD0956A44FA2A5953 /* Build configuration list for PBXNativeTarget "HelmRemoteTests" */;
+			buildPhases = (
+				8E83F2B48D8561F00922EFA2 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				BEB64A774284DDEF1E3E1BB0 /* PBXTargetDependency */,
+			);
+			name = HelmRemoteTests;
+			packageProductDependencies = (
+			);
+			productName = HelmRemoteTests;
+			productReference = FBC4EDF121556437DE53BB6C /* HelmRemoteTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1BB3A5863A4C11EE391389A6 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					77C97C69AEEA13ECDE0E61DF = {
+						ProvisioningStyle = Automatic;
+					};
+					7BDD0D1E0169E254260F96A6 = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = C491CECB9040C84FD1C9A538 /* Build configuration list for PBXProject "HelmRemote" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 03D54488B6603809ACC76B18;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A5430FDF2C22D7072560F083 /* XCLocalSwiftPackageReference "HelmRemoteCore" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 2761D3F7A2629202AAC0C755 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				77C97C69AEEA13ECDE0E61DF /* HelmRemote */,
+				7BDD0D1E0169E254260F96A6 /* HelmRemoteTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B7F030A97E6F29E7EB97F395 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8FA2A5BE2B7DCD3CBBF5DD7C /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		8E83F2B48D8561F00922EFA2 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				809815E5228BC180D94EF93F /* ModelTests.swift in Sources */,
+				3C905F7665BFDBE0D8620FB6 /* BoardTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DE148D152B46A80477AC92D6 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				617C7E676B40F08E2ABB55BC /* AppModel.swift in Sources */,
+				EE34B92DD9283B74612D8019 /* Asking.swift in Sources */,
+				8C70259AD8F68BF775AA6F75 /* ChangesScreen.swift in Sources */,
+				F628203CA5FAF552192C095F /* ComposerView.swift in Sources */,
+				DAD2BE4EA509BF26CE9BCB49 /* ComputerModel.swift in Sources */,
+				FDE5C214BDFA7D801245210C /* ComputersSheet.swift in Sources */,
+				EA473112BBE0243EA1BDD7F4 /* DiffView.swift in Sources */,
+				695AED3D9FDBBED2A1FA71AA /* HelmRemoteApp.swift in Sources */,
+				A186E6FBDDE32FADC8758BBE /* HomeLists.swift in Sources */,
+				2CB1CB02F26E7AF0E2F074DE /* IssueModel.swift in Sources */,
+				A4E6DABB9B30656490F161E1 /* HomeScreen.swift in Sources */,
+				246890D09ABC836DBA1C45FC /* Keychain.swift in Sources */,
+				791E1ABFC9FD711CC89D3CD3 /* MarkdownView.swift in Sources */,
+				7201D9A8085DD3FA0E120363 /* Navigator.swift in Sources */,
+				C8184F63372F10E1BDBED19F /* NewSheet.swift in Sources */,
+				EB5247E180420B2CC2DED951 /* NewWork.swift in Sources */,
+				A8A83F1B7649B564183CE829 /* PairingView.swift in Sources */,
+				410D83287539B91C4117BDD4 /* Pieces.swift in Sources */,
+				58241EF58EB61EFF7D8BE9FD /* RequestScreen.swift in Sources */,
+				210939E146A41B7284855E23 /* ReviewModel.swift in Sources */,
+				4453CD150E8D9AC87DC9637A /* ReviewScreen.swift in Sources */,
+				11609047A8003AA319BB09C2 /* SigningKeys.swift in Sources */,
+				977998D55D5D1DD4EC0726AD /* StepsView.swift in Sources */,
+				C3985089A67D80A3EB5BF460 /* Styles.swift in Sources */,
+				94567A5F71656F7324DB6384 /* SwarmScreen.swift in Sources */,
+				2E0D4306A886FB1F4A8CDE58 /* RecordsScreen.swift in Sources */,
+				534D1B44E801B7E1476D8209 /* IssueScreen.swift in Sources */,
+				AA633DE4E8AE35AF1376DC37 /* DelegateScreen.swift in Sources */,
+				98F28E4F3C2D2A59B8083190 /* BoardSettingsScreen.swift in Sources */,
+				771FAF3BFC83400E9C9D5A67 /* BoardScreen.swift in Sources */,
+				2EEB81FC637A7F38B3FC2AA0 /* ThreadModel.swift in Sources */,
+				EC35E04CE4805C62519AEF61 /* ThreadScreen.swift in Sources */,
+				9CAF03BCBF1DC143A3F3FC4C /* ThreadsScreen.swift in Sources */,
+				8340799FE91FE18E021D364C /* WaitingCards.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		BEB64A774284DDEF1E3E1BB0 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 77C97C69AEEA13ECDE0E61DF /* HelmRemote */;
+			targetProxy = 7E26AAEBE38E2CD5602D43B8 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		0724C1DFA445CD475DE2AE11 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.sk.helm.HelmRemoteTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/HelmRemote.app/HelmRemote";
+			};
+			name = Debug;
+		};
+		27A596B3571C2E08FAF8BA52 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.2.3;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		355C486B38D0B6130D6E038A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.sk.helm.HelmRemoteTests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/HelmRemote.app/HelmRemote";
+			};
+			name = Release;
+		};
+		43F29AFFD44F0448D1F1A739 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.2.3;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		E362D49D230206EF6029D56D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = AHT4E6AC3G;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				INFOPLIST_FILE = HelmRemote/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.6;
+				PRODUCT_BUNDLE_IDENTIFIER = com.sk.helm.remote;
+				PRODUCT_NAME = HelmRemote;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		F690A68700629E0AD5CEC19D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEVELOPMENT_TEAM = AHT4E6AC3G;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				INFOPLIST_FILE = HelmRemote/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.2.6;
+				PRODUCT_BUNDLE_IDENTIFIER = com.sk.helm.remote;
+				PRODUCT_NAME = HelmRemote;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		ABF28B3DD0956A44FA2A5953 /* Build configuration list for PBXNativeTarget "HelmRemoteTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0724C1DFA445CD475DE2AE11 /* Debug */,
+				355C486B38D0B6130D6E038A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C491CECB9040C84FD1C9A538 /* Build configuration list for PBXProject "HelmRemote" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				43F29AFFD44F0448D1F1A739 /* Debug */,
+				27A596B3571C2E08FAF8BA52 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		E6849F367701E824DB80F3A6 /* Build configuration list for PBXNativeTarget "HelmRemote" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E362D49D230206EF6029D56D /* Debug */,
+				F690A68700629E0AD5CEC19D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A5430FDF2C22D7072560F083 /* XCLocalSwiftPackageReference "HelmRemoteCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = HelmRemoteCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		1C3154404D7414FFA3BB2075 /* HelmRemoteCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = HelmRemoteCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 1BB3A5863A4C11EE391389A6 /* Project object */;
+}

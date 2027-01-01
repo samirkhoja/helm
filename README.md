@@ -352,8 +352,9 @@ that both show the same number.
   keeps Helm open and the computer stays awake. A laptop with its lid closed
   still sleeps.
 
-The iPhone app isn't available yet, and there are no push notifications. [How
-it works and what it protects against](docs/design/remote.md) has the details.
+The iPhone app isn't in the App Store yet: [ios/](ios/README.md) says how to build
+it. There are no push notifications. [How it works and what it protects
+against](docs/design/remote.md) has the details.
 
 ## Requirements
 
@@ -602,7 +603,7 @@ cargo clippy --workspace --all-targets --features helm-app/dev-tools
 CI (`.github/workflows/ci.yml`) runs these on macOS, where the desktop app
 builds, with warnings as errors. It also tests and lints every crate except
 the app on Linux, and on Windows without blocking until Windows support lands
-in Phase 6.
+in Phase 6, and builds the iPhone app for the Simulator.
 
 The workspace is split by responsibility:
 

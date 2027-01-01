@@ -54,3 +54,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --locked ${{ env.CORE_CRATES }}
       - run: cargo test --locked ${{ env.CORE_CRATES }}
+
+  # The iPhone app and its Rust core, for the Simulator. It isn't signed for a
+  # device, which takes a developer's team.
+  ios:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/ios"
+      - run: ios/build-core.sh --simulator
+      - run: >-
+          xcodebuild build-for-testing -quiet
+          -project ios/HelmRemote.xcodeproj -scheme HelmRemote
+          -destination "generic/platform=iOS Simulator"
