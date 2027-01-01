@@ -1,0 +1,8 @@
+# Built by build-core.sh
+/HelmRemoteCore/HelmRemoteFFI.xcframework/
+/HelmRemoteCore/Sources/HelmRemoteCore/helm.swift
+
+xcuserdata/
+.build/
+.swiftpm/
+DerivedData/
