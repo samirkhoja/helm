@@ -1,11 +1,12 @@
 {
   "name": "Events and transcript",
   "kind": "module",
-  "summary": "What agents do as plain events, folded into the items a thread shows.",
+  "summary": "What agents do as plain events, folded into the items a thread shows, and what they left running.",
   "parent": "core",
   "paths": [
     "crates/helm-core/src/event.rs",
     "crates/helm-core/src/transcript.rs",
+    "crates/helm-core/src/background.rs",
     "crates/helm-core/src/status.rs",
     "crates/helm-core/src/ids.rs"
   ]

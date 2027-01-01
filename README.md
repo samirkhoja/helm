@@ -58,6 +58,14 @@ Commands an agent shows in a thread have **Run** and **Copy**. **Run** opens
 the rail on a terminal in that thread's folder and runs the command there, as
 it's shown and only when you click.
 
+What an agent leaves running, such as a dev server or a long build, is listed
+over the message box, with how long it has run, what it prints (**Output**) and
+**Stop**. The sidebar shows it too, also once the agent's turn is over. When one
+ends by itself, Claude Code looks at how it went and tells you; one that failed
+stays listed until your next message. Claude Code and Codex tell Helm about
+these, and any other agent can that has the same ACP extension. They stop with
+the agent: when you quit Helm, archive the thread or switch agents.
+
 A file an agent names in a thread is a link, when there is such a file. Click it
 to read it in the rail, at the line if the agent gave one (`src/main.rs:42`).
 What isn't text, such as a picture or a disk image, opens with its app. Folders
@@ -463,11 +471,12 @@ cargo run -p helm-app -- /path/to/project
 
 Without a path, Helm opens the current directory as a project. Every thread's
 state shows in the sidebar: each thread has its agent's lettered tile, with a
-dot while it runs (blue), needs you (amber), finished unread (clay) or failed
+dot while it or something it left running runs (blue), needs you (amber), finished unread (clay) or failed
 (red). Permission requests from all threads, sign-ins and merge approvals
 collect in the **Waiting on you** tab, which the item at the top of the sidebar
 opens and counts. While Helm is in the background, a notification tells you
-when a thread finishes, fails or asks for approval (in a swarm: the lead, and
+when a thread finishes, fails or asks for approval, or something its agent left
+running ends (in a swarm: the lead, and
 any agent's approvals; a burst becomes one notification), clicking it opens
 the thread, and the Dock icon counts the threads waiting on an approval.
 **Agents and settings → Notifications** turns both off. Notifications need the

@@ -18,11 +18,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use blocking::Unblock;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
+use helm_core::background::BackgroundEvent;
 use helm_core::{
     ConfigCategory, ConfigOption, LEGACY_MODE_OPTION_ID, LEGACY_MODEL_OPTION_ID, NoticeSeverity,
     PermissionRequest, StopReason, ThreadEvent,
 };
 
+use crate::background::{Update, client_capabilities, command_output, stop_task};
 use crate::normalize::{
     LegacyModels, config_options, legacy_models, legacy_modes, normalize_update,
     permission_choices, stop_reason, tool_patch, turn_usage, with_legacy,
@@ -55,6 +57,9 @@ pub enum AgentCommand {
         value: String,
         shown: Option<ConfigOption>,
     },
+    /// Stop something the agent left running, whether or not it's on a turn.
+    /// It's reported in [`AgentOutput::Background`].
+    StopTask { id: String },
     /// Sign in with one of the methods from [`AgentOutput::NeedsAuth`].
     Authenticate { method_id: String },
     /// Close the session and stop the agent process.
@@ -269,6 +274,8 @@ pub enum AgentOutput {
     Ready(SessionReady),
     /// Normalized session events.
     Events(Vec<ThreadEvent>),
+    /// What the agent left running, from one that says: at any time.
+    Background(BackgroundEvent),
     /// The agent asks for permission; answer through [`PendingPermission::respond`].
     Permission(PendingPermission),
     /// The agent needs the user to sign in. Answer with
@@ -398,6 +405,10 @@ pub struct SessionSetup {
     /// agent. When opening a session needs sign-in, the connection signs in
     /// with the method that reads one of them before asking the user.
     pub api_keys: Vec<String>,
+    /// Have what commands print sent as it comes, to show it for those left
+    /// running. Only for Codex: Claude Code's adapter would leave it out of its
+    /// tool calls then, and has a file for each instead.
+    pub command_output: bool,
 }
 
 impl SessionSetup {
@@ -493,10 +504,10 @@ impl AgentHandle {
 const CLIENT_NAME: &str = "helm";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn initialize_request() -> acp::InitializeRequest {
+fn initialize_request(command_output: bool) -> acp::InitializeRequest {
     acp::InitializeRequest::new(ProtocolVersion::V1)
         .client_info(acp::Implementation::new(CLIENT_NAME, CLIENT_VERSION))
-        .client_capabilities(acp::ClientCapabilities::new())
+        .client_capabilities(client_capabilities(command_output))
 }
 
 /// How a [`sign_out`] went.
@@ -522,7 +533,7 @@ pub fn sign_out(
             .name(CLIENT_NAME)
             .connect_with(transport, async |connection: ConnectionTo<Agent>| {
                 let init = connection
-                    .send_request(initialize_request())
+                    .send_request(initialize_request(false))
                     .block_task()
                     .await?;
                 if init.agent_capabilities.auth.logout.is_none() {
@@ -574,9 +585,22 @@ pub fn start(
                 {
                     let output = output_tx.clone();
                     let shared = shared.clone();
-                    async move |notification: acp::SessionNotification, _cx| {
+                    async move |update: Update, _cx| {
+                        let notification = match update {
+                            Update::Session(notification) => notification,
+                            // Also as a session is loaded: it's what runs now,
+                            // not history.
+                            Update::Background(event) => {
+                                let _ = output.try_send(AgentOutput::Background(event));
+                                return Ok(());
+                            }
+                            Update::Unknown => return Ok(()),
+                        };
                         if shared.replaying.load(Ordering::SeqCst) {
                             return Ok(());
+                        }
+                        if let Some(printed) = command_output(&notification.update) {
+                            let _ = output.try_send(AgentOutput::Background(printed));
                         }
                         let mut events = normalize_update(notification.update);
                         for event in &mut events {
@@ -681,7 +705,7 @@ async fn run_session(
     output: Sender<AgentOutput>,
 ) -> Result<(), agent_client_protocol::Error> {
     let init = connection
-        .send_request(initialize_request())
+        .send_request(initialize_request(setup.command_output))
         .block_task()
         .await?;
 
@@ -858,6 +882,7 @@ async fn run_session(
                 // mode is meant to save.
                 let mut changes = VecDeque::new();
                 let mut changing = FuturesUnordered::new();
+                let mut stopping = FuturesUnordered::new();
                 let change = |(option_id, value, shown): (String, String, Option<ConfigOption>)| {
                     let (connection, session_id) = (&connection, &session_id);
                     let offered = &shared.offered;
@@ -880,6 +905,11 @@ async fn run_session(
                             let _ = output.try_send(AgentOutput::Events(events));
                             changing.extend(changes.pop_front().map(&change));
                         }
+                        unstopped = stopping.select_next_some() => {
+                            if let Some(event) = unstopped {
+                                let _ = output.try_send(AgentOutput::Background(event));
+                            }
+                        }
                         command = commands.recv().fuse() => match command {
                             Ok(AgentCommand::Cancel) => {
                                 connection.send_notification(
@@ -901,6 +931,9 @@ async fn run_session(
                                 if changing.is_empty() {
                                     changing.extend(changes.pop_front().map(&change));
                                 }
+                            }
+                            Ok(AgentCommand::StopTask { id }) => {
+                                stopping.push(stop_task(&connection, &session_id, id));
                             }
                             Ok(AgentCommand::Shutdown) | Err(_) => return Ok(()),
                             Ok(other) => deferred.push_back(other),
@@ -983,6 +1016,11 @@ async fn run_session(
                 }
             }
             AgentCommand::Cancel => {}
+            AgentCommand::StopTask { id } => {
+                if let Some(event) = stop_task(&connection, &session_id, id).await {
+                    let _ = output.try_send(AgentOutput::Background(event));
+                }
+            }
             // The turn it was for has ended.
             AgentCommand::Steer { ids, .. } => {
                 let outcome = Steered::NoTurn;

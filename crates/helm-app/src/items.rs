@@ -9,6 +9,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use helm_core::background::Background;
 use helm_core::{ToolKind, ToolStatus};
 use similar::{ChangeTag, TextDiff};
 
@@ -119,6 +120,27 @@ pub fn thread_status_look(status: &ThreadStatus, unread: bool) -> Option<StatusL
         }
         _ => None,
     }
+}
+
+/// The look of a quiet thread whose agent left something running, and what
+/// that is. `None` when it didn't.
+pub fn background_look(background: &Background) -> Option<(StatusLook, String)> {
+    let look = |word| StatusLook {
+        word,
+        color: palette::running(),
+        spinner: true,
+        icon: IconName::LoaderCircle,
+    };
+    if let Some(turn) = background.own_turn() {
+        let why = turn.detail.clone().unwrap_or_else(|| turn.name.clone());
+        return Some((look("Running"), why));
+    }
+    let what = match background.running().count() {
+        0 => return None,
+        1 => background.running().next()?.name.clone(),
+        several => format!("{several} tasks"),
+    };
+    Some((look("In the background"), what))
 }
 
 /// A fixed-width slot holding the state's icon, so titles line up.
@@ -575,6 +597,31 @@ mod tests {
     use super::{compact_tokens, duration_label, relative_time, tool_group_summary, usage_label};
     use helm_core::ToolKind;
     use std::time::Duration;
+
+    #[test]
+    fn a_quiet_thread_says_what_was_left_running() {
+        use helm_core::background::{Background, BackgroundEvent, BackgroundTask, TaskKind};
+        let mut background = Background::default();
+        let mut start = |id: &str, kind| {
+            let task = BackgroundTask {
+                id: id.into(),
+                name: format!("npm run {id}"),
+                kind,
+                ..BackgroundTask::default()
+            };
+            background.apply(BackgroundEvent::Started(task), 0);
+            let look = super::background_look(&background);
+            look.map(|(look, what)| (look.word, what))
+        };
+        let dev = start("dev", TaskKind::Command);
+        assert_eq!(dev, Some(("In the background", "npm run dev".into())));
+        let both = start("build", TaskKind::Command);
+        assert_eq!(both, Some(("In the background", "2 tasks".into())));
+        // At work itself, that says more.
+        let turn = start("turn", TaskKind::Turn);
+        assert_eq!(turn, Some(("Running", "npm run turn".into())));
+        assert!(super::background_look(&Background::default()).is_none());
+    }
 
     #[test]
     fn tool_groups_say_what_they_did() {

@@ -6,6 +6,7 @@ use helm_acp::{
     AgentCommand, AgentHandle, AgentLaunch, AgentOutput, FileLink, ImageFile, McpServerSpec,
     Message, SessionOrigin, SessionSetup, SignOut, Steered, learn_models, sign_out, start,
 };
+use helm_core::background::{Background, BackgroundEvent, TaskEnd};
 use helm_core::{ConfigKind, ConfigOption, StopReason, ThreadEvent, Transcript};
 
 fn launch() -> AgentLaunch {
@@ -45,9 +46,123 @@ async fn drive(
                 panic!("agent exited early: {code:?}\n{stderr_tail}")
             }
             AgentOutput::NeedsAuth { methods, .. } => panic!("unexpected sign-in: {methods:?}"),
-            AgentOutput::Ready(_) | AgentOutput::SignedIn | AgentOutput::Steered { .. } => {}
+            AgentOutput::Ready(_)
+            | AgentOutput::SignedIn
+            | AgentOutput::Steered { .. }
+            | AgentOutput::Background(_) => {}
         }
     }
+}
+
+/// Takes in what the agent says, in its turns and between them, until `done`.
+fn listen(
+    outputs: &async_channel::Receiver<AgentOutput>,
+    transcript: &mut Transcript,
+    background: &mut Background,
+    mut done: impl FnMut(&Transcript, &Background) -> bool,
+) {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !done(transcript, background) {
+        assert!(std::time::Instant::now() < until, "{background:?}");
+        match outputs.try_recv() {
+            Ok(AgentOutput::Events(events)) => {
+                for event in events {
+                    transcript.apply(&event);
+                }
+            }
+            Ok(AgentOutput::Background(event)) => {
+                background.apply(event, 0);
+            }
+            Ok(AgentOutput::Permission(pending)) => pending.respond(Some("allow".into())),
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+#[test]
+fn what_it_leaves_running_is_told_and_can_be_stopped() {
+    // As for Codex, and as for Claude Code.
+    for command_output in [true, false] {
+        let setup = SessionSetup {
+            command_output,
+            ..SessionSetup::default()
+        };
+        let (handle, outputs, driver) = start(launch(), None, setup).expect("spawn fake agent");
+        let driver = run(driver);
+        ready(&outputs);
+        let (mut transcript, mut background) = (Transcript::new(), Background::default());
+
+        handle.prompt(1, "start `vite --port 3000` and leave it running");
+        listen(&outputs, &mut transcript, &mut background, |said, left| {
+            said.open_turn().is_none() && !said.is_empty() && left.running().count() == 1
+        });
+        let task = background.tasks()[0].clone();
+        assert_eq!(task.name, "vite --port 3000");
+        let call = transcript.tool_call(task.tool_call.as_deref().unwrap());
+        assert_eq!(call.unwrap().title, "vite --port 3000");
+        // What it printed before it was known to stay, and since.
+        if command_output {
+            listen(&outputs, &mut transcript, &mut background, |_, left| {
+                let output = &left.tasks()[0].output;
+                output.contains("localhost:3000") && output.contains("GET /")
+            });
+        } else {
+            listen(&outputs, &mut transcript, &mut background, |_, left| {
+                left.tasks()[0].output_file.is_some()
+            });
+            let file = background.tasks()[0].output_file.clone().unwrap();
+            assert!(
+                std::fs::read_to_string(file)
+                    .unwrap()
+                    .contains("localhost:3000")
+            );
+        }
+
+        // Also in the middle of a turn.
+        handle.prompt(2, "slow");
+        handle.send(AgentCommand::StopTask { id: task.id });
+        listen(&outputs, &mut transcript, &mut background, |_, left| {
+            left.tasks().is_empty()
+        });
+        handle.cancel();
+        handle.send(AgentCommand::StopTask { id: "none".into() });
+        let unknown = loop {
+            match futures::executor::block_on(outputs.recv()).unwrap() {
+                AgentOutput::Background(event) => break event,
+                _ => continue,
+            }
+        };
+        assert_eq!(unknown, BackgroundEvent::NotStopped { id: "none".into() });
+        handle.shutdown();
+        driver.join().unwrap();
+    }
+}
+
+#[test]
+fn it_goes_on_by_itself_once_that_ends() {
+    let (handle, outputs, driver) =
+        start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    ready(&outputs);
+    let (mut transcript, mut background) = (Transcript::new(), Background::default());
+    handle.prompt(
+        1,
+        "build it, leave it running for 0.2 s and then ask, as it fails",
+    );
+    let mut own_turn = false;
+    listen(&outputs, &mut transcript, &mut background, |said, left| {
+        own_turn |= left.own_turn().is_some();
+        own_turn && left.own_turn().is_none() && said.last_agent_text().is_some()
+    });
+    assert!(transcript.last_agent_text().unwrap().contains("had a look"));
+    let failed = &background.tasks()[0];
+    assert_eq!(
+        (failed.end, background.tasks().len()),
+        (Some(TaskEnd::Failed), 1)
+    );
+    handle.shutdown();
+    driver.join().unwrap();
 }
 
 fn run<F: std::future::Future<Output = ()> + Send + 'static>(

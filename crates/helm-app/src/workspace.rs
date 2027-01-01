@@ -2306,12 +2306,16 @@ impl Workspace {
         // A solo thread: one line when idle, a second when something's
         // happening, saying what.
         let look = items::thread_status_look(&model.status, false);
+        let busy = model.status.is_busy();
+        let (look, activity) = match look {
+            Some(look) => (Some(look), busy.then(|| thread_activity(model)).flatten()),
+            None => match items::background_look(model.background()) {
+                Some((look, what)) => (Some(look), Some(what)),
+                None => (None, None),
+            },
+        };
+        let dot = dot.or_else(|| look.as_ref().map(|look| look.color));
         let second_line = look.as_ref().map(|look| {
-            let activity = model
-                .status
-                .is_busy()
-                .then(|| thread_activity(model))
-                .flatten();
             h_flex()
                 .min_w_0()
                 .gap_1()

@@ -6,6 +6,7 @@
 //! and the store persists.
 
 pub mod arch;
+pub mod background;
 pub mod board;
 pub mod cto;
 mod event;

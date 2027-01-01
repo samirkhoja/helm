@@ -1,0 +1,15 @@
+{
+  "title": "Ask agents for background tasks with JetBrains' ACP extension",
+  "choice": "Helm tells every agent it takes the \"asyncTasks\" extension that the Claude Code and Codex adapters share, so they report what they leave running.",
+  "why": "ACP v1 has nothing for this, and both adapters stay silent unless it's declared. They also send tool calls in a leaner form then; what Helm shows and how it judges commands stays the same.",
+  "alternatives": [
+    "Read Claude Code's own extra fields: says when a task starts, never when it ends",
+    "Wait for ACP v2's background work: neither adapter offers it by default yet"
+  ],
+  "components": [
+    "acp-client",
+    "threads"
+  ],
+  "agent": "Claude Code",
+  "at": 1798825786773
+}

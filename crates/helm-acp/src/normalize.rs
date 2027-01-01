@@ -28,7 +28,19 @@ pub fn normalize_update(update: acp::SessionUpdate) -> Vec<ThreadEvent> {
             text: content_text(&chunk.content),
         }],
         U::ToolCall(call) => vec![ThreadEvent::ToolCall(tool_call(call))],
-        U::ToolCallUpdate(update) => vec![ThreadEvent::ToolCallUpdate(tool_patch(update))],
+        U::ToolCallUpdate(update) => {
+            let patch = tool_patch(update);
+            // Codex sends one for all that a command prints, with the text in
+            // its own field: nothing to keep, for hours on end.
+            let empty = ToolCallPatch {
+                id: patch.id.clone(),
+                ..ToolCallPatch::default()
+            };
+            if patch == empty {
+                return Vec::new();
+            }
+            vec![ThreadEvent::ToolCallUpdate(patch)]
+        }
         U::Plan(plan) => vec![ThreadEvent::Plan {
             entries: plan.entries.into_iter().map(plan_entry).collect(),
         }],
@@ -594,6 +606,22 @@ mod tests {
         let mut own = models;
         own.id = "model".into();
         assert_eq!(with_legacy(vec![own.clone()], &now), [own]);
+    }
+
+    #[test]
+    fn an_update_without_a_change_is_no_event() {
+        let events = |update| {
+            let update: acp::SessionUpdate = serde_json::from_value(update).unwrap();
+            normalize_update(update).len()
+        };
+        let printed = serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "exec-1",
+            "_meta": { "terminal_output_delta": { "data": "tick\n", "terminal_id": "exec-1" } }
+        });
+        assert_eq!(events(printed.clone()), 0);
+        let mut ended = printed;
+        ended["status"] = "completed".into();
+        assert_eq!(events(ended), 1);
     }
 
     #[test]

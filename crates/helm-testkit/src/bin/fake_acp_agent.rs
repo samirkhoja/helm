@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema as acp;
-use agent_client_protocol::{Agent, Client, JsonRpcRequest, JsonRpcResponse, Stdio};
+use agent_client_protocol::{
+    Agent, Client, JsonRpcRequest, JsonRpcResponse, Stdio, UntypedMessage,
+};
 use helm_testkit::mcp::StdioMcpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,6 +54,28 @@ struct SteerRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
 struct SteerResponse {
     outcome: String,
+}
+
+/// What the client said it takes, of what isn't part of ACP: an agent's
+/// background tasks, and what commands print as it comes.
+static TAKES_TASKS: AtomicBool = AtomicBool::new(false);
+static TAKES_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+/// What's left running, and whether it's to stop.
+static LEFT_RUNNING: Mutex<Vec<(String, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+/// Stops a background task, as the adapters for Claude Code and Codex do.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_session/async_task/stop", response = StopTaskResponse)]
+#[serde(rename_all = "camelCase")]
+struct StopTaskRequest {
+    session_id: String,
+    async_task_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcResponse)]
+struct StopTaskResponse {
+    stopped: bool,
 }
 
 /// The text of a prompt.
@@ -144,6 +168,14 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
         .name("fake-acp-agent")
         .on_receive_request(
             async move |request: acp::InitializeRequest, responder, _cx| {
+                let declared = request.client_capabilities.meta.clone();
+                let declared = Value::Object(declared.unwrap_or_default());
+                let tasks = declared["jetbrains"]["air"]["capabilities"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|one| one == "asyncTasks"));
+                TAKES_TASKS.store(tasks, Ordering::SeqCst);
+                let output = declared["terminal_output_delta"] == true;
+                TAKES_OUTPUT.store(output, Ordering::SeqCst);
                 // FAKE_ACP_NO_LOAD=1 turns off session/load; FAKE_ACP_RESUME=1
                 // turns on session/resume.
                 let mut sessions = acp::SessionCapabilities::new();
@@ -235,6 +267,19 @@ async fn run(cancelled: Arc<AtomicBool>) -> agent_client_protocol::Result<()> {
                 } else {
                     responder.respond_with_error(agent_client_protocol::Error::invalid_params())
                 }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: StopTaskRequest, responder, _cx| {
+                let running = LEFT_RUNNING.lock().unwrap();
+                let task = running.iter().find(|(id, _)| *id == request.async_task_id);
+                if let Some((_, stop)) = task {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                responder.respond(StopTaskResponse {
+                    stopped: task.is_some(),
+                })
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -601,6 +646,10 @@ async fn respond_to_prompt(
             sleep(50).await;
         }
         return Ok(acp::StopReason::EndTurn);
+    }
+
+    if text.contains(helm_testkit::keywords::BACKGROUND) {
+        return leave_running(connection, text);
     }
 
     if text.contains(helm_testkit::keywords::COMMAND) {
@@ -1667,6 +1716,160 @@ async fn look_at_work(
     sleep(500).await;
     helm_tool(connection, "cto_review", args).await?;
     Ok(acp::StopReason::EndTurn)
+}
+
+/// An update that isn't part of ACP.
+fn extended(connection: &ConnectionTo<Client>, update: Value) -> agent_client_protocol::Result<()> {
+    connection.send_notification(UntypedMessage::new(
+        "session/update",
+        json!({ "sessionId": SESSION_ID, "update": update }),
+    )?)
+}
+
+/// Starts a command, and ends the turn while it runs. What it prints goes to
+/// the client as it comes, or into a file when that isn't wanted.
+fn leave_running(
+    connection: &ConnectionTo<Client>,
+    text: &str,
+) -> agent_client_protocol::Result<acp::StopReason> {
+    let command = text.split('`').nth(1).unwrap_or("npm run dev").to_string();
+    let seconds = text
+        .split_once(" for ")
+        .and_then(|(_, rest)| rest.split_whitespace().next()?.parse().ok())
+        .unwrap_or(600.);
+    let number = TOOL_IDS.fetch_add(1, Ordering::Relaxed);
+    let (call, id) = (format!("left-{number}"), format!("task-{number}"));
+    update(
+        connection,
+        acp::SessionUpdate::ToolCall(
+            acp::ToolCall::new(call.clone(), command.clone())
+                .kind(acp::ToolKind::Execute)
+                .status(acp::ToolCallStatus::InProgress)
+                .raw_input(json!({ "command": command })),
+        ),
+    )?;
+    let streams = TAKES_OUTPUT.load(Ordering::SeqCst);
+    let file = (!streams).then(|| {
+        std::env::temp_dir().join(format!("fake-acp-agent-{}-{id}.output", std::process::id()))
+    });
+    let print = {
+        let (connection, call, file) = (connection.clone(), call.clone(), file.clone());
+        move |line: &str| match &file {
+            Some(file) => {
+                let before = std::fs::read_to_string(file).unwrap_or_default();
+                let _ = std::fs::write(file, format!("{before}{line}"));
+                Ok(())
+            }
+            None => extended(
+                &connection,
+                json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": call,
+                    "_meta": { "terminal_output_delta": { "terminal_id": call, "data": line } }
+                }),
+            ),
+        }
+    };
+    // Before it's known to be one that stays.
+    print("\u{1b}[32mready\u{1b}[0m on http://localhost:3000\n")?;
+    let (fails, asks) = (text.contains("it fails"), text.contains("then ask"));
+    if TAKES_TASKS.load(Ordering::SeqCst) {
+        let stop = Arc::new(AtomicBool::new(false));
+        LEFT_RUNNING
+            .lock()
+            .unwrap()
+            .push((id.clone(), stop.clone()));
+        extended(
+            connection,
+            json!({
+                "sessionUpdate": "async_task_spawned", "asyncTaskId": id, "name": command,
+                "taskType": "shell", "description": command, "showInTranscript": false,
+                "canStop": true, "toolCallId": call
+            }),
+        )?;
+        if let Some(file) = &file {
+            extended(
+                connection,
+                json!({
+                    "sessionUpdate": "async_task_progress", "asyncTaskId": id,
+                    "outputFilePath": file
+                }),
+            )?;
+        }
+        let connection = connection.clone();
+        std::thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs_f64(seconds);
+            let mut next = Duration::from_millis(700);
+            let started = std::time::Instant::now();
+            let state = loop {
+                if stop.load(Ordering::SeqCst) {
+                    break "stopped";
+                }
+                if std::time::Instant::now() >= until {
+                    break if fails { "failed" } else { "completed" };
+                }
+                if started.elapsed() > next {
+                    let _ = print(&format!("GET / 200 in {} ms\n", next.as_millis() % 90));
+                    next += Duration::from_millis(1_300);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            LEFT_RUNNING.lock().unwrap().retain(|(left, _)| *left != id);
+            if let Some(file) = file {
+                let _ = std::fs::remove_file(file);
+            }
+            let ended = json!({
+                "sessionUpdate": "async_task_state_update", "asyncTaskId": id, "state": state
+            });
+            let _ = extended(&connection, ended);
+            if state != "stopped" {
+                let _ = futures::executor::block_on(read_the_result(&connection, asks));
+            }
+        });
+    }
+    update(
+        connection,
+        acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+            call,
+            acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::Completed),
+        )),
+    )?;
+    say(
+        connection,
+        "It's running, and I'll look at what comes of it.",
+    )?;
+    Ok(acp::StopReason::EndTurn)
+}
+
+/// A turn of the agent's own once something it left running has ended, as
+/// Claude Code takes one: there's no prompt, and no end of a turn either.
+async fn read_the_result(
+    connection: &ConnectionTo<Client>,
+    asks: bool,
+) -> agent_client_protocol::Result<()> {
+    let id = "autonomous-turn-1";
+    extended(
+        connection,
+        json!({
+            "sessionUpdate": "async_task_spawned", "asyncTaskId": id,
+            "name": "Claude is working", "taskType": "turn",
+            "description": "A background command ended", "showInTranscript": false,
+            "canStop": true
+        }),
+    )?;
+    sleep(300).await;
+    if asks {
+        let call = acp::ToolCall::new("after-1", "npm test").kind(acp::ToolKind::Execute);
+        update(connection, acp::SessionUpdate::ToolCall(call))?;
+        let fields = acp::ToolCallUpdateFields::new().title("npm test".to_string());
+        request(connection, acp::ToolCallUpdate::new("after-1", fields)).await?;
+    }
+    say(connection, "It ended, and I had a look.")?;
+    extended(
+        connection,
+        json!({
+            "sessionUpdate": "async_task_state_update", "asyncTaskId": id, "state": "completed"
+        }),
+    )
 }
 
 /// The board's issue this session works on: its number and what it said.

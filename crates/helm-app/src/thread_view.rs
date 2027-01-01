@@ -1,6 +1,7 @@
 //! The thread view: transcript, plan, and composer for one `ThreadModel`.
 
 mod attach;
+mod background;
 mod queue;
 
 use std::collections::{HashMap, HashSet};
@@ -123,6 +124,8 @@ pub struct ThreadView {
     groups: Vec<Range<usize>>,
     /// Shown under the last row while the agent is at work.
     working: Entity<Working>,
+    /// What the agent left running.
+    background: Entity<background::BackgroundList>,
     /// Whether the last row was drawn with it, to measure that row again
     /// when it comes or goes.
     working_shown: bool,
@@ -161,6 +164,7 @@ impl ThreadView {
         });
         let working_shown = Working::shows(thread.read(cx));
         let in_turn = thread.read(cx).transcript.open_turn().is_some();
+        let background = cx.new(|cx| background::BackgroundList::new(thread.clone(), cx));
         let plan_line = cx.new(|_| PlanLine {
             thread: thread.clone(),
         });
@@ -202,6 +206,7 @@ impl ThreadView {
             working,
             working_shown,
             plan_line,
+            background,
             plan_open: false,
             plan_scroll: ScrollHandle::new(),
             plan_at: None,
@@ -1216,7 +1221,10 @@ impl ThreadView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let root = self.thread.read(cx).root.clone();
+        let thread = self.thread.read(cx);
+        let root = thread.root.clone();
+        // Whatever its call says: for some agents that was over at once.
+        let in_background = thread.background().runs(&call.id);
         let has_diff = call
             .content
             .iter()
@@ -1225,6 +1233,10 @@ impl ThreadView {
         let has_body = !call.content.is_empty() || call.raw_input.is_some();
 
         let status_icon = match call.status {
+            _ if in_background => Spinner::new()
+                .with_size(px(14.))
+                .color(palette::running())
+                .into_any_element(),
             ToolStatus::InProgress => Spinner::new().with_size(px(14.)).into_any_element(),
             ToolStatus::Failed => icon(IconName::CircleX)
                 .with_size(px(14.))
@@ -1237,8 +1249,16 @@ impl ThreadView {
         };
         // Only states worth noticing get a word; a finished call says nothing.
         let status_word = match call.status {
+            _ if in_background => Some(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(palette::running())
+                    .child("In the background")
+                    .into_any_element(),
+            ),
             ToolStatus::Failed | ToolStatus::Cancelled | ToolStatus::Pending => {
-                Some(items::tool_status_chip(call.status))
+                Some(items::tool_status_chip(call.status).into_any_element())
             }
             _ => None,
         };
@@ -2268,6 +2288,8 @@ impl Render for ThreadView {
         let installing = self.render_installing(cx);
         let sign_in = self.render_sign_in(cx);
         let queue = self.render_queue(cx);
+        let left_running = background::BackgroundList::shows(self.thread.read(cx))
+            .then(|| self.background.clone());
         let composer = self.render_composer(window, cx);
         let background = cx.theme().colors.background;
 
@@ -2308,6 +2330,7 @@ impl Render for ThreadView {
                             .children(plan)
                             .children(installing)
                             .children(sign_in)
+                            .children(left_running)
                             .children(queue)
                             .child(composer),
                     ),
