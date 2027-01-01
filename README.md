@@ -28,7 +28,7 @@ JavaScript or HTML. The Go/Wails/React app it replaces is tagged
 
 ## Status
 
-Pre-release (`0.2.4`), under active development.
+Pre-release (`0.2.5`), under active development.
 
 | Phase | Scope | State |
 |---|---|---|
