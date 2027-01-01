@@ -121,6 +121,16 @@ pub struct AgentPick {
     pub reasoning: Option<String>,
 }
 
+impl From<proto::AgentChoice> for AgentPick {
+    fn from(choice: proto::AgentChoice) -> Self {
+        Self {
+            harness: choice.harness,
+            model: choice.model,
+            reasoning: choice.reasoning,
+        }
+    }
+}
+
 impl From<AgentPick> for proto::AgentChoice {
     fn from(pick: AgentPick) -> Self {
         Self {
@@ -198,7 +208,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn id<T: std::str::FromStr>(text: &str) -> Result<T, ClientError> {
+pub(crate) fn id<T: std::str::FromStr>(text: &str) -> Result<T, ClientError> {
     text.parse()
         .map_err(|_| ClientError::failed("That isn't there anymore."))
 }
@@ -687,7 +697,7 @@ impl HelmClient {
 }
 
 impl HelmClient {
-    async fn ask(&self, request: Request) -> Result<Response, ClientError> {
+    pub(crate) async fn ask(&self, request: Request) -> Result<Response, ClientError> {
         let inner = self.inner.clone();
         RUNTIME
             .spawn(async move { inner.ask(request).await })
@@ -695,11 +705,11 @@ impl HelmClient {
             .map_err(ClientError::failed)?
     }
 
-    async fn done(&self, request: Request) -> Result<(), ClientError> {
+    pub(crate) async fn done(&self, request: Request) -> Result<(), ClientError> {
         self.ask(request).await.map(drop)
     }
 
-    async fn act(&self, action: Action) -> Result<Response, ClientError> {
+    pub(crate) async fn act(&self, action: Action) -> Result<Response, ClientError> {
         let inner = self.inner.clone();
         RUNTIME
             .spawn(async move { inner.act(action).await })
@@ -714,7 +724,7 @@ impl Drop for HelmClient {
     }
 }
 
-fn unexpected() -> ClientError {
+pub(crate) fn unexpected() -> ClientError {
     ClientError::failed("Helm on your computer answered with something else.")
 }
 

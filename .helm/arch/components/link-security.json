@@ -1,0 +1,16 @@
+{
+  "name": "Network and proofs",
+  "kind": "module",
+  "summary": "Direct or relayed connections by public key, post-quantum key exchange, signature checks.",
+  "parent": "remote-link",
+  "paths": [
+    "crates/helm-remote/src/net.rs",
+    "crates/helm-remote/src/crypto.rs"
+  ],
+  "connections": [
+    {
+      "to": "link-messages",
+      "label": "frames"
+    }
+  ]
+}

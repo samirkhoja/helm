@@ -1,0 +1,15 @@
+{
+  "name": "Messages",
+  "kind": "module",
+  "summary": "What the two sides say to each other, and the exact bytes an approval signs.",
+  "parent": "remote-link",
+  "paths": [
+    "crates/helm-remote-proto"
+  ],
+  "connections": [
+    {
+      "to": "core",
+      "label": "carries the types of"
+    }
+  ]
+}

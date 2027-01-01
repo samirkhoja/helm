@@ -3934,23 +3934,26 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "helm-acp"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "blocking",
  "futures",
  "helm-core",
  "libc",
+ "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "url",
 ]
 
 [[package]]
 name = "helm-app"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -3964,6 +3967,7 @@ dependencies = [
  "helm-core",
  "helm-git",
  "helm-harness",
+ "helm-history",
  "helm-mcp",
  "helm-remote",
  "helm-remote-proto",
@@ -3976,6 +3980,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
+ "pulldown-cmark",
  "qrcode",
  "serde",
  "serde_json",
@@ -3987,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "helm-arch"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "helm-core",
  "helm-git",
@@ -3999,7 +4004,7 @@ dependencies = [
 
 [[package]]
 name = "helm-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4008,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "helm-git"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
@@ -4016,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "helm-harness"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "flate2",
  "helm-acp",
@@ -4031,8 +4036,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "helm-history"
+version = "0.2.5"
+dependencies = [
+ "helm-core",
+ "memchr",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "helm-mcp"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "getrandom 0.3.4",
  "helm-core",
@@ -4043,7 +4061,7 @@ dependencies = [
 
 [[package]]
 name = "helm-remote"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "async-channel",
  "aws-lc-rs",
@@ -4062,7 +4080,7 @@ dependencies = [
 
 [[package]]
 name = "helm-remote-client"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "async-channel",
  "helm-core",
@@ -4081,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "helm-remote-proto"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "data-encoding",
  "helm-core",
@@ -4091,7 +4109,7 @@ dependencies = [
 
 [[package]]
 name = "helm-sim"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -4106,11 +4124,12 @@ dependencies = [
 
 [[package]]
 name = "helm-store"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "helm-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",
@@ -4119,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "helm-testkit"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "agent-client-protocol",
  "async-channel",
@@ -4131,6 +4150,7 @@ dependencies = [
  "helm-mcp",
  "helm-remote",
  "helm-remote-client",
+ "serde",
  "serde_json",
  "tempfile",
 ]

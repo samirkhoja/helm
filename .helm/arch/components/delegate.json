@@ -1,0 +1,36 @@
+{
+  "name": "Delegate",
+  "kind": "module",
+  "summary": "Learns how you decide and answers for you on boards; the code calls it the CTO.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/cto.rs",
+    "crates/helm-app/src/cto_view.rs",
+    "crates/helm-app/src/cto_view",
+    "crates/helm-app/src/ruling_view.rs",
+    "crates/helm-app/src/workspace/cto.rs",
+    "docs/design/delegate.md"
+  ],
+  "connections": [
+    {
+      "to": "delegate-rules",
+      "label": "decides with"
+    },
+    {
+      "to": "threads",
+      "label": "runs short sessions in"
+    },
+    {
+      "to": "history",
+      "label": "finds past choices with"
+    },
+    {
+      "to": "map-files",
+      "label": "reads overruled decisions from"
+    },
+    {
+      "to": "store",
+      "label": "saves to"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "name": "Phone core",
+  "kind": "library",
+  "summary": "Rust behind the screens: stays connected, holds threads, and says what to draw.",
+  "parent": "phone-app",
+  "paths": [
+    "crates/helm-remote-client",
+    "ios/build-core.sh"
+  ],
+  "connections": [
+    {
+      "to": "link-device",
+      "label": "connects through"
+    },
+    {
+      "to": "thread-sync",
+      "label": "follows threads with"
+    },
+    {
+      "to": "link-messages",
+      "label": "speaks"
+    },
+    {
+      "to": "core",
+      "label": "draws the types of"
+    }
+  ]
+}

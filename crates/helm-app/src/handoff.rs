@@ -11,6 +11,8 @@ use helm_core::{
 };
 use similar::TextDiff;
 
+use crate::attachments;
+
 /// The context window an agent is taken to have before it says, in tokens.
 const USUAL_WINDOW: u64 = 128_000;
 /// How much of the window the conversation may take: there has to be room to
@@ -124,13 +126,27 @@ pub fn context(transcript: &Transcript, from: Option<&str>, turn: u32, budget: u
 fn entry(item: &Item) -> Option<Entry> {
     let said = |text: String| Entry { text, result: None };
     match item {
-        Item::User { text, origin, .. } => {
+        Item::User {
+            text,
+            origin,
+            attachments,
+            ..
+        } => {
             let who = match origin {
                 TurnOrigin::User | TurnOrigin::Remote { .. } => "User",
                 TurnOrigin::Messages => "Messages from other agents",
                 TurnOrigin::System => "Helm",
             };
-            Some(said(format!("{who}: {text}")))
+            let mut message = format!("{who}: {text}");
+            // It can open them itself, if it needs to.
+            if !attachments.is_empty() {
+                let files: Vec<String> = attachments
+                    .iter()
+                    .map(|file| attachments::place(file).display().to_string())
+                    .collect();
+                message.push_str(&format!("\n(Attached: {})", files.join(", ")));
+            }
+            Some(said(message))
         }
         Item::Agent { text, .. } => Some(said(format!("Assistant: {text}"))),
         Item::Tool(call) => tool(call),
@@ -245,7 +261,10 @@ fn shorten(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use helm_core::{PermissionChoice, PermissionKind, PermissionRequest, PlanEntry, ThreadEvent};
+    use helm_core::{
+        AttachedImage, Attachment, PermissionChoice, PermissionKind, PermissionRequest, PlanEntry,
+        ThreadEvent,
+    };
 
     /// Room for everything these tests say.
     const PLENTY: usize = 100_000;
@@ -255,6 +274,7 @@ mod tests {
             turn,
             text: text.into(),
             origin: TurnOrigin::User,
+            attachments: Vec::new(),
         }
     }
 
@@ -302,6 +322,50 @@ mod tests {
         assert!(context.contains(&format!("Assistant: {long}")), "in full");
         assert!(!context.contains("Now add a test"));
         assert!(!context.contains("left out"));
+    }
+
+    #[test]
+    fn what_was_attached_comes_as_where_it_is() {
+        let place = tempfile::tempdir().unwrap();
+        let (notes, copy) = (place.path().join("notes.pdf"), place.path().join("1.png"));
+        std::fs::write(&notes, "x").unwrap();
+        std::fs::write(&copy, "x").unwrap();
+        let gone = place.path().join("Desktop/shot.png");
+        let file = |path: &std::path::Path, image| Attachment {
+            name: "it".into(),
+            path: path.into(),
+            size: 1,
+            image,
+        };
+        let story = transcript([
+            ThreadEvent::UserPrompt {
+                turn: 1,
+                text: "Make it look like this".into(),
+                origin: TurnOrigin::User,
+                attachments: vec![
+                    file(&notes, None),
+                    // Since moved, but Helm has a copy.
+                    file(
+                        &gone,
+                        Some(AttachedImage {
+                            path: copy.clone(),
+                            mime_type: "image/png".into(),
+                            width: 1,
+                            height: 1,
+                            thumbnail: copy.clone(),
+                        }),
+                    ),
+                ],
+            },
+            reply(1, "Done"),
+        ]);
+        let context = context(&story, Some("Codex"), 2, PLENTY);
+        let expected = format!(
+            "User: Make it look like this\n(Attached: {}, {})",
+            notes.display(),
+            copy.display()
+        );
+        assert!(context.contains(&expected), "{context}");
     }
 
     #[test]

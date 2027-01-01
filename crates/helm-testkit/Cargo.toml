@@ -12,6 +12,10 @@ name = "fake-acp-agent"
 path = "src/bin/fake_acp_agent.rs"
 
 [[bin]]
+name = "legacy-acp-agent"
+path = "src/bin/legacy_acp_agent.rs"
+
+[[bin]]
 name = "test-mcp-bridge"
 path = "src/bin/test_mcp_bridge.rs"
 
@@ -26,6 +30,7 @@ futures.workspace = true
 helm-mcp.workspace = true
 helm-remote.workspace = true
 helm-remote-client.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

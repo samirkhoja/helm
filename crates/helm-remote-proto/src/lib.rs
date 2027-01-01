@@ -19,6 +19,7 @@
 //! Every message is a frame: its length as a big-endian `u32`, then JSON.
 
 mod action;
+mod board;
 mod bytes;
 mod frame;
 mod message;
@@ -26,6 +27,7 @@ mod pair;
 mod state;
 
 pub use action::*;
+pub use board::*;
 pub use bytes::Bytes;
 pub use frame::*;
 pub use message::*;

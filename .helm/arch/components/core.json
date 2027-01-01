@@ -1,0 +1,8 @@
+{
+  "name": "Domain model",
+  "kind": "library",
+  "summary": "Every type and rule Helm has, with no I/O, so all of it can be tested alone.",
+  "paths": [
+    "crates/helm-core"
+  ]
+}

@@ -1,7 +1,11 @@
 //! The thread view: transcript, plan, and composer for one `ThreadModel`.
 
+mod attach;
+mod queue;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +15,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
@@ -20,14 +24,16 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use helm_core::{
-    ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
+    Attachment, ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
     PermissionOutcome, PlanEntry, PlanStatus, StopReason, ToolCall, ToolContent, ToolKind,
     ToolStatus, TurnOrigin, plan_outcome, plan_step,
 };
 
 use crate::app_state::AppState;
+use crate::board_view::allow_rule_button;
 use crate::commands::{self, Run};
 use crate::completions::{self, Trigger, TriggerKind};
+use crate::file_links::{self, Click, Found};
 use crate::items::{self, display_path, icon};
 use crate::login_terminal::login_label;
 use crate::theme::palette;
@@ -44,6 +50,10 @@ pub enum ThreadViewEvent {
     /// The human pressed Run on a command the agent showed: run it in a
     /// terminal in the thread's folder.
     Run(String),
+    /// The human wants something they said on the project's board.
+    Issue(String),
+    /// The human clicked a file the agent named, to read it.
+    Read(Found),
 }
 
 /// A Copy button: the item it's in and, for a code block in a message, where
@@ -73,9 +83,14 @@ impl CompletionRow {
     }
 }
 
+/// How tall the message box's text is while it's one line.
+const ONE_LINE: f32 = 36.;
+
 /// A cached Markdown document and how much of the item's text it has seen.
 struct MarkdownCache {
     state: Entity<TextViewState>,
+    /// What the document shows: the text with the files it names as links.
+    marked: String,
     synced_len: usize,
 }
 
@@ -83,11 +98,8 @@ pub struct ThreadView {
     thread: Entity<ThreadModel>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
-    /// The text length at which the composer first stacked; see
-    /// `composer_stacks`.
-    stacked_from: Option<usize>,
-    /// Whether the composer was last drawn with its controls underneath.
-    stacked: bool,
+    /// What's attached to the message in the composer.
+    attached: attach::Attachments,
     /// The composer's placeholder as last set.
     placeholder: String,
     completion: Option<CompletionMenu>,
@@ -98,6 +110,10 @@ pub struct ThreadView {
     files_listed: Option<Instant>,
     files_task: Option<Task<()>>,
     markdown: HashMap<usize, MarkdownCache>,
+    /// What the messages name that may be a file, and whether there is one.
+    named: HashMap<String, bool>,
+    /// Whether a turn was under way when the transcript last changed.
+    in_turn: bool,
     /// Items whose default expansion the user toggled.
     toggled: HashSet<usize>,
     /// Groups of tool calls the user opened, by their first item.
@@ -139,8 +155,12 @@ impl ThreadView {
         let api_key = items::api_key_input(window, cx);
         let working = cx.new(|_| Working {
             thread: thread.clone(),
+            says: items::doing_label(None).into(),
+            said_at: None,
+            next: items::doing_label(None).into(),
         });
         let working_shown = Working::shows(thread.read(cx));
+        let in_turn = thread.read(cx).transcript.open_turn().is_some();
         let plan_line = cx.new(|_| PlanLine {
             thread: thread.clone(),
         });
@@ -154,7 +174,10 @@ impl ThreadView {
                 |this, _, event: &ThreadModelEvent, cx| match event {
                     ThreadModelEvent::Transcript => this.sync_transcript(cx),
                     ThreadModelEvent::Status => this.sync_working(cx),
-                    ThreadModelEvent::LoginRequested(_) | ThreadModelEvent::Attention(_) => {}
+                    ThreadModelEvent::LoginRequested(_)
+                    | ThreadModelEvent::Attention(_)
+                    // Its board sees to that.
+                    | ThreadModelEvent::Referred(_) => {}
                 },
             ),
         ];
@@ -163,8 +186,7 @@ impl ThreadView {
             thread,
             scroller,
             composer,
-            stacked_from: None,
-            stacked: false,
+            attached: Default::default(),
             placeholder: String::new(),
             completion: None,
             completion_scroll: ScrollHandle::new(),
@@ -172,6 +194,8 @@ impl ThreadView {
             files_listed: None,
             files_task: None,
             markdown: HashMap::new(),
+            named: HashMap::new(),
+            in_turn,
             toggled: HashSet::new(),
             open_groups: HashSet::new(),
             groups: Vec::new(),
@@ -203,6 +227,16 @@ impl ThreadView {
         cx.on_next_frame(window, |_, _, cx| cx.notify());
     }
 
+    /// Pastes `item` in the composer (development builds only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.paste(item, window, cx)
+            && let Some(text) = item.text()
+        {
+            self.add_to_draft(&text, window, cx);
+        }
+    }
+
     /// Adds a line to what's in the composer, keeping any draft, with the
     /// cursor at its end.
     pub fn add_to_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -232,24 +266,18 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::PressEnter { shift: false, .. } => self.submit(window, cx),
+            InputEvent::PressEnter {
+                shift: false,
+                secondary,
+            } => self.send_draft(*secondary, window, cx),
             InputEvent::Change => {
+                // There's more to say: it goes when they press Enter again.
+                self.attached.send_when_ready = false;
                 self.update_completion(cx);
-                self.restack_next_frame(window, cx);
             }
             InputEvent::Blur => self.close_completion(cx),
             _ => {}
         }
-    }
-
-    /// The text box lays out its new text in this frame; once it has,
-    /// redraw if the controls should move above or below the text.
-    fn restack_next_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.on_next_frame(window, |this, _, cx| {
-            if this.composer_stacks(cx) != this.stacked {
-                cx.notify();
-            }
-        });
     }
 
     /// The word at the caret, when it asks for completions (nothing is
@@ -269,16 +297,15 @@ impl ThreadView {
             return;
         };
         let rows: Vec<CompletionRow> = match trigger.kind {
-            TriggerKind::Command => completions::matching_commands(
-                &self.thread.read(cx).transcript.commands,
-                &trigger.query,
-            )
-            .into_iter()
-            .map(|command| CompletionRow::Command {
-                name: command.name.clone(),
-                description: command.description.clone(),
-            })
-            .collect(),
+            TriggerKind::Command => {
+                completions::matching_commands(&self.thread.read(cx).commands(cx), &trigger.query)
+                    .into_iter()
+                    .map(|command| CompletionRow::Command {
+                        name: command.name.clone(),
+                        description: command.description.clone(),
+                    })
+                    .collect()
+            }
             TriggerKind::File => {
                 self.list_files(cx);
                 self.files
@@ -393,7 +420,6 @@ impl ThreadView {
             composer.replace(insert, window, cx);
             composer.focus(window, cx);
         });
-        self.restack_next_frame(window, cx);
     }
 
     fn on_completion_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -556,15 +582,34 @@ impl ThreadView {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_draft(false, window, cx);
+    }
+
+    /// Sends what's in the message box: behind the turn under way, or into it
+    /// with `now`. With nothing there, `now` sends what's queued.
+    fn send_draft(&mut self, now: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && self.attached.is_empty() {
+            if now {
+                self.thread
+                    .update(cx, |thread, cx| thread.send_now(None, cx));
+            }
             return;
         }
+        self.attached.now = now;
+        let Some(attachments) = self.take_attached(cx) else {
+            return;
+        };
         self.close_completion(cx);
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
-        self.thread
-            .update(cx, |thread, cx| thread.send_prompt(text, cx));
+        self.thread.update(cx, |thread, cx| {
+            if now {
+                thread.send_into_turn(text, attachments, cx)
+            } else {
+                thread.send_with_attachments(text, attachments, cx)
+            }
+        });
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
@@ -579,6 +624,16 @@ impl ThreadView {
         let thread = self.thread.read(cx);
         let working = Working::shows(thread);
         let len = thread.transcript.len();
+        let doing = items::doing_label(thread.transcript.doing());
+        let starts = working && !self.working_shown;
+        self.working.update(cx, |working, _| {
+            working.next = doing.into();
+            // What it said in the turn before is over.
+            if starts {
+                working.says = working.next.clone();
+                working.said_at = None;
+            }
+        });
         if working != self.working_shown {
             self.working_shown = working;
             if len > 0 {
@@ -591,8 +646,8 @@ impl ThreadView {
     }
 
     /// Whether the row at `index` is what the agent is thinking right now.
-    /// The working indicator is that row's header then, so there's one line
-    /// about thinking, not two.
+    /// It shows only when it's opened, from the working indicator: a row that
+    /// comes and goes with every thought draws the eye from what matters.
     fn is_thinking(&self, index: usize, cx: &App) -> bool {
         let transcript = &self.thread.read(cx).transcript;
         self.working_shown
@@ -604,11 +659,52 @@ impl ThreadView {
     }
 
     /// The working indicator, under the row at `index` when that's the last
-    /// one and the agent is at work (unless it heads the row itself).
-    fn working_under(&self, index: usize, cx: &App) -> Option<AnyElement> {
+    /// one and the agent is at work. A click opens what it's thinking.
+    fn working_under(&self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let last = index + 1 == self.thread.read(cx).transcript.len();
-        (last && self.working_shown && !self.is_thinking(index, cx))
-            .then(|| div().pb_2().child(self.working.clone()).into_any_element())
+        if !last || !self.working_shown {
+            return None;
+        }
+        let thinking = self.is_thinking(index, cx);
+        let tip = if self.is_expanded(index, false) {
+            "Hide its thinking"
+        } else {
+            "Show its thinking"
+        };
+        Some(
+            h_flex()
+                .pb_3()
+                .child(
+                    div()
+                        .id("working")
+                        .min_w_0()
+                        .child(self.working.clone())
+                        .when(thinking, |line| {
+                            line.cursor_pointer()
+                                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.toggle(index, cx)
+                                }))
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A row that shows nothing itself, with the working indicator when that
+    /// goes under it.
+    fn render_hidden(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        match self.working_under(index, cx) {
+            Some(working) => h_flex()
+                .w_full()
+                .justify_center()
+                .px_6()
+                // The row before has space under it already.
+                .pt_1()
+                .child(div().w_full().max_w(px(780.)).child(working))
+                .into_any_element(),
+            None => div().into_any_element(),
+        }
     }
 
     /// Brings the virtual list and cached Markdown in line with the transcript.
@@ -635,23 +731,33 @@ impl ThreadView {
                 regrouped.push(group);
             }
         }
-        let mut grown: Vec<(usize, String)> = Vec::new();
+        // A turn that ended may have made files its messages name.
+        let in_turn = thread.transcript.open_turn().is_some();
+        let ended = std::mem::replace(&mut self.in_turn, in_turn) && !in_turn;
+        if ended {
+            self.named.retain(|_, there| *there);
+        }
+        let mut changed: Vec<(usize, String)> = Vec::new();
         for (&index, cache) in &self.markdown {
             if let Some(text) = item_markdown(thread.transcript.item(index))
-                && text.len() > cache.synced_len
+                && (ended || text.len() > cache.synced_len)
             {
-                grown.push((index, text[cache.synced_len..].to_string()));
+                changed.push((index, text.to_string()));
             }
         }
 
         let mut remeasure = Vec::new();
-        for (index, delta) in grown {
+        for (index, text) in changed {
+            let marked = self.mark_files(index, &text, cx);
             if let Some(cache) = self.markdown.get_mut(&index) {
-                cache.synced_len += delta.len();
-                cache
-                    .state
-                    .update(cx, |state, cx| state.push_str(&delta, cx));
-                remeasure.push(index);
+                cache.synced_len = text.len();
+                if cache.marked != marked {
+                    cache
+                        .state
+                        .update(cx, |state, cx| state.set_text(&marked, cx));
+                    cache.marked = marked;
+                    remeasure.push(index);
+                }
             }
         }
 
@@ -694,15 +800,75 @@ impl ThreadView {
         if let Some(cache) = self.markdown.get(&index) {
             return cache.state.clone();
         }
-        let state = cx.new(|cx| TextViewState::markdown(text, cx).selectable(true));
+        let marked = self.mark_files(index, text, cx);
+        let state = cx.new(|cx| TextViewState::markdown(&marked, cx).selectable(true));
         self.markdown.insert(
             index,
             MarkdownCache {
                 state: state.clone(),
+                marked,
                 synced_len: text.len(),
             },
         );
         state
+    }
+
+    /// The item's `text` with the files it names as links.
+    fn mark_files(&mut self, index: usize, text: &str, cx: &App) -> String {
+        let growing = self.is_growing(index, cx);
+        let root = &self.thread.read(cx).root;
+        file_links::mark(text, growing, |name| match self.named.get(name) {
+            Some(there) => *there,
+            None => {
+                let there = file_links::find(root, name).is_some();
+                self.named.insert(name.to_string(), there);
+                there
+            }
+        })
+    }
+
+    /// Whether the agent may still add to an item: it's from the turn under
+    /// way.
+    fn is_growing(&self, index: usize, cx: &App) -> bool {
+        let transcript = &self.thread.read(cx).transcript;
+        transcript.open_turn().is_some()
+            && !(index + 1..transcript.len())
+                .any(|later| matches!(transcript.item(later), Some(Item::User { .. })))
+    }
+
+    /// `text` with links that say where they go, and open files in Helm.
+    fn with_links(&self, text: TextView, cx: &mut Context<Self>) -> TextView {
+        let root = self.thread.read(cx).root.clone();
+        let from = root.clone();
+        let view = cx.entity().downgrade();
+        text.link_tooltip(move |url, window, cx| {
+            let (place, does) = file_links::describe(&root, url);
+            Tooltip::element(move |_, _| {
+                v_flex()
+                    .max_w(px(480.))
+                    .child(place.clone())
+                    .children(does.map(|does| div().text_color(palette::muted()).child(does)))
+            })
+            .build(window, cx)
+        })
+        .on_link_click(move |url, event, _, cx| {
+            let pressed = match event {
+                ClickEvent::Mouse(click) => click.up.button == MouseButton::Left,
+                _ => true,
+            };
+            // A double click is one click.
+            if !pressed || event.click_count() > 1 {
+                return;
+            }
+            match file_links::click(&from, url) {
+                Click::Read(found) => {
+                    let _ = view.update(cx, |_, cx| cx.emit(ThreadViewEvent::Read(found)));
+                }
+                Click::Open(path) => cx.open_with_system(&path),
+                Click::Reveal(path) => cx.reveal_path(&path),
+                Click::Url => cx.open_url(url),
+            }
+        })
     }
 
     fn is_expanded(&self, index: usize, default: bool) -> bool {
@@ -751,28 +917,25 @@ impl ThreadView {
             && index != group.start
             && !open
         {
-            // Hidden in its group, unless the indicator goes under it.
-            return match self.working_under(index, cx) {
-                Some(working) => h_flex()
-                    .w_full()
-                    .justify_center()
-                    .px_6()
-                    // The group's row has space under it already.
-                    .pt_1()
-                    .child(div().w_full().max_w(px(780.)).child(working))
-                    .into_any_element(),
-                None => div().into_any_element(),
-            };
+            return self.render_hidden(index, cx);
+        }
+        if self.is_thinking(index, cx) && !self.is_expanded(index, false) {
+            return self.render_hidden(index, cx);
         }
         let body = match item {
-            Item::User { text, origin, .. } => self.render_user(index, text, origin, cx),
+            Item::User {
+                text,
+                origin,
+                attachments,
+                ..
+            } => self.render_user(index, text, origin, &attachments, cx),
             Item::Agent { text, .. } => {
                 let state = self.markdown_state(index, &text, cx);
                 div()
                     .w_full()
                     .text_sm()
                     .text_color(palette::text())
-                    .child(self.render_reply(index, text, &state, cx))
+                    .child(self.render_reply(index, &state, cx))
                     .into_any_element()
             }
             Item::Thought { text, .. } => self.render_thought(index, text, group.is_some(), cx),
@@ -859,7 +1022,8 @@ impl ThreadView {
         index: usize,
         text: String,
         origin: TurnOrigin,
-        _cx: &mut Context<Self>,
+        attachments: &[Attachment],
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         match origin {
             TurnOrigin::Messages => {
@@ -875,25 +1039,53 @@ impl ThreadView {
             TurnOrigin::Remote { device } => Some(format!("From {device}").into()),
             TurnOrigin::User | TurnOrigin::System => None,
         };
-        h_flex()
+        let view = cx.entity().downgrade();
+        let said = (!text.is_empty()).then(|| {
+            let issue = text.clone();
+            v_flex()
+                .id(("message", index))
+                .debug_selector(move || format!("message-{index}"))
+                .max_w(px(620.))
+                .gap_1()
+                .px_3p5()
+                .py_2p5()
+                .rounded_xl()
+                .bg(palette::selected())
+                .text_sm()
+                .text_color(palette::text())
+                .when_some(label, |el, label| {
+                    el.child(div().text_xs().text_color(palette::muted()).child(label))
+                })
+                .child(text)
+                .context_menu(move |menu, _, _| {
+                    let (view, copied, issue) = (view.clone(), issue.clone(), issue.clone());
+                    menu.item(
+                        PopupMenuItem::new("Copy")
+                            .icon(Icon::new(IconName::Copy))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Add to the board…")
+                            .icon(Icon::new(IconName::ListChecks))
+                            .on_click(move |_, _, cx| {
+                                let issue = issue.clone();
+                                let _ =
+                                    view.update(cx, |_, cx| cx.emit(ThreadViewEvent::Issue(issue)));
+                            }),
+                    )
+                })
+        });
+        // A column, not a row: a row lets the message be wider than a narrow
+        // thread, which cuts off its start.
+        v_flex()
             .w_full()
-            .justify_end()
+            .items_end()
+            .gap_2()
             .pt_2()
-            .child(
-                v_flex()
-                    .max_w(px(620.))
-                    .gap_1()
-                    .px_3p5()
-                    .py_2p5()
-                    .rounded_xl()
-                    .bg(palette::selected())
-                    .text_sm()
-                    .text_color(palette::text())
-                    .when_some(label, |el, label| {
-                        el.child(div().text_xs().text_color(palette::muted()).child(label))
-                    })
-                    .child(text),
-            )
+            .children(attach::render_sent(index, attachments))
+            .children(said)
             .into_any_element()
     }
 
@@ -902,18 +1094,16 @@ impl ThreadView {
     fn render_reply(
         &self,
         index: usize,
-        text: String,
         state: &Entity<TextViewState>,
         cx: &mut Context<Self>,
     ) -> TextView {
-        let transcript = &self.thread.read(cx).transcript;
-        // The agent may still add to it: it's from the turn under way.
-        let streaming = transcript.open_turn().is_some()
-            && !(index + 1..transcript.len())
-                .any(|later| matches!(transcript.item(later), Some(Item::User { .. })));
+        let streaming = self.is_growing(index, cx);
+        // The blocks say where they are in this.
+        let text = self.markdown.get(&index).map(|cache| cache.marked.clone());
+        let text = text.unwrap_or_default();
         let copied = self.copied;
         let view = cx.entity().downgrade();
-        TextView::new(state)
+        self.with_links(TextView::new(state), cx)
             .style(TextViewStyle::default().code_block(
                 // Room for the buttons, so they never cover the code.
                 StyleRefinement::default().pt(px(36.)),
@@ -959,9 +1149,9 @@ impl ThreadView {
         cx.notify();
     }
 
-    /// What the agent thought, folded under one line until it's opened:
-    /// the working indicator while it's still at it, else "Thought". In an
-    /// open group it lines up with the tool calls around it.
+    /// What the agent thought, folded under one line until it's opened. While
+    /// it's still at it, the working indicator opens it and it needs no line
+    /// of its own. In an open group it lines up with the tool calls around it.
     fn render_thought(
         &mut self,
         index: usize,
@@ -975,9 +1165,8 @@ impl ThreadView {
         v_flex()
             .w_full()
             .gap_1()
-            .when(thinking, |el| el.pb_2())
             .when(in_group && expanded, |el| el.pb_1())
-            .child(
+            .children((!thinking).then(|| {
                 h_flex()
                     .id(SharedString::from(format!("thought-{index}")))
                     .gap_1()
@@ -995,13 +1184,7 @@ impl ThreadView {
                                 .text_color(palette::subtle()),
                         )
                     })
-                    .map(|row| {
-                        if thinking {
-                            row.child(self.working.clone())
-                        } else {
-                            row.child("Thought")
-                        }
-                    })
+                    .child("Thought")
                     .child(
                         icon(if expanded {
                             IconName::ChevronDown
@@ -1009,8 +1192,8 @@ impl ThreadView {
                             IconName::ChevronRight
                         })
                         .with_size(px(14.)),
-                    ),
-            )
+                    )
+            }))
             .when_some(state, |el, state| {
                 el.child(
                     div()
@@ -1020,7 +1203,7 @@ impl ThreadView {
                         .border_color(palette::hairline())
                         .text_xs()
                         .text_color(palette::muted())
-                        .child(TextView::new(&state)),
+                        .child(self.with_links(TextView::new(&state), cx)),
                 )
             })
             .into_any_element()
@@ -1379,7 +1562,20 @@ impl ThreadView {
                 .into_any_element();
         }
 
-        let buttons = request.options.iter().map(|option| {
+        let thread = self.thread.read(cx);
+        // On a board, what's always allowed is up to its list, not to a rule
+        // of the agent's own that Helm wouldn't see.
+        let on_board = thread.issue.is_some();
+        let asked = thread
+            .ask_note(request_id)
+            .map(|(note, rules)| (note.to_string(), rules.to_vec()));
+        let (note, rules) = asked.map_or((None, Vec::new()), |(note, rules)| (Some(note), rules));
+        let options = request
+            .options
+            .iter()
+            .filter(|option| !(on_board && option.kind == PermissionKind::AllowAlways));
+        let always = allow_rule_button(&self.thread, &request, rules, cx);
+        let buttons = options.map(|option| {
             let option_id = option.id.clone();
             let button = Button::new(SharedString::from(format!(
                 "perm-{request_id}-{}",
@@ -1420,7 +1616,14 @@ impl ThreadView {
                             .child(request.title.clone()),
                     ),
             )
-            .child(h_flex().gap_2().flex_wrap().children(buttons))
+            .children(note.map(|note| div().text_xs().text_color(palette::subtle()).child(note)))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(buttons)
+                    .children(always),
+            )
             .into_any_element()
     }
 
@@ -1746,47 +1949,20 @@ impl ThreadView {
             .into_any_element()
     }
 
-    /// Whether the composer stacks: the text on top at full width and the
-    /// controls in a row underneath. It stacks once the text wraps beside
-    /// the controls (or has a line break) and stays stacked until the text
-    /// is shorter than when it first wrapped.
-    fn composer_stacks(&mut self, cx: &App) -> bool {
-        let composer = self.composer.read(cx);
-        let text = composer.value();
-        let len = text.len();
-        if text.contains('\n') {
-            return true;
-        }
-        if let Some(from) = self.stacked_from {
-            if len >= from {
-                return true;
-            }
-            self.stacked_from = None;
-            return false;
-        }
-        let rows = composer
-            .line_height()
-            .filter(|height| *height > px(0.))
-            .map(|height| (composer.content_height_f64() / f64::from(f32::from(height))).round())
-            .unwrap_or(1.);
-        if rows > 1. && len > 0 {
-            self.stacked_from = Some(len);
-            return true;
-        }
-        false
-    }
-
+    /// The message box, with what the message goes to underneath: the agent,
+    /// its model and its settings. They're outside the box so that a message
+    /// that grows only makes it taller, and nothing else moves.
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let stacked = self.composer_stacks(cx);
-        self.stacked = stacked;
         let thread = self.thread.read(cx);
         let busy = thread.status.is_busy();
         let draft = thread.is_new();
-        let queued = thread.queued_count();
+        let can_send_now = thread.can_send_now();
         let context = thread.transcript.usage.clone();
         let agent = thread.harness.name.clone();
         let placeholder = if draft {
             format!("What should {agent} do?")
+        } else if can_send_now {
+            "Queue a follow-up, or ⌘⏎ to send it now".to_string()
         } else if busy {
             "Queue a follow-up…".to_string()
         } else {
@@ -1798,35 +1974,15 @@ impl ThreadView {
                 composer.set_placeholder(placeholder, window, cx)
             });
         }
-        let empty = self.composer.read(cx).value().trim().is_empty();
+        let empty = self.composer.read(cx).value().trim().is_empty() && self.attached.is_empty();
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
-        let agent_control = self.render_agent_control(draft, cx);
-
-        let mut controls: Vec<AnyElement> = Vec::new();
-        if queued > 0 {
-            controls.push(
-                div()
-                    .h(px(22.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .bg(palette::running().opacity(0.14))
-                    .text_xs()
-                    .text_color(palette::running())
-                    .child(format!("{queued} queued"))
-                    .into_any_element(),
-            );
-        }
-        controls.extend(self.render_settings_controls(cx));
-        controls.extend(context.and_then(|usage| render_context_ring(&usage)));
-        controls.push(if busy {
+        let attached = self.render_attached(cx);
+        let send = if busy {
             Button::new("stop")
                 .icon(Icon::new(IconName::Square))
                 .primary()
                 .tooltip("Stop (⌘.)")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
-                .into_any_element()
         } else {
             Button::new("send")
                 .icon(Icon::new(IconName::ArrowUp))
@@ -1834,19 +1990,21 @@ impl ThreadView {
                 .disabled(empty)
                 .tooltip("Send (Enter)")
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx)))
-                .into_any_element()
-        });
-        let controls = h_flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap_1()
-            .children(controls);
+        };
         let field = div()
+            .debug_selector(|| "composer-text".into())
+            .flex_1()
             .min_w_0()
             .text_size(px(14.))
-            .child(Textarea::new(&self.composer).appearance(false));
-
+            .child(Textarea::new(&self.composer).appearance(false).on_paste({
+                let view = cx.entity().downgrade();
+                move |item, window, cx| {
+                    view.update(cx, |view, cx| view.paste(item, window, cx))
+                        .unwrap_or_default()
+                }
+            }));
         let frame = div()
+            .debug_selector(|| "composer-box".into())
             .w_full()
             .rounded(px(14.))
             .border_1()
@@ -1855,46 +2013,46 @@ impl ThreadView {
             } else {
                 palette::hairline()
             })
-            .bg(palette::panel_raised());
-        let frame = if stacked {
-            frame
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .pt(px(10.))
-                        .pl(px(12.))
-                        .pr(px(7.))
-                        .pb(px(7.))
-                        .child(field.w_full())
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2()
-                                .child(agent_control)
-                                .child(div().flex_1())
-                                .child(controls),
-                        ),
-                )
-                .into_any_element()
-        } else {
-            frame
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_h(px(48.))
-                        .items_center()
-                        .gap(px(10.))
-                        .pl(px(12.))
-                        .pr(px(7.))
-                        .py(px(7.))
-                        .child(agent_control)
-                        .child(field.flex_1())
-                        .child(controls),
-                )
-                .into_any_element()
-        };
+            .bg(palette::panel_raised())
+            .children(attached)
+            .child(
+                h_flex()
+                    .w_full()
+                    // The buttons stay at the bottom as the text grows.
+                    .items_end()
+                    .gap_2()
+                    // The text box has room of its own: this lines the text
+                    // up with what's attached.
+                    .pl(px(3.))
+                    .pr(px(7.))
+                    .py(px(7.))
+                    .child(field)
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "composer-buttons".into())
+                            .flex_shrink_0()
+                            // As tall as one line of text, to be level with it.
+                            .h(px(ONE_LINE))
+                            .items_center()
+                            .gap_1()
+                            .child(self.render_attach_button(cx))
+                            .child(send),
+                    ),
+            );
+
+        let under = h_flex()
+            .debug_selector(|| "composer-settings".into())
+            .w_full()
+            // The same with and without the settings, which can come later.
+            .h(px(32.))
+            .pl(px(3.))
+            .items_center()
+            .gap_1()
+            .child(self.render_agent_control(draft, cx))
+            .children(self.render_settings_controls(cx))
+            .child(div().flex_1())
+            .children(context.and_then(|usage| render_context_ring(&usage)));
+
         // While the menu is up, it takes the keys that move through and pick
         // from it before the text box sees them.
         div()
@@ -1905,7 +2063,7 @@ impl ThreadView {
             .capture_action(cx.listener(Self::on_completion_enter))
             .capture_action(cx.listener(Self::on_completion_tab))
             .capture_action(cx.listener(Self::on_completion_escape))
-            .child(frame)
+            .child(v_flex().w_full().gap_1().child(frame).child(under))
             .children(self.render_completion(cx))
             .into_any_element()
     }
@@ -2109,10 +2267,11 @@ impl Render for ThreadView {
         let plan = self.render_plan(cx);
         let installing = self.render_installing(cx);
         let sign_in = self.render_sign_in(cx);
+        let queue = self.render_queue(cx);
         let composer = self.render_composer(window, cx);
         let background = cx.theme().colors.background;
 
-        v_flex()
+        let view = v_flex()
             .size_full()
             .bg(background)
             .child(if empty {
@@ -2139,7 +2298,7 @@ impl Render for ThreadView {
                     .w_full()
                     .justify_center()
                     .px_6()
-                    .pb_4()
+                    .pb_2()
                     .pt_2()
                     .child(
                         v_flex()
@@ -2149,17 +2308,28 @@ impl Render for ThreadView {
                             .children(plan)
                             .children(installing)
                             .children(sign_in)
+                            .children(queue)
                             .child(composer),
                     ),
-            )
+            );
+        self.with_file_drop(view, cx)
     }
 }
 
-/// What the agent is doing while it works: starting up, then thinking,
-/// with how long the turn has taken. A view of its own, so its spinner
-/// redraws only it (and its clock with it).
+/// How long the indicator keeps saying the same: agents go from one thing to
+/// the next several times a second.
+const DOING_HOLDS: Duration = Duration::from_millis(2500);
+
+/// That the agent is at work, how long it has been, and what it's doing: one
+/// quiet line, in the place and size of the "Worked for" that ends the turn.
+/// A view of its own, so that its dot redraws only it (and its clock with it).
 struct Working {
     thread: Entity<ThreadModel>,
+    /// What it says the agent is doing, and since when.
+    says: SharedString,
+    said_at: Option<Instant>,
+    /// What it says next, once that has been up long enough.
+    next: SharedString,
 }
 
 impl Working {
@@ -2176,20 +2346,42 @@ impl Working {
 
 impl Render for Working {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let held = self
+            .said_at
+            .is_some_and(|since| since.elapsed() < DOING_HOLDS);
+        if self.says != self.next && !held {
+            self.says = self.next.clone();
+            self.said_at = Some(Instant::now());
+        }
         let thread = self.thread.read(cx);
-        let (word, elapsed) = match thread.status {
-            ThreadStatus::Starting => (format!("Starting {}…", thread.harness.name), None),
+        let (clock, says) = match thread.status {
+            ThreadStatus::Starting => (None, format!("Starting {}", thread.harness.name).into()),
             _ => (
-                "Thinking…".to_string(),
                 thread.turn_elapsed().map(items::duration_label),
+                self.says.clone(),
             ),
         };
         h_flex()
             .gap_2()
-            .text_sm()
-            .child(Spinner::new().with_size(px(14.)).color(palette::running()))
-            .child(div().text_color(palette::muted()).child(word))
-            .children(elapsed.map(|elapsed| div().text_color(palette::subtle()).child(elapsed)))
+            .text_xs()
+            .text_color(palette::subtle())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(palette::accent())
+                    .with_animation(
+                        "working-dot",
+                        Animation::new(Duration::from_secs(2))
+                            .repeat()
+                            .with_easing(pulsating_between(0.25, 0.8)),
+                        |dot, opacity| dot.opacity(opacity),
+                    ),
+            )
+            // First, so that it stays put whatever comes after it.
+            .children(clock.map(|clock| div().flex_shrink_0().child(clock)))
+            .child(div().min_w_0().truncate().opacity(0.8).child(says))
     }
 }
 
@@ -2426,7 +2618,7 @@ fn choice_items(
                 .checked(choice.value == current)
                 .on_click(move |_, _, cx| {
                     let (option_id, value) = (option_id.clone(), value.clone());
-                    entity.update(cx, |thread, cx| thread.set_config(option_id, value, cx));
+                    entity.update(cx, |thread, cx| thread.choose_config(option_id, value, cx));
                 }),
         );
     }
@@ -2680,8 +2872,184 @@ fn render_from_helm(text: String) -> AnyElement {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the GPUI glob import brings its own `test` macro.
-    use super::{groups_to_open, regrouped_rows};
+    use super::attach::tests::open;
+    use super::{ThreadViewEvent, groups_to_open, regrouped_rows};
+    use crate::app_state::AppState;
+    use crate::file_links::Found;
+    use gpui_kit::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
+    use gpui_kit::{point, px, size};
+    use helm_core::{SlashCommand, StopReason, ThreadEvent, TurnOrigin};
+    use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::rc::Rc;
+
+    fn bounds(name: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        cx.run_until_parked();
+        cx.debug_bounds(name).expect(name)
+    }
+
+    #[gpui_kit::test]
+    fn a_new_thread_has_a_menu_of_commands(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                let rows = view.completion.as_ref().map(|menu| menu.rows.iter());
+                rows.into_iter()
+                    .flatten()
+                    .map(|row| row.text())
+                    .collect::<Vec<_>>()
+            })
+        };
+        cx.simulate_input("/");
+        assert_eq!(rows(cx), Vec::<String>::new());
+        cx.simulate_keystrokes("backspace");
+
+        let (agent, root) = view.read_with(cx, |view, cx| {
+            let thread = view.thread.read(cx);
+            (thread.harness.id.clone(), thread.root.clone())
+        });
+        let commands = ["compact", "review"].map(|name| SlashCommand {
+            name: name.into(),
+            description: String::new(),
+            input_hint: None,
+        });
+        cx.update(|_, cx| {
+            let state = cx.global_mut::<AppState>();
+            state.note_commands(&agent, &root, &commands);
+        });
+        cx.simulate_input("/");
+        assert_eq!(rows(cx), ["/compact", "/review"]);
+        cx.simulate_input("rev");
+        assert_eq!(rows(cx), ["/review"]);
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.composer.read(cx).value().as_ref() as &str, "/review ");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_message_stays_inside_a_narrow_thread(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let long = "The price is wrong. ".repeat(20);
+        view.update_in(cx, |view, window, cx| {
+            view.add_to_draft(&long, window, cx);
+            view.submit(window, cx);
+        });
+        for width in [px(1200.), px(560.), px(400.)] {
+            cx.simulate_resize(size(width, px(700.)));
+            let message = bounds("message-0", cx);
+            assert!(message.left() >= px(24.), "{message:?} in {width:?}");
+            assert!(message.right() <= width - px(24.), "{message:?}");
+            assert!(message.size.width <= px(620.), "{message:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_file_the_agent_names_opens_with_a_click(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        let root = crate::app_state::folder_for_tests();
+        std::fs::write(root.join("notes.md"), "- one").unwrap();
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let thread = view.update(cx, |view, cx| {
+            let clicked = clicked.clone();
+            cx.subscribe(&cx.entity(), move |_, _, event: &ThreadViewEvent, _| {
+                if let ThreadViewEvent::Read(found) = event {
+                    clicked.borrow_mut().push(found.clone());
+                }
+            })
+            .detach();
+            view.thread.clone()
+        });
+        thread.update(cx, |thread, _| thread.root = root.clone());
+        let mut hear = |event: ThreadEvent| {
+            thread.update(cx, |thread, cx| thread.hear_for_tests(vec![event], cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                let cache = view.markdown.get(&1)?;
+                Some(cache.marked.clone())
+            })
+        };
+        let says = |text: &str| ThreadEvent::AgentMessageChunk {
+            message_id: None,
+            text: text.into(),
+        };
+        hear(ThreadEvent::UserPrompt {
+            turn: 1,
+            text: "Write it down".into(),
+            origin: TurnOrigin::User,
+            attachments: Vec::new(),
+        });
+        // As it's written, a name is a link once it's all there.
+        assert_eq!(hear(says("`notes.m")).unwrap(), "`notes.m");
+        assert_eq!(
+            hear(says("d:3`, not")).unwrap(),
+            "[`notes.md:3`](notes.md:3), not"
+        );
+        let text = hear(says(" `later.md` or notes.md")).unwrap();
+        assert_eq!(
+            text,
+            "[`notes.md:3`](notes.md:3), not `later.md` or notes.md"
+        );
+        // What the turn made is there when it ends.
+        std::fs::write(root.join("later.md"), "- two").unwrap();
+        let text = hear(ThreadEvent::TurnEnded {
+            turn: 1,
+            stop_reason: StopReason::EndTurn,
+            error: None,
+        });
+        assert_eq!(
+            text.unwrap(),
+            "[`notes.md:3`](notes.md:3), not [`later.md`](later.md) or [notes.md](notes.md)"
+        );
+
+        let state = view.read_with(cx, |view, _| view.markdown[&1].state.clone());
+        let at = state.read_with(cx, |state, _| state.bounds()).origin;
+        cx.simulate_click(at + point(px(14.), px(10.)), Modifiers::none());
+        cx.run_until_parked();
+        let found = Found {
+            path: root.join("notes.md"),
+            line: Some(3),
+        };
+        assert_eq!(*clicked.borrow(), [found]);
+        // Copying takes what's shown, not the links behind it.
+        state.update(cx, |state, cx| state.select_all(cx));
+        assert_eq!(
+            state.read_with(cx, |state, _| state.selected_text()).trim(),
+            "notes.md:3, not later.md or notes.md"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn typing_only_makes_the_message_box_taller(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        cx.simulate_resize(size(px(560.), px(700.)));
+        let mut drawn = |text: &str| {
+            view.update_in(cx, |view, window, cx| {
+                view.composer
+                    .update(cx, |composer, cx| composer.set_value(text, window, cx));
+            });
+            let around = ["composer-settings", "composer-buttons"].map(|name| bounds(name, cx));
+            (
+                around,
+                bounds("composer-box", cx),
+                bounds("composer-text", cx),
+            )
+        };
+        let (around, frame, field) = drawn("");
+        assert_eq!(drawn("Look").1, frame, "still one line");
+        assert_eq!(around[1].center().y, field.center().y, "level with it");
+        let wrapped = "Look at the price in the header. ".repeat(6);
+        for text in [wrapped.as_str(), "one\ntwo", "one\ntwo\nthree"] {
+            let now = drawn(text);
+            assert_eq!(now.0, around, "nothing else moves: {text}");
+            assert!(now.1.top() < frame.top(), "it grows: {text}");
+            assert_eq!(now.1.bottom(), frame.bottom());
+            assert_eq!(now.2.left(), field.left());
+            assert_eq!(now.2.size.width, field.size.width, "lines stay as long");
+        }
+        assert_eq!(drawn("Look").1, frame, "and back");
+    }
 
     #[test]
     // Lists of row ranges, which may hold just one.

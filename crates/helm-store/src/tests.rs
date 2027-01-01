@@ -107,6 +107,7 @@ fn threads_and_events_round_trip() {
             turn: 1,
             text: "hello".into(),
             origin: TurnOrigin::User,
+            attachments: Vec::new(),
         },
         ThreadEvent::AgentMessageChunk {
             message_id: None,
@@ -154,6 +155,7 @@ fn appends_continue_after_reopening() {
         turn,
         text: format!("turn {turn}"),
         origin: TurnOrigin::User,
+        attachments: Vec::new(),
     };
     {
         let store = Store::open(&path).unwrap();
@@ -182,6 +184,7 @@ fn deleting_a_thread_removes_its_events() {
             turn: 1,
             text: "x".into(),
             origin: TurnOrigin::User,
+            attachments: Vec::new(),
         }],
     );
     store.delete_thread(t.id);
@@ -257,6 +260,7 @@ fn deleting_a_project_deletes_its_threads_and_swarms() {
                 turn: 1,
                 text: "x".into(),
                 origin: TurnOrigin::User,
+                attachments: Vec::new(),
             }],
         );
     }
@@ -426,6 +430,7 @@ fn deleting_a_swarm_deletes_its_threads_and_messages() {
                 turn: 1,
                 text: "x".into(),
                 origin: TurnOrigin::User,
+                attachments: Vec::new(),
             }],
         );
     }
@@ -478,6 +483,48 @@ fn upgrades_a_version_1_database() {
     assert_eq!(threads.len(), 1);
     assert_eq!(threads[0].swarm_id, None);
     assert!(store.load_swarms().unwrap().is_empty());
+}
+
+#[test]
+fn boards_come_back_and_go_with_their_project() {
+    use helm_core::board::{Board, Source};
+    let (_dir, store) = temp_store();
+    let p = project("/tmp/board");
+    store.save_project(p.clone());
+    let mut board = Board::new(p.id);
+    board
+        .add("Fix it", "", Source::Human, &[], false, 1)
+        .unwrap();
+    store.save_board(&board);
+    board.allow_command("cargo test");
+    store.save_board(&board);
+    store.flush();
+    assert_eq!(store.load_boards().unwrap(), [board]);
+    store.delete_project(p.id);
+    store.flush();
+    assert!(store.load_boards().unwrap().is_empty());
+}
+
+#[test]
+fn upgrades_the_database_of_0_2_4() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for migration in &crate::migrations::MIGRATIONS[..4] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, created_at, last_opened_at)
+             VALUES ('01J00000000000000000000000', 'old', '/tmp/old', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.load_projects().unwrap().len(), 1);
+    assert!(store.load_boards().unwrap().is_empty());
 }
 
 #[test]
@@ -606,4 +653,284 @@ fn decisions_keep_their_review_and_lose_a_deleted_thread() {
     store.flush();
     let saved = store.load_arch_decisions().unwrap();
     assert_eq!((saved[0].thread, saved[0].reviewed_at), (None, Some(9)));
+}
+
+#[test]
+fn attached_pictures_go_when_their_thread_does() {
+    let (dir, store) = temp_store();
+    let (kept, gone) = (project("/tmp/kept"), project("/tmp/gone"));
+    let (first, second, other) = (thread(kept.id), thread(kept.id), thread(gone.id));
+    store.save_project(kept);
+    store.save_project(gone.clone());
+    for thread in [&first, &second, &other] {
+        store.save_thread(thread.clone());
+        let pictures = store.attachments_dir(thread.id);
+        assert!(pictures.starts_with(dir.path().join("nested/attachments")));
+        std::fs::create_dir_all(&pictures).unwrap();
+        std::fs::write(pictures.join("a.png"), "x").unwrap();
+    }
+    store.archive_thread(second.id);
+    store.flush();
+    let there = |thread: &ThreadRecord| store.attachments_dir(thread.id).exists();
+    assert!(there(&first) && there(&second) && there(&other));
+
+    store.delete_thread(first.id);
+    store.delete_project(gone.id);
+    store.flush();
+    assert!(!there(&first) && !there(&other));
+    assert!(there(&second), "an archived thread can come back");
+}
+
+// Windows doesn't open folders as files, to set their time.
+#[cfg(unix)]
+#[test]
+fn pictures_that_were_never_sent_are_cleared_after_a_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    let store = Store::open(&path).unwrap();
+    let p = project("/tmp/demo");
+    let saved = thread(p.id);
+    store.save_project(p);
+    store.save_thread(saved.clone());
+    store.flush();
+    let folder = |name: &str, hours: u64| {
+        let folder = dir.path().join("attachments").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.png"), "x").unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 60 * 60);
+        // The folder's own time, which `sweep` goes by.
+        std::fs::File::open(&folder)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        folder
+    };
+    let sent = folder(&saved.id.to_string(), 48);
+    let stale = folder(&ThreadId::new().to_string(), 48);
+    let fresh = folder(&ThreadId::new().to_string(), 1);
+    let theirs = folder("something-else", 48);
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    store.flush();
+    assert!(!stale.exists());
+    assert!(sent.exists() && fresh.exists() && theirs.exists());
+}
+
+#[test]
+fn what_the_cto_knows_comes_back_and_can_be_searched_and_forgotten() {
+    use helm_core::cto::{
+        Changed, Decision, Draft, Knowledge, Matter, Moment, Origin, Outcome, Overruled, Ruled,
+        Trial, What,
+    };
+    let moment = |id: &str, project: &str, at| Moment {
+        id: id.into(),
+        from: Origin::Codex,
+        session: "s".into(),
+        project: project.into(),
+        at,
+        what: What::Said {
+            text: "Never push".into(),
+            before: String::new(),
+        },
+    };
+    let read = [moment("b", "/site", 2), moment("a", "/app", 1)];
+    let (_dir, store) = temp_store();
+    store.save_moments(vec![("/s.jsonl".into(), 7, 9)], read.to_vec());
+    store.mark_learned(vec!["a".into()]);
+    // Reading the same moment again doesn't make it new.
+    store.save_moments(Vec::new(), vec![read[1].clone()]);
+
+    let mut known = Knowledge::default();
+    let mut learn = |title: &str, choice: &str, topic: &str, evidence: &str| {
+        let draft = Draft {
+            principle: true,
+            title: title.into(),
+            choice: choice.into(),
+            topics: vec![topic.into()],
+            evidence: vec![evidence.into()],
+            similar_to: known.get(1).map(|record| record.id).into_iter().collect(),
+            ..Draft::default()
+        };
+        let (id, changed) = known.learn(draft, &read).unwrap();
+        store.save_knowledge(&known, &changed);
+        id
+    };
+    let push = learn("Pushing", "They push branches themselves", "releases", "a");
+    let tests = learn("Checks", "Run every test before merging", "testing", "b");
+    let trial = Trial {
+        moment: "b".into(),
+        outcome: Outcome::Agreed,
+        option: Some(0),
+        lean: None,
+        why: "x".into(),
+        records: vec![push],
+    };
+    store.save_trial(&trial);
+    let mut ruling = Ruled {
+        id: 1,
+        at: 5,
+        board: ProjectId::new(),
+        project: "/site".into(),
+        issue: 3,
+        issue_title: "Fix it".into(),
+        matter: Matter::Command {
+            request: 7,
+            command: "npm ci".into(),
+        },
+        decision: Decision::passed("Not sure."),
+        only_suggested: false,
+        overruled: None,
+    };
+    store.save_ruling(&ruling);
+    ruling.overruled = Some(Overruled {
+        at: 6,
+        to: "No".into(),
+    });
+    store.save_ruling(&ruling);
+    store.flush();
+    assert_eq!(store.load_cto().unwrap().rulings, [ruling]);
+
+    let saved = store.load_cto().unwrap();
+    assert_eq!(
+        saved.moments,
+        [(read[1].clone(), true), (read[0].clone(), false)]
+    );
+    assert_eq!(saved.files[std::path::Path::new("/s.jsonl")], (7, 9));
+    assert_eq!(saved.trials, [trial]);
+    assert_eq!(
+        Knowledge::restore(saved.records, saved.links, known.last_id()),
+        known
+    );
+
+    // By any form of a word, in any part, and never as an operator.
+    let search = |query: &str| store.search_records(query, 10).unwrap();
+    assert_eq!(search("Should we push to the release branch?"), [push]);
+    assert_eq!(search("tested"), [tests]);
+    assert_eq!(search("merge OR NOT \"tests\" * (").first(), Some(&tests));
+    assert!(search("").is_empty() && search("should the").is_empty() && search("zebra").is_empty());
+
+    let edited = known.edit(push, "Shipping", "Ask first", "", 5).unwrap();
+    store.save_knowledge(&known, &edited);
+    let removed = known.remove(tests);
+    store.save_knowledge(&known, &removed);
+    store.drop_moments_of("/site");
+    store.flush();
+    assert_eq!(search("shipping"), [push]);
+    assert!(search("branches").is_empty() && search("testing").is_empty());
+    let saved = store.load_cto().unwrap();
+    assert_eq!(saved.moments.len(), 1);
+    assert!(saved.links.is_empty() && saved.trials.is_empty() && saved.rulings.is_empty());
+
+    store.save_knowledge(&known, &Changed::default());
+    store.forget_cto();
+    store.flush();
+    let saved = store.load_cto().unwrap();
+    assert!(saved.moments.is_empty() && saved.records.is_empty() && saved.files.is_empty());
+    assert!(search("shipping").is_empty());
+}
+
+/// A decision of the CTO's, as version 7 of the database had it.
+const RULED: &str = r#"{"id":4,"at":10,"board":"01J00000000000000000000000",
+    "project":"/app","issue":3,"issue_title":"Fix it",
+    "matter":{"about":"command","request":7,"command":"npm ci"},
+    "decided":"allowed","why":"R1.","records":[1],
+    "overruled":{"at":12,"to":"Ask me"}}"#;
+
+#[test]
+fn the_log_starts_with_what_was_decided_before_it() {
+    use helm_core::cto::{Decided, Logged};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("helm.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for migration in &crate::migrations::MIGRATIONS[..7] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        let later = RULED.replace(r#""id":4,"at":10"#, r#""id":5,"at":11"#);
+        let later = later.replace(r#"{"at":12,"to":"Ask me"}"#, "null");
+        for (id, at, data) in [(4, 10, RULED), (5, 11, &later)] {
+            conn.execute(
+                "INSERT INTO cto_rulings (id, at, data) VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, at, data],
+            )
+            .unwrap();
+        }
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.load_cto().unwrap().logged, 3);
+    assert_eq!(store.load_cto().unwrap().rulings.len(), 2);
+    let log = store.decision_log().unwrap();
+    let at: Vec<_> = log.iter().map(|(_, entry)| entry.at).collect();
+    assert_eq!(at, [10, 11, 12]);
+    let Logged::Decision {
+        ruled, by, records, ..
+    } = &log[0].1.what
+    else {
+        panic!("{log:?}");
+    };
+    assert_eq!((ruled.id, &ruled.decision.decided), (4, &Decided::Allowed));
+    assert!(ruled.overruled.is_none() && by.is_none() && records.is_empty());
+    let Logged::Changed {
+        ruling: 4,
+        issue: 3,
+        to,
+        ..
+    } = &log[2].1.what
+    else {
+        panic!("{log:?}");
+    };
+    assert_eq!(to, "Ask me");
+}
+
+#[test]
+fn an_entry_of_the_log_is_never_changed_and_no_number_comes_twice() {
+    use helm_core::cto::{LogEntry, Logged, Moment, Origin, What};
+    let (_dir, store) = temp_store();
+    let board = ProjectId::new();
+    let entry = |at, on| LogEntry {
+        at,
+        board,
+        project: "/app".into(),
+        what: Logged::Delegating { on },
+    };
+    let quote = |id: &str, project: &str| Moment {
+        id: id.into(),
+        from: Origin::Codex,
+        session: "s".into(),
+        project: project.into(),
+        at: 1,
+        what: What::Said {
+            text: "Never push".into(),
+            before: String::new(),
+        },
+    };
+    store.log_decision(
+        entry(1, true),
+        vec![quote("a", "/app"), quote("b", "/site")],
+    );
+    store.log_decision(entry(2, false), vec![quote("a", "/app")]);
+    store.flush();
+    assert_eq!(store.log_quotes().unwrap().len(), 2);
+    assert!(!store.logged_switches().unwrap()[&board].delegating);
+
+    let conn = open_connection(&store.path).unwrap();
+    let changed = conn.execute("UPDATE decision_log SET at = 5", []);
+    assert!(changed.unwrap_err().to_string().contains("never changed"));
+
+    // Leaving a project out, or forgetting everything, only takes the quotes.
+    store.drop_moments_of("/site");
+    store.flush();
+    assert_eq!(store.log_quotes().unwrap(), [quote("a", "/app")]);
+    store.forget_cto();
+    store.flush();
+    assert!(store.log_quotes().unwrap().is_empty());
+    let log = store.decision_log().unwrap();
+    assert_eq!(log, [(1, entry(1, true)), (2, entry(2, false))]);
+
+    store.clear_log();
+    store.log_decision(entry(3, true), Vec::new());
+    store.flush();
+    assert_eq!(store.decision_log().unwrap(), [(3, entry(3, true))]);
 }

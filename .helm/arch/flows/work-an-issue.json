@@ -1,0 +1,50 @@
+{
+  "title": "Take an issue from the board to your branch",
+  "steps": [
+    {
+      "from": "boards",
+      "to": "board-rules",
+      "label": "A free seat takes the next issue"
+    },
+    {
+      "from": "boards",
+      "to": "git",
+      "label": "Makes it a worktree and branch"
+    },
+    {
+      "from": "boards",
+      "to": "threads",
+      "label": "Starts its agent on the issue"
+    },
+    {
+      "from": "coding-agents",
+      "to": "mcp",
+      "label": "Asks a question, or says it's finished"
+    },
+    {
+      "from": "mcp",
+      "to": "swarms",
+      "label": "Hands the call to the app"
+    },
+    {
+      "from": "swarms",
+      "to": "boards",
+      "label": "Passes it to the issue's board"
+    },
+    {
+      "from": "boards",
+      "to": "git",
+      "label": "Brings finished work up to date with your branch"
+    },
+    {
+      "from": "boards",
+      "to": "delegate",
+      "label": "Has it reviewed first, when Delegate is on"
+    },
+    {
+      "from": "boards",
+      "to": "git",
+      "label": "Merges exactly what you looked at, once you say so"
+    }
+  ]
+}

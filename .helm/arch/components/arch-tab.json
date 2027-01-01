@@ -1,0 +1,27 @@
+{
+  "name": "Arch tab",
+  "kind": "module",
+  "summary": "Shows a repository's map, diagrams and the decisions you have yet to look at.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/arch.rs",
+    "crates/helm-app/src/arch_view.rs",
+    "crates/helm-app/src/arch_canvas.rs",
+    "crates/helm-app/src/diagram_view.rs",
+    "docs/design/arch.md"
+  ],
+  "connections": [
+    {
+      "to": "map-files",
+      "label": "reads maps from"
+    },
+    {
+      "to": "arch-model",
+      "label": "lays out maps with"
+    },
+    {
+      "to": "store",
+      "label": "saves to"
+    }
+  ]
+}

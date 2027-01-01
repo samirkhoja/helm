@@ -63,7 +63,9 @@ pub fn decide(input: &PolicyInput<'_>) -> PolicyDecision {
 
 /// Whether a tool call's title names one of Helm's own tools.
 pub fn is_helm_tool(title: &str) -> bool {
-    names_tool(title, TOOL_NAMES) || is_arch_tool(title)
+    names_tool(title, TOOL_NAMES)
+        || is_arch_tool(title)
+        || names_tool(title, crate::board::TOOL_NAMES)
 }
 
 /// Whether a tool call's title names one of the architecture tools.
@@ -71,12 +73,23 @@ pub fn is_arch_tool(title: &str) -> bool {
     names_tool(title, crate::arch::TOOL_NAMES)
 }
 
+/// Whether a title is a tool's name and nothing else. A command that only
+/// mentions one isn't.
+pub(crate) fn is_bare_name(title: &str) -> bool {
+    let title = title.trim();
+    title
+        .strip_prefix("helm: ")
+        .unwrap_or(title)
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+}
+
 /// Whether a title names one of `tools`: `helm` as the server name, then a
 /// separator, then the tool's exact name, as harnesses show them
 /// (`mcp__helm__task_list`, `helm.task_list`, `helm/task_list`,
 /// `helm: task_list`). Another server whose name merely contains "helm", or a
 /// tool whose name starts like Helm's, doesn't count.
-fn names_tool(title: &str, tools: &[&str]) -> bool {
+pub(crate) fn names_tool(title: &str, tools: &[&str]) -> bool {
     const SEPARATORS: &[&str] = &["__", "::", ": ", " - ", ".", "/", ":", " "];
     let lower = title.to_ascii_lowercase();
     lower.match_indices("helm").any(|(at, _)| {

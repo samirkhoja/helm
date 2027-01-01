@@ -18,7 +18,7 @@ pub mod bridge;
 mod hub;
 mod protocol;
 
-pub use hub::{Backend, Caller, Hub, Member};
+pub use hub::{Backend, Caller, Hub, IssueSeat, Member};
 
 /// The environment variable that names the hub's socket.
 pub const SOCKET_ENV: &str = "HELM_MCP_SOCKET";

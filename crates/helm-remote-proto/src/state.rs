@@ -15,6 +15,10 @@ pub struct Overview {
     pub threads: Vec<ThreadInfo>,
     pub swarms: Vec<SwarmInfo>,
     pub waiting: Vec<WaitingItem>,
+    /// The boards that were looked at once. A host without boards sends none,
+    /// and no [`crate::DelegateInfo`] either.
+    pub boards: Vec<crate::BoardInfo>,
+    pub delegate: Option<crate::DelegateInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +50,9 @@ pub struct ThreadInfo {
     pub updated_at: i64,
     /// Which agent of which swarm it is.
     pub swarm: Option<SwarmSeat>,
+    /// The issue it's for, on its project's board.
+    #[serde(default)]
+    pub issue: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

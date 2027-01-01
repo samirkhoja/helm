@@ -12,12 +12,18 @@ helm-core.workspace = true
 agent-client-protocol.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
+# Pictures go to agents as text.
+base64 = "0.22.1"
 blocking = "1.6"
 futures.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 # `file://` URIs for the files a prompt links to.
 url = "2.5"
+
+[dev-dependencies]
+tempfile = "3.27"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

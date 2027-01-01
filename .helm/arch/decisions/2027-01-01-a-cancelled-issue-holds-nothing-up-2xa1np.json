@@ -1,0 +1,15 @@
+{
+  "title": "A cancelled issue holds nothing up",
+  "choice": "When an issue or task is cancelled, those that waited for it no longer do, so on a running board they can start right away.",
+  "why": "A cancelled issue never gets merged, so what waited for it was stuck for good. Its agent is told that the work isn't there.",
+  "alternatives": [
+    "Keep them waiting until you edit each one: easy to miss, and it looks stuck",
+    "Set them aside on cancel: nothing starts unasked, but you'd have to put each back in line"
+  ],
+  "components": [
+    "board-rules",
+    "swarm-rules"
+  ],
+  "agent": "Claude Code",
+  "at": 1798765735205
+}

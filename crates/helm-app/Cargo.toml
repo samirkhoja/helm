@@ -16,14 +16,16 @@ helm-core.workspace = true
 helm-acp.workspace = true
 helm-arch.workspace = true
 helm-harness.workspace = true
+helm-history.workspace = true
 helm-store.workspace = true
 helm-git.workspace = true
 helm-mcp.workspace = true
 helm-sim.workspace = true
 helm-remote = { workspace = true, features = ["host"] }
 helm-remote-proto.workspace = true
-# Simulator screenshots are JPEGs (the same image crate GPUI uses).
-image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+# Simulator screenshots, and the pictures people attach (the same image crate
+# GPUI uses).
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 gpui-kit.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
@@ -36,12 +38,16 @@ qrcode = { version = "0.14.1", default-features = false }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 similar = "2.7"
+# Finds the files an agent names in its Markdown.
+pulldown-cmark = { version = "0.13.6", default-features = false }
 # The sign-in terminal (Apache-2.0): a terminal emulator and its PTY.
 alacritty_terminal = "0.25"
 # API keys in the OS credential store (Keychain on macOS).
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 
 [dev-dependencies]
+# Headless windows, and a clipboard that isn't the real one.
+gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile = "3.27"
 
 [features]

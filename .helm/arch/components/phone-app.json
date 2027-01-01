@@ -1,0 +1,9 @@
+{
+  "name": "iPhone app",
+  "kind": "app",
+  "summary": "Follows and steers the computer's threads; approvals take Face ID.",
+  "paths": [
+    "ios",
+    "crates/helm-remote-client"
+  ]
+}

@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use helm_acp::{
-    AgentCommand, AgentHandle, AgentLaunch, AgentOutput, FileLink, McpServerSpec, SessionOrigin,
-    SessionSetup, SignOut, learn_models, sign_out, start,
+    AgentCommand, AgentHandle, AgentLaunch, AgentOutput, FileLink, ImageFile, McpServerSpec,
+    Message, SessionOrigin, SessionSetup, SignOut, Steered, learn_models, sign_out, start,
 };
 use helm_core::{ConfigKind, ConfigOption, StopReason, ThreadEvent, Transcript};
 
@@ -45,7 +45,7 @@ async fn drive(
                 panic!("agent exited early: {code:?}\n{stderr_tail}")
             }
             AgentOutput::NeedsAuth { methods, .. } => panic!("unexpected sign-in: {methods:?}"),
-            AgentOutput::Ready(_) | AgentOutput::SignedIn => {}
+            AgentOutput::Ready(_) | AgentOutput::SignedIn | AgentOutput::Steered { .. } => {}
         }
     }
 }
@@ -109,8 +109,8 @@ fn files_go_with_a_prompt_as_resource_links() {
     ready(&outputs);
 
     let link = FileLink {
-        path: file.clone(),
         size: Some(6),
+        ..FileLink::new(file.clone())
     };
     let uri = link.uri().expect("an absolute path");
     handle.prompt_with_files(1, "plain read @hello.txt", vec![link]);
@@ -133,6 +133,52 @@ fn files_go_with_a_prompt_as_resource_links() {
     );
     handle.shutdown();
     driver.join().unwrap();
+    let _ = std::fs::remove_dir_all(place);
+}
+
+#[test]
+fn pictures_go_only_to_an_agent_that_takes_them() {
+    let place = tempfile_dir();
+    let (file, copy) = (place.join("shot.png"), place.join("copy.png"));
+    std::fs::write(&copy, b"picture").unwrap();
+    let link = FileLink {
+        image: Some(ImageFile {
+            path: copy,
+            mime_type: "image/png".into(),
+        }),
+        ..FileLink::new(file)
+    };
+    let linked = format!("Linked shot.png <{}>\n", link.uri().unwrap());
+
+    for (takes_images, expected) in [
+        (true, format!("Saw image/png, 7 bytes\n{linked}")),
+        // The fake agent, like some real ones, refuses a prompt with a
+        // picture it never said it takes.
+        (false, linked),
+    ] {
+        let mut launch = launch();
+        launch.env.retain(|(name, _)| name != "FAKE_ACP_IMAGES");
+        if takes_images {
+            launch.env.push(("FAKE_ACP_IMAGES".into(), "1".into()));
+        }
+        let (handle, outputs, driver) =
+            start(launch, None, SessionSetup::default()).expect("spawn fake agent");
+        let driver = run(driver);
+        assert_eq!(ready(&outputs).agent.takes_images, takes_images);
+
+        handle.prompt_with_files(1, "plain", vec![link.clone()]);
+        let mut transcript = Transcript::new();
+        futures::executor::block_on(drive(
+            &outputs,
+            &mut transcript,
+            |_| panic!("no permission"),
+            turn_ended,
+        ));
+        let reply = transcript.last_agent_text().unwrap_or_default();
+        assert_eq!(reply, format!("{expected}You said: plain"));
+        handle.shutdown();
+        driver.join().unwrap();
+    }
     let _ = std::fs::remove_dir_all(place);
 }
 
@@ -244,6 +290,72 @@ fn cancel_stops_a_running_turn() {
 }
 
 #[test]
+fn a_message_joins_the_turn_under_way() {
+    let mut launch = launch();
+    launch.env.push(("FAKE_ACP_STEER".into(), "1".into()));
+    let (handle, outputs, driver) =
+        start(launch, None, SessionSetup::default()).expect("spawn fake agent");
+    let driver = run(driver);
+    assert!(ready(&outputs).agent.can_steer);
+    let message = |text: &str| {
+        let text = text.to_string();
+        vec![Message {
+            text,
+            files: vec![],
+        }]
+    };
+    // What comes back until `stop`: how the messages went, and what was said.
+    type Went = (Vec<u64>, Steered);
+    let watch = |stop: &dyn Fn(&[Went], &str, bool) -> bool| {
+        let (mut went, mut said, mut ended) = (Vec::new(), String::new(), false);
+        while !stop(&went, &said, ended) {
+            match futures::executor::block_on(outputs.recv()).expect("agent output") {
+                AgentOutput::Steered { ids, outcome } => {
+                    assert!(!ended, "always before the turn's end");
+                    went.push((ids, outcome));
+                }
+                AgentOutput::Events(events) => {
+                    for event in events {
+                        match event {
+                            ThreadEvent::AgentMessageChunk { text, .. } => said.push_str(&text),
+                            ThreadEvent::TurnEnded { .. } => ended = true,
+                            _ => {}
+                        }
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        went
+    };
+
+    handle.prompt(1, "slow please");
+    watch(&|_, said, _| said.contains("tick"));
+    handle.steer(vec![7, 8], message("and the tests"));
+    let went = watch(&|_, said, _| said.contains("On it: and the tests"));
+    assert_eq!(went, [(vec![7, 8], Steered::Joined)]);
+    // One it won't take is given back, with why.
+    handle.steer(vec![9], message("refuse this"));
+    let went = watch(&|went, _, _| !went.is_empty());
+    assert!(
+        matches!(&went[..], [(ids, Steered::Refused(why))] if ids == &[9] && !why.is_empty()),
+        "{went:?}"
+    );
+    // Sent as the turn stops: taken or not, that's known before its end.
+    handle.cancel();
+    handle.steer(vec![10], message("too late?"));
+    let went = watch(&|_, _, ended| ended);
+    assert!(went.len() <= 1, "{went:?}");
+    // With no turn there's nothing to join.
+    handle.steer(vec![11], message("hello?"));
+    let mut went = watch(&|went, _, _| went.iter().any(|(ids, _)| ids == &[11]));
+    assert_eq!(went.pop(), Some((vec![11], Steered::NoTurn)));
+
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
 fn config_option_changes_round_trip() {
     let (handle, outputs, driver) =
         start(launch(), None, SessionSetup::default()).expect("spawn fake agent");
@@ -272,7 +384,7 @@ fn config_option_changes_round_trip() {
 }
 
 #[test]
-fn learns_each_models_reasoning_levels_and_keeps_the_first_as_offered() {
+fn a_setting_changed_during_a_turn_is_taken_during_it() {
     let (handle, outputs, driver) = start(
         launch_with(&[("FAKE_ACP_OPTIONS", "full")]),
         None,
@@ -280,9 +392,123 @@ fn learns_each_models_reasoning_levels_and_keeps_the_first_as_offered() {
     )
     .expect("spawn fake agent");
     let driver = run(driver);
-    let offered = ready(&outputs).config;
+    ready(&outputs);
+    handle.prompt(1, "slow");
+    for (option_id, value) in [("model", "smart"), ("mode", "plan")] {
+        handle.send(AgentCommand::SetConfig {
+            option_id: option_id.into(),
+            value: value.into(),
+            shown: None,
+        });
+    }
+    let mut transcript = Transcript::new();
+    let mut changed_after_the_end = None;
+    let on = |transcript: &Transcript, id: &str, value: &str| {
+        let mut options = transcript.config.iter();
+        options.any(|option| option.id == id && option.current_value() == Some(value))
+    };
+    while changed_after_the_end.is_none() {
+        let Ok(AgentOutput::Events(events)) = futures::executor::block_on(outputs.recv()) else {
+            continue;
+        };
+        for event in events {
+            transcript.apply(&event);
+            let ended = matches!(event, ThreadEvent::TurnEnded { .. });
+            if on(&transcript, "mode", "plan") || ended {
+                changed_after_the_end = Some(ended);
+                break;
+            }
+        }
+    }
+    assert_eq!(changed_after_the_end, Some(false));
+    // In the order they were made: only the smart model has that mode.
+    assert!(on(&transcript, "model", "smart"));
+
+    handle.shutdown();
+    driver.join().unwrap();
+}
+
+#[test]
+fn an_agent_that_lists_its_models_the_old_way_has_a_model_setting() {
+    let legacy = || AgentLaunch {
+        program: env!("CARGO_BIN_EXE_legacy-acp-agent").into(),
+        ..launch()
+    };
+    for resume in [None, Some("legacy".to_string())] {
+        let (handle, outputs, driver) =
+            start(legacy(), resume, SessionSetup::default()).expect("spawn the agent");
+        let driver = run(driver);
+        let config = loop {
+            match futures::executor::block_on(outputs.recv()).expect("agent output") {
+                AgentOutput::Ready(ready) => break ready.config,
+                AgentOutput::Failed { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        };
+        let model = helm_core::model_setting(&config).expect("a model setting");
+        assert_eq!(model.current_value(), Some("auto"));
+        assert_eq!(model.choices()[1].name, "Flash");
+        let (mode, asks) = helm_core::board::asking_mode(&config).expect("a mode that asks");
+        assert_eq!(asks, "default");
+        assert!(helm_core::board::auto_mode(&config).is_none());
+
+        for (option, value) in [(model, "flash"), (mode, "autoEdit")] {
+            handle.send(AgentCommand::SetConfig {
+                option_id: option.id.clone(),
+                value: value.into(),
+                shown: None,
+            });
+        }
+        handle.prompt(1, "which?");
+        let mut transcript = Transcript::new();
+        transcript.config = config.clone();
+        futures::executor::block_on(drive(
+            &outputs,
+            &mut transcript,
+            |_| {},
+            |event| matches!(event, ThreadEvent::TurnEnded { .. }),
+        ));
+        let said = transcript.items().iter().find_map(|item| match item {
+            helm_core::Item::Agent { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(said.as_deref(), Some("flash in autoEdit"));
+        let shown = helm_core::model_setting(&transcript.config).unwrap();
+        assert_eq!(shown.current_value(), Some("flash"));
+
+        // There's nothing to learn from trying each of them.
+        let learned = futures::executor::block_on(learn_models(&handle, &outputs, &config));
+        assert!(learned.commands.is_none());
+        handle.shutdown();
+        driver.join().unwrap();
+    }
+}
+
+#[test]
+fn learns_each_models_reasoning_levels_and_keeps_the_first_as_offered() {
+    let (handle, outputs, driver) = start(
+        launch_with(&[("FAKE_ACP_OPTIONS", "full"), ("FAKE_ACP_COMMANDS", "1")]),
+        None,
+        SessionSetup::default(),
+    )
+    .expect("spawn fake agent");
+    let driver = run(driver);
+    // They're listed as the session opens: before it's ready, or after.
+    let mut commands = None;
+    let offered = loop {
+        match futures::executor::block_on(outputs.recv()).expect("agent output") {
+            AgentOutput::Ready(ready) => break ready.config,
+            AgentOutput::Events(events) => {
+                commands = helm_acp::offered_commands(&events).map(<[_]>::to_vec);
+            }
+            other => panic!("expected ready, got {other:?}"),
+        }
+    };
 
     let learned = futures::executor::block_on(learn_models(&handle, &outputs, &offered));
+    let commands = learned.commands.or(commands).expect("its slash commands");
+    assert_eq!(commands[0].name, "review");
+    let learned = learned.models;
     let levels = |model: &str| -> Vec<String> {
         let options = helm_core::settings_for_model(&offered, &learned, model).expect(model);
         helm_core::reasoning_setting(&options)
@@ -873,6 +1099,8 @@ mod swarm {
                     handle: handle.into(),
                     role: agent.role,
                 }),
+                issue: None,
+                cto: None,
             })
             .unwrap();
         SessionSetup {
@@ -1053,6 +1281,8 @@ mod swarm {
                 agent: "Fake agent".into(),
                 arch: Some(dir.path().to_path_buf()),
                 member: None,
+                issue: None,
+                cto: None,
             })
             .unwrap();
         let setup = SessionSetup {

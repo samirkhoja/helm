@@ -1,0 +1,19 @@
+{
+  "name": "Board rules",
+  "kind": "module",
+  "summary": "Which issue is next, who has it, when to stop, and which commands may run.",
+  "parent": "core",
+  "paths": [
+    "crates/helm-core/src/board"
+  ],
+  "connections": [
+    {
+      "to": "swarm-rules",
+      "label": "tracks tasks with"
+    },
+    {
+      "to": "delegate-rules",
+      "label": "takes its limits from"
+    }
+  ]
+}

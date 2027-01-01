@@ -91,6 +91,7 @@ mod tests {
                 turn: 1,
                 text: "hi".into(),
                 origin: Default::default(),
+                attachments: Vec::new(),
             },
             ThreadEvent::ThoughtChunk {
                 message_id: None,

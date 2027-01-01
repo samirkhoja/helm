@@ -1,0 +1,34 @@
+{
+  "name": "Agents and settings",
+  "kind": "module",
+  "summary": "Which agents you have, their models, sign-ins and API keys; keys stay in the Keychain.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/app_state.rs",
+    "crates/helm-app/src/harness_settings.rs",
+    "crates/helm-app/src/secrets.rs",
+    "crates/helm-app/src/login_terminal.rs"
+  ],
+  "connections": [
+    {
+      "to": "agent-catalog",
+      "label": "finds agents in"
+    },
+    {
+      "to": "acp-client",
+      "label": "learns models through"
+    },
+    {
+      "to": "rail-tools",
+      "label": "runs sign-ins in a terminal from"
+    },
+    {
+      "to": "simulator",
+      "label": "looks for Xcode with"
+    },
+    {
+      "to": "store",
+      "label": "saves to"
+    }
+  ]
+}

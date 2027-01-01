@@ -1,0 +1,15 @@
+{
+  "name": "Map and diagrams",
+  "kind": "module",
+  "summary": "The architecture map, its tools and layout, and the diagrams you can try things in.",
+  "parent": "core",
+  "paths": [
+    "crates/helm-core/src/arch"
+  ],
+  "connections": [
+    {
+      "to": "swarm-rules",
+      "label": "defines tools with"
+    }
+  ]
+}

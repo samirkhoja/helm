@@ -1,0 +1,59 @@
+{
+  "name": "Main window",
+  "kind": "module",
+  "summary": "The sidebar, rail, command palette, notifications and what's waiting on you.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/main.rs",
+    "crates/helm-app/src/workspace.rs",
+    "crates/helm-app/src/command_palette.rs",
+    "crates/helm-app/src/notify.rs",
+    "crates/helm-app/src/actions.rs"
+  ],
+  "connections": [
+    {
+      "to": "threads",
+      "label": "opens"
+    },
+    {
+      "to": "swarms",
+      "label": "shows"
+    },
+    {
+      "to": "boards",
+      "label": "shows"
+    },
+    {
+      "to": "delegate",
+      "label": "shows"
+    },
+    {
+      "to": "arch-tab",
+      "label": "shows"
+    },
+    {
+      "to": "rail-tools",
+      "label": "shows"
+    },
+    {
+      "to": "simulator",
+      "label": "shows"
+    },
+    {
+      "to": "agent-settings",
+      "label": "shows"
+    },
+    {
+      "to": "remote-access",
+      "label": "starts"
+    },
+    {
+      "to": "git",
+      "label": "works on branches with"
+    },
+    {
+      "to": "store",
+      "label": "loads projects from"
+    }
+  ]
+}

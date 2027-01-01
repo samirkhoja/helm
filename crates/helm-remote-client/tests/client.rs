@@ -54,6 +54,7 @@ impl World {
                 unread: false,
                 updated_at: 1,
                 swarm: None,
+                issue: None,
             }],
             ..Overview::default()
         }
@@ -97,6 +98,7 @@ impl World {
             turn: 1,
             text: text.into(),
             origin: TurnOrigin::User,
+            attachments: Vec::new(),
         };
         self.transcript.apply(&event);
         self.feed.push(&event);

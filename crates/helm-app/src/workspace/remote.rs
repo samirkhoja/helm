@@ -29,17 +29,17 @@ const MAX_FILES: usize = 1000;
 /// The longest diff sent; a longer one is cut.
 const MAX_DIFF: usize = 512 * 1024;
 
-type Reply = Result<Response, RemoteError>;
+pub(super) type Reply = Result<Response, RemoteError>;
 
-fn done() -> Reply {
+pub(super) fn done() -> Reply {
     Ok(Response::Done)
 }
 
-fn invalid(message: &str) -> RemoteError {
+pub(super) fn invalid(message: &str) -> RemoteError {
     RemoteError::new(ErrorCode::Invalid, message)
 }
 
-fn stale(message: &str) -> RemoteError {
+pub(super) fn stale(message: &str) -> RemoteError {
     RemoteError::new(ErrorCode::Stale, message)
 }
 
@@ -53,15 +53,6 @@ fn message_text(text: &str) -> Result<String, RemoteError> {
         return Err(invalid("That message is too long."));
     }
     Ok(text.to_string())
-}
-
-/// A folder as text, with the home folder as `~`.
-fn shown_path(path: &Path) -> String {
-    match dirs::home_dir().and_then(|home| Some(path.strip_prefix(home).ok()?.to_path_buf())) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
 }
 
 fn thread_info(thread: &ThreadModel) -> ThreadInfo {
@@ -81,6 +72,7 @@ fn thread_info(thread: &ThreadModel) -> ThreadInfo {
             handle: membership.handle.clone(),
             role: membership.role,
         }),
+        issue: thread.issue.map(|seat| seat.number),
     }
 }
 
@@ -150,7 +142,7 @@ impl Workspace {
                 .map(|project| ProjectInfo {
                     id: project.id,
                     name: project.name.to_string(),
-                    path: shown_path(&project.root),
+                    path: items::home_path(&project.root),
                 })
                 .collect(),
             threads: self
@@ -193,6 +185,8 @@ impl Workspace {
                 .into_iter()
                 .filter_map(|waiting| self.waiting_item(waiting, cx))
                 .collect(),
+            boards: self.remote_boards(cx),
+            delegate: Some(self.remote_delegate(cx)),
         }
     }
 
@@ -254,6 +248,8 @@ impl Workspace {
                 text: message.body,
                 at: message.at,
             },
+            // Phones see it on the board: older ones don't know what it is.
+            Waiting::Issue(_) => return None,
         })
     }
 
@@ -456,6 +452,23 @@ impl Workspace {
                     done()
                 });
             }
+            request @ (Request::OpenBoard { .. }
+            | Request::Issue { .. }
+            | Request::IssueReview { .. }
+            | Request::IssueDiff { .. }
+            | Request::AddIssue(_)
+            | Request::EditIssue { .. }
+            | Request::ChangeIssue { .. }
+            | Request::AnswerQuestion { .. }
+            | Request::StartBoard { .. }
+            | Request::PauseBoard { .. }
+            | Request::SetSeats { .. }
+            | Request::RemoveCommand { .. }
+            | Request::SwitchOff { .. }
+            | Request::Rulings
+            | Request::Overrule { .. }
+            | Request::Records { .. }
+            | Request::Record { .. }) => return self.remote_board_request(request, cx),
             // The connection's own business; see `crate::remote`.
             Request::Overview
             | Request::Subscribe { .. }
@@ -560,6 +573,13 @@ impl Workspace {
                 });
             }
             Action::StartSwarm { plan } => return self.remote_new_swarm(plan, window, cx),
+            action @ (Action::MergeIssue { .. }
+            | Action::SwitchOn { .. }
+            | Action::AllowCommand { .. }
+            | Action::AllowRefused { .. }
+            | Action::EditRecord { .. }
+            | Action::RemoveRecord { .. }
+            | Action::SettleRecords { .. }) => return self.remote_board_action(action, cx),
         }))
     }
 
@@ -622,7 +642,7 @@ impl Workspace {
         if !offered {
             return Err(stale("The agent doesn't offer that choice now."));
         }
-        thread.update(cx, |thread, cx| thread.set_config(option_id, value, cx));
+        thread.update(cx, |thread, cx| thread.choose_config(option_id, value, cx));
         Ok(())
     }
 
@@ -695,7 +715,7 @@ impl Workspace {
     }
 
     /// One of the agents in Helm's pickers, ready to start.
-    fn found_harness(&self, id: &str, cx: &App) -> Result<Harness, RemoteError> {
+    pub(super) fn found_harness(&self, id: &str, cx: &App) -> Result<Harness, RemoteError> {
         let state = AppState::global(cx);
         let harness = state
             .harnesses()
@@ -863,7 +883,7 @@ fn git_task(
     })
 }
 
-fn git_error(error: helm_git::Error) -> RemoteError {
+pub(super) fn git_error(error: helm_git::Error) -> RemoteError {
     let code = match error {
         helm_git::Error::Invalid(_) => ErrorCode::Stale,
         _ => ErrorCode::Failed,
@@ -872,11 +892,11 @@ fn git_error(error: helm_git::Error) -> RemoteError {
     RemoteError::new(code, proto::clip(&error.to_string(), 2000))
 }
 
-const WORK_CHANGED: &str = "The work changed since you looked. Review it again.";
+pub(super) const WORK_CHANGED: &str = "The work changed since you looked. Review it again.";
 const FILES_CHANGED: &str = "The files changed since you looked. Review them again.";
 
 /// The files of a merge or a commit, and what an approval of it names.
-fn review(repo: &helm_git::Repo, incoming: helm_git::Incoming) -> Reply {
+pub(super) fn review(repo: &helm_git::Repo, incoming: helm_git::Incoming) -> Reply {
     let files = repo.incoming_files(&incoming).map_err(git_error)?;
     Ok(Response::Review {
         review: Review {
@@ -891,7 +911,11 @@ fn review(repo: &helm_git::Repo, incoming: helm_git::Incoming) -> Reply {
 }
 
 /// The change to one of those files.
-fn review_diff(repo: &helm_git::Repo, incoming: &helm_git::Incoming, path: &str) -> Reply {
+pub(super) fn review_diff(
+    repo: &helm_git::Repo,
+    incoming: &helm_git::Incoming,
+    path: &str,
+) -> Reply {
     let files = repo.incoming_files(incoming).map_err(git_error)?;
     let file = files
         .iter()
@@ -1033,7 +1057,8 @@ mod tests {
 
     use helm_remote_proto::ErrorCode;
 
-    use super::{MAX_PROMPT, changed_paths, git_status, message_text, shown_path, step_text};
+    use super::{MAX_PROMPT, changed_paths, git_status, message_text, step_text};
+    use crate::items::home_path;
 
     fn repo() -> (tempfile::TempDir, helm_git::Repo) {
         let dir = tempfile::tempdir().unwrap();
@@ -1107,8 +1132,8 @@ mod tests {
     #[test]
     fn folders_in_the_home_folder_are_short() {
         let home = dirs::home_dir().unwrap();
-        assert_eq!(shown_path(&home), "~");
-        assert_eq!(shown_path(&home.join("a/b")), "~/a/b");
-        assert_eq!(shown_path(Path::new("/opt/x")), "/opt/x");
+        assert_eq!(home_path(&home), "~");
+        assert_eq!(home_path(&home.join("a/b")), "~/a/b");
+        assert_eq!(home_path(Path::new("/opt/x")), "/opt/x");
     }
 }

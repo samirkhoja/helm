@@ -4,14 +4,15 @@ use helm_core::swarm::{
     HELM, HUMAN, SwarmKind, SwarmRole, SwarmState, WorkSnapshot, parse_delivery,
 };
 use helm_core::{
-    ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
+    Attachment, ConfigCategory, ConfigKind, ConfigOption, Item, NoticeSeverity, PermissionKind,
     PermissionOutcome, PlanEntry, PlanStatus, StopReason, ThreadStatus, ToolCall, ToolContent,
-    ToolStatus, TurnOrigin, plan_outcome, plan_step,
+    ToolStatus, TurnOrigin, attachment_names, plan_outcome, plan_step,
 };
 use helm_remote::sync::{CUT_MARK, Replica, is_cut, own_input};
 use helm_remote_proto as proto;
 use helm_remote_proto::needs_signature;
 
+use crate::board::{BoardRow, DelegateRow, IssueTone, board_row, delegate_row};
 use crate::diff::{DiffLine, change_lines};
 use crate::markdown::{Block, markdown};
 
@@ -21,6 +22,9 @@ pub struct Lists {
     pub threads: Vec<ThreadRow>,
     pub swarms: Vec<SwarmRow>,
     pub waiting: Vec<Waiting>,
+    pub boards: Vec<BoardRow>,
+    /// `None` when Helm on the computer is too old to have boards.
+    pub delegate: Option<DelegateRow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -58,6 +62,8 @@ pub struct ThreadRow {
     /// The swarm it's in, and its handle there.
     pub swarm: Option<String>,
     pub handle: Option<String>,
+    /// The issue it's for, on its project's board.
+    pub issue: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -115,6 +121,15 @@ pub enum Waiting {
         from: String,
         blocks: Vec<Block>,
         at: i64,
+    },
+    /// An issue on a board that can't go on: it asks something, is stuck, or
+    /// is ready to merge.
+    Issue {
+        project: String,
+        number: u32,
+        title: String,
+        line: String,
+        tone: IssueTone,
     },
 }
 
@@ -360,6 +375,21 @@ impl From<Side> for proto::DiffSide {
 }
 
 pub(crate) fn lists(overview: &proto::Overview) -> Lists {
+    let boards: Vec<BoardRow> = overview
+        .boards
+        .iter()
+        .map(|board| board_row(board, &overview.threads))
+        .collect();
+    let issues = boards.iter().flat_map(|board| {
+        let waiting = board.issues.iter().filter(|issue| issue.waits);
+        waiting.map(|issue| Waiting::Issue {
+            project: board.project.clone(),
+            number: issue.number,
+            title: issue.title.clone(),
+            line: issue.line.clone(),
+            tone: issue.tone,
+        })
+    });
     Lists {
         projects: overview
             .projects
@@ -372,7 +402,9 @@ pub(crate) fn lists(overview: &proto::Overview) -> Lists {
             .collect(),
         threads: overview.threads.iter().map(thread_row).collect(),
         swarms: overview.swarms.iter().map(swarm_row).collect(),
-        waiting: overview.waiting.iter().map(waiting).collect(),
+        waiting: overview.waiting.iter().map(waiting).chain(issues).collect(),
+        boards: boards.clone(),
+        delegate: overview.delegate.as_ref().map(delegate_row),
     }
 }
 
@@ -398,6 +430,7 @@ fn thread_row(info: &proto::ThreadInfo) -> ThreadRow {
         updated_at: info.updated_at,
         swarm: info.swarm.as_ref().map(|seat| seat.swarm.to_string()),
         handle: info.swarm.as_ref().map(|seat| seat.handle.clone()),
+        issue: info.issue,
     }
 }
 
@@ -652,12 +685,29 @@ fn incoming(prompt: &str) -> (Option<String>, String) {
     (Some("Swarm".into()), bodies.join("\n\n"))
 }
 
+/// A message with the names of what was attached to it, which stays on the
+/// computer.
+fn with_attachments(text: &str, attachments: &[Attachment]) -> String {
+    match attachment_names(attachments) {
+        Some(names) if text.is_empty() => format!("Attached: {names}"),
+        Some(names) => format!("{text}\n\nAttached: {names}"),
+        None => text.to_string(),
+    }
+}
+
 fn entry(item: &Item) -> EntryBody {
     match item {
-        Item::User { text, origin, .. } => {
+        Item::User {
+            text,
+            origin,
+            attachments,
+            ..
+        } => {
             let (from, text) = match origin {
-                TurnOrigin::User => (None, text.clone()),
-                TurnOrigin::Remote { device } => (Some(device.clone()), text.clone()),
+                TurnOrigin::User => (None, with_attachments(text, attachments)),
+                TurnOrigin::Remote { device } => {
+                    (Some(device.clone()), with_attachments(text, attachments))
+                }
                 TurnOrigin::Messages => incoming(text),
                 TurnOrigin::System => (Some("Helm".into()), text.clone()),
             };
@@ -958,6 +1008,36 @@ mod tests {
             priority: "medium".into(),
         }];
         assert_eq!(turn_label(&end, Some(4_200), &plan), "Finished 1 step · 5s");
+    }
+
+    #[test]
+    fn a_message_names_what_was_attached() {
+        let said = |text: &str, names: &[&str]| {
+            let body = entry(&Item::User {
+                turn: 1,
+                text: text.into(),
+                origin: TurnOrigin::User,
+                attachments: names
+                    .iter()
+                    .map(|name| Attachment {
+                        name: name.to_string(),
+                        path: format!("/work/{name}").into(),
+                        size: 1,
+                        image: None,
+                    })
+                    .collect(),
+            });
+            match body {
+                EntryBody::Prompt { text, .. } => text,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(said("hi", &[]), "hi");
+        assert_eq!(
+            said("Compare", &["a.png", "b.pdf"]),
+            "Compare\n\nAttached: a.png, b.pdf"
+        );
+        assert_eq!(said("", &["a.png"]), "Attached: a.png");
     }
 
     #[test]

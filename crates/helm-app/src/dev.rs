@@ -5,7 +5,8 @@
 //! - `HELM_DEV_ALLOW=1`: answer permission requests with the first allow option.
 //! - `HELM_DEV_RAIL=1`: open the rail; `HELM_DEV_RAIL_TAB=<tab>,<tab>,…` opens
 //!   those tabs in order (`changes`, `arch`, `files`, `thread`, `agents`,
-//!   `tasks`, `terminal`, `simulator`, `waiting`), so the last one shows.
+//!   `tasks`, `terminal`, `simulator`, `waiting`), so the last one shows;
+//!   `arch-full` is `arch` filling the window.
 //! - `HELM_DEV_EXPAND=1`: open every diff in the Changes tab.
 //! - `HELM_DEV_OPEN_FILE=<relative path>[:line]`: preview a file.
 //! - `HELM_DEV_SWARM=<goal>` and `HELM_DEV_SWARM_AGENTS=<n>`: start a swarm of
@@ -26,6 +27,23 @@
 //!   300 ms: `archive` (the open thread), `show` (open every Archived list),
 //!   `restore` or `delete` (the most recently archived thread, without asking),
 //!   or `confirm` (ask to delete it). Clicks go through `HELM_DEV_CLICK`.
+//! - `HELM_DEV_BOARD=<op>@<ms>;…`: on the active project's board at those
+//!   times after launch: `add:<title>[:<detail>]`, `allow:<command>`,
+//!   `auto`, `ask`, `delegate[:off]`,
+//!   `seats:<harness>[=<model>],…`, `agent:T1[:<harness>[=<model>]]`,
+//!   `after:T2[:T1,…]` (what it waits for), `cancel:T1`, `start`, `approve:T1`,
+//!   `answer:T1:<option>` (from 0), `back:T1:<what to change>`, `merge:T1`,
+//!   `show[:T1]`, `new`, `settings`, `import`, or `stages` to print where each
+//!   issue is.
+//! - `HELM_DEV_CTO=<op>@<ms>;…`: on the CTO's page: `open`,
+//!   `agent:<harness>[=<model>]`, `exclude:<project>`, `include:<project>`,
+//!   `start`, `pause`, `resume`, `forget`, `records`, `check`, `sources`,
+//!   `select:<record>`, `search:<words>`, `edit`, `work[:off]`, `again`,
+//!   `rulings`, `overrule[:<option>]` (the newest that can be; without an
+//!   option its form opens), `decided` to print the rulings, `log` to print
+//!   the log of decisions, `clearlog`, or `stage` to print how far it is.
+//! - `HELM_DEV_HISTORY=<dir>`: learn from the made-up sessions in
+//!   `<dir>/claude` and `<dir>/codex` instead of the real ones.
 //! - `HELM_DEV_RESUME=1`: resume swarms that came back paused.
 //! - `HELM_DEV_ARCHIVE=1`: archive finished swarms at startup.
 //! - `HELM_DEV_DELETE_SWARMS=1`: delete every swarm at startup, without asking.
@@ -56,6 +74,12 @@
 //!   pixels there (negative goes down).
 //! - `HELM_DEV_DRAFT=<text>@<ms>`: put that text in the active composer at
 //!   that time after launch (`\n` for a line break).
+//! - `HELM_DEV_DROP=<path>|<path>|…@<ms>`: drag those files over the middle of
+//!   the window then, and drop them there half a second later.
+//! - `HELM_DEV_PASTE=<path>@<ms>;…`: paste into the active composer then, as
+//!   though the picture at that path was on the clipboard, or with
+//!   `files:<path>|<path>…`, as though those files were copied in the Finder.
+//!   The real clipboard is left alone.
 //! - `HELM_DEV_REMOVE_PROJECT=<name>`: remove that project at launch, without
 //!   asking (the confirmation is a native dialog).
 //! - `HELM_DEV_QUIT_AFTER=<ms>`: quit the app after that long.
@@ -313,10 +337,60 @@ pub fn install(window: AnyWindowHandle, workspace: Entity<Workspace>, cx: &mut A
         });
     }
 
+    if let Ok(ops) = std::env::var("HELM_DEV_BOARD") {
+        for op in ops.split(';') {
+            let Some((op, at)) = op.rsplit_once('@') else {
+                continue;
+            };
+            let (op, at) = (op.trim().to_string(), at.trim().parse().unwrap_or(0));
+            after(at, window, &workspace, cx, move |workspace, window, cx| {
+                workspace.dev_board(&op, window, cx)
+            });
+        }
+    }
+
+    if let Ok(ops) = std::env::var("HELM_DEV_CTO") {
+        for op in ops.split(';') {
+            let Some((op, at)) = op.rsplit_once('@') else {
+                continue;
+            };
+            let (op, at) = (op.trim().to_string(), at.trim().parse().unwrap_or(0));
+            after(at, window, &workspace, cx, move |workspace, window, cx| {
+                workspace.dev_cto(&op, window, cx)
+            });
+        }
+    }
+
     if let Some((text, at)) = timed("HELM_DEV_DRAFT", Some(1000)) {
         after(at, window, &workspace, cx, move |workspace, window, cx| {
             workspace.dev_set_draft(&text, window, cx)
         });
+    }
+
+    if let Some((paths, at)) = timed("HELM_DEV_DROP", None) {
+        let paths: Vec<PathBuf> = paths.split('|').map(PathBuf::from).collect();
+        drop_files(paths, at, window, cx);
+    }
+
+    if let Ok(pastes) = std::env::var("HELM_DEV_PASTE") {
+        for paste in pastes.split(';') {
+            let Some((what, at)) = paste
+                .rsplit_once('@')
+                .and_then(|(what, at)| Some((what.to_string(), at.trim().parse().ok()?)))
+            else {
+                continue;
+            };
+            after(
+                at,
+                window,
+                &workspace,
+                cx,
+                move |workspace, window, cx| match clipboard(&what) {
+                    Ok(item) => workspace.dev_paste(&item, window, cx),
+                    Err(error) => eprintln!("helm-dev: paste {what}: {error}"),
+                },
+            );
+        }
     }
 
     if let Ok(name) = std::env::var("HELM_DEV_REMOVE_PROJECT") {
@@ -623,6 +697,74 @@ fn after(
         });
     })
     .detach();
+}
+
+/// Drags files from elsewhere over the middle of the window, `ms` after
+/// launch, and drops them.
+fn drop_files(paths: Vec<PathBuf>, ms: u64, window: AnyWindowHandle, cx: &mut App) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, MouseButton, MouseUpEvent, PlatformInput, point};
+
+    let send =
+        move |event: fn(gpui_kit::Point<gpui_kit::Pixels>, ExternalPaths) -> PlatformInput,
+              paths: ExternalPaths,
+              cx: &mut gpui_kit::AsyncApp| {
+            let _ = window.update(cx, |_, window, cx| {
+                let size = window.viewport_size();
+                let middle = point(size.width / 2., size.height / 2.);
+                window.draw(cx).clear(cx);
+                window.dispatch_event(event(middle, paths), cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+    cx.spawn(async move |cx| {
+        let paths = ExternalPaths(paths.into_iter().collect());
+        cx.background_executor()
+            .timer(Duration::from_millis(ms))
+            .await;
+        send(
+            |position, paths| PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }),
+            paths,
+            cx,
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+        // What a drop becomes (`FileDropEvent::Submit`), without bringing
+        // Helm to the front.
+        send(
+            |position, _| {
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                })
+            },
+            ExternalPaths::default(),
+            cx,
+        );
+    })
+    .detach();
+}
+
+/// A clipboard with the picture at a path, or with `files:` and paths.
+fn clipboard(what: &str) -> std::io::Result<gpui_kit::ClipboardItem> {
+    use gpui_kit::{ClipboardEntry, ClipboardString, ExternalPaths, Image, ImageFormat};
+
+    let entries = match what.strip_prefix("files:") {
+        // The Finder adds the names as text.
+        Some(files) => vec![
+            ClipboardEntry::ExternalPaths(ExternalPaths(
+                files.split('|').map(PathBuf::from).collect(),
+            )),
+            ClipboardEntry::String(ClipboardString::new(files.to_string())),
+        ],
+        None => vec![ClipboardEntry::Image(Image::from_bytes(
+            ImageFormat::Png,
+            std::fs::read(what)?,
+        ))],
+    };
+    Ok(gpui_kit::ClipboardItem { entries })
 }
 
 static FAKE_INSTALLED: AtomicBool = AtomicBool::new(false);

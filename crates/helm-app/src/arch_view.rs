@@ -23,8 +23,8 @@ use helm_store::now_ms;
 use crate::app_state::AppState;
 use crate::arch::{ArchState, Architecture, architecture};
 use crate::arch_canvas::{
-    Arrow, CAPTION_ZOOM, CAPTIONED_ARROWS, Camera, Stage, clip, kind_color, kind_icon, placed,
-    stage,
+    Arrow, CAPTION_ZOOM, CAPTIONED_ARROWS, Camera, SIDE_WIDTH, Stage, clip, kind_color, kind_icon,
+    placed, stage,
 };
 use crate::diagram_view::{DiagramEvent, DiagramPlayer, shows_for};
 use crate::items::{self, icon};
@@ -43,7 +43,12 @@ pub enum ArchEvent {
         thread: Option<ThreadId>,
         text: String,
     },
+    /// Fill the window, or go back to the rail.
+    Full(bool),
 }
+
+/// How wide a list gets when it has the window, to stay easy to read.
+const LIST_WIDTH: f32 = 760.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -81,6 +86,8 @@ pub struct ArchPanel {
     folder: PathBuf,
     /// The folder is the project's own, where a map can be started.
     own: bool,
+    /// It fills the window: what's under the map in the rail is beside it.
+    full: bool,
     arch: Entity<Architecture>,
     /// Threads that can be opened from a decision.
     threads: HashSet<ThreadId>,
@@ -113,6 +120,7 @@ impl ArchPanel {
         Self {
             folder,
             own,
+            full: false,
             arch,
             threads: HashSet::new(),
             page: Page::Map,
@@ -127,6 +135,16 @@ impl ArchPanel {
             stage: Stage::default(),
             scene: None,
             _watch: watch,
+        }
+    }
+
+    /// It has the window to itself now, or is back in the rail.
+    pub fn set_full(&mut self, full: bool, cx: &mut Context<Self>) {
+        if self.full != full {
+            self.full = full;
+            // Where the picture was put is of no use at another size.
+            self.stage.fit();
+            cx.notify();
         }
     }
 
@@ -310,6 +328,7 @@ impl ArchPanel {
             .when(count > 0, |row| {
                 row.child(
                     h_flex()
+                        .debug_selector(|| "arch-problems".into())
                         .id("arch-problems")
                         .gap_1()
                         .pr_1()
@@ -325,7 +344,23 @@ impl ArchPanel {
                         }),
                 )
             })
+            .child(self.render_full_button(cx))
             .into_any_element()
+    }
+
+    fn render_full_button(&self, cx: &mut Context<Self>) -> Button {
+        let full = self.full;
+        let (icon, tip) = if full {
+            (IconName::Shrink, "Back to the rail (Esc)")
+        } else {
+            (IconName::Expand, "Full screen")
+        };
+        Button::new("arch-full")
+            .icon(Icon::new(icon))
+            .ghost()
+            .xsmall()
+            .tooltip(tip)
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(ArchEvent::Full(!full))))
     }
 
     /// Where on the map this is, when it isn't the top.
@@ -628,18 +663,46 @@ impl ArchPanel {
             .count()
     }
 
-    /// What's under the map: the flow's step, the selected component, or the
-    /// flows there are.
-    fn render_below(&self, map: &ArchMap, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let content = if let Some((id, step)) = &self.flow {
-            self.render_step(map, id, *step, cx)?
+    /// What goes with the map: the flow's step, the selected component, or
+    /// the flows there are.
+    fn render_details(&self, map: &ArchMap, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some((id, step)) = &self.flow {
+            self.render_step(map, id, *step, cx)
         } else if let Some(id) = &self.selected {
-            self.render_component(map, id, cx)?
+            self.render_component(map, id, cx)
         } else if !map.flows.is_empty() {
-            self.render_flows(map, cx)
+            Some(self.render_flows(map, cx))
         } else {
-            return None;
-        };
+            None
+        }
+    }
+
+    /// The details beside the map. They're always there, so that the map
+    /// stays as it is when something is selected.
+    fn render_beside(&self, map: &ArchMap, cx: &mut Context<Self>) -> AnyElement {
+        let content = self.render_details(map, cx).unwrap_or_else(|| {
+            div()
+                .text_xs()
+                .text_color(palette::subtle())
+                .child("Select a part to see what it does, its files and the decisions about it.")
+                .into_any_element()
+        });
+        div()
+            .id("arch-beside")
+            .flex_shrink_0()
+            .w(px(SIDE_WIDTH))
+            .h_full()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(palette::hairline())
+            .p_4()
+            .child(content)
+            .into_any_element()
+    }
+
+    /// The details under the map.
+    fn render_below(&self, map: &ArchMap, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let content = self.render_details(map, cx)?;
         Some(
             div()
                 .id("arch-below")
@@ -1074,8 +1137,7 @@ impl ArchPanel {
             .collect();
         items::rail_scroll(
             "arch-diagrams",
-            v_flex()
-                .gap_2()
+            self.list()
                 .children(cards)
                 .child(h_flex().pt_1().child(ask)),
         )
@@ -1121,6 +1183,9 @@ impl ArchPanel {
             .gap_1()
             .px_3()
             .pt_2()
+            .when(self.full, |bar| {
+                bar.pb_2().border_b_1().border_color(palette::hairline())
+            })
             .child(
                 Button::new("arch-diagram-close")
                     .icon(Icon::new(IconName::ArrowLeft))
@@ -1157,7 +1222,11 @@ impl ArchPanel {
             );
         let body = match self.open.as_ref().map(|open| &open.player) {
             Some(Ok(player)) => {
-                player.update(cx, |player, cx| player.set_loaded(loaded, cx));
+                let full = self.full;
+                player.update(cx, |player, cx| {
+                    player.set_loaded(loaded, cx);
+                    player.set_wide(full, cx);
+                });
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1238,9 +1307,16 @@ impl ArchPanel {
         }
         items::rail_scroll(
             "arch-decisions",
-            v_flex().gap_2().children(about).children(cards),
+            self.list().children(about).children(cards),
         )
         .into_any_element()
+    }
+
+    /// A list of cards, no wider than is easy to read.
+    fn list(&self) -> Div {
+        v_flex().gap_2().when(self.full, |list| {
+            list.w_full().max_w(px(LIST_WIDTH)).mx_auto()
+        })
     }
 
     fn render_decision(
@@ -1467,10 +1543,26 @@ impl ArchPanel {
 
 impl Render for ArchPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let loaded = match self.arch.read(cx).state(&self.folder) {
-            ArchState::Loading => return div().size_full().into_any_element(),
-            ArchState::Untracked { elsewhere } => return self.render_untracked(elsewhere, cx),
+        let state = self.arch.read(cx).state(&self.folder);
+        let loaded = match state {
             ArchState::Tracked(loaded) => loaded,
+            ArchState::Loading => return div().size_full().into_any_element(),
+            ArchState::Untracked { elsewhere } => {
+                let page = self.render_untracked(elsewhere, cx);
+                // There has to be a way back.
+                let back = self.full.then(|| {
+                    h_flex()
+                        .justify_end()
+                        .px_2()
+                        .py_1p5()
+                        .child(self.render_full_button(cx))
+                });
+                return v_flex()
+                    .size_full()
+                    .children(back)
+                    .child(div().flex_1().min_h_0().child(page))
+                    .into_any_element();
+            }
         };
         let map = &loaded.map;
         let body = match self.page {
@@ -1485,6 +1577,22 @@ impl Render for ArchPanel {
                 page.child(self.render_map_button(cx))
             })
             .into_any_element(),
+            Page::Map if self.full => {
+                let area = self.render_map(&loaded, cx);
+                div()
+                    .flex()
+                    .size_full()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .children(self.render_breadcrumb(map, cx))
+                            .child(area),
+                    )
+                    .child(self.render_beside(map, cx))
+                    .into_any_element()
+            }
             Page::Map => {
                 let area = self.render_map(&loaded, cx);
                 v_flex()

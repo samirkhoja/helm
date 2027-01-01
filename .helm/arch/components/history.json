@@ -1,0 +1,18 @@
+{
+  "name": "Past sessions",
+  "kind": "library",
+  "summary": "Finds where you decided something in Claude Code, Codex and Helm sessions, without a model.",
+  "paths": [
+    "crates/helm-history"
+  ],
+  "connections": [
+    {
+      "to": "delegate-rules",
+      "label": "makes moments for"
+    },
+    {
+      "to": "core",
+      "label": "reads Helm's own threads with"
+    }
+  ]
+}

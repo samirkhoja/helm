@@ -1,0 +1,8 @@
+{
+  "name": "Desktop app",
+  "kind": "app",
+  "summary": "The native Helm window: chat threads, swarms, boards and everything that runs them.",
+  "paths": [
+    "crates/helm-app"
+  ]
+}

@@ -3,8 +3,8 @@
 
 use serde_json::{Value, json};
 
-use helm_core::arch;
 use helm_core::swarm::ToolReply;
+use helm_core::{arch, board, cto};
 
 use crate::hub::Caller;
 
@@ -15,11 +15,23 @@ const SWARM_INSTRUCTIONS: &str = "Helm's swarm tools. You are one agent in a swa
 board (task_list, task_claim, task_complete) to coordinate, message_send to talk to other \
 agents or the human, and swarm_info to see who is doing what.";
 
+const ISSUE_INSTRUCTIONS: &str = "Helm's board. You work on one issue from it: issue_read shows \
+it, issue_ask gets a decision that isn't yours to make, and issue_complete or issue_stuck ends \
+your work.";
+
+const CTO_INSTRUCTIONS: &str = "Helm's records of what one person has chosen before. cto_lookup \
+searches them; the other tools are how your run ends.";
+
 fn instructions(caller: &Caller) -> String {
+    if caller.cto.is_some() {
+        return CTO_INSTRUCTIONS.into();
+    }
     let swarm = caller.member.is_some().then_some(SWARM_INSTRUCTIONS);
+    let issue = caller.issue.is_some().then_some(ISSUE_INSTRUCTIONS);
     let arch = caller.arch.is_some().then_some(arch::INSTRUCTIONS);
     swarm
         .into_iter()
+        .chain(issue)
         .chain(arch)
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -87,7 +99,7 @@ pub fn handle(caller: &Caller, message: &Value) -> Handling {
                         "inputSchema": tool.input_schema,
                     });
                     // So agents can look while they only plan.
-                    if tool.name == arch::READ {
+                    if matches!(tool.name, arch::READ | board::READ | cto::LOOKUP) {
                         entry["annotations"] = json!({ "readOnlyHint": true });
                     }
                     entry

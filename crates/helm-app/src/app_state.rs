@@ -7,16 +7,22 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+use async_channel::Receiver;
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui_kit::{App, AsyncApp, Global, Task};
-use helm_acp::{AgentLaunch, AgentOutput, SessionReady, SessionSetup, SignOut};
-use helm_core::{ConfigOption, ModelSettings};
+use helm_acp::{
+    AgentHandle, AgentLaunch, AgentOutput, Learned, SessionReady, SessionSetup, SignOut,
+    offered_commands,
+};
+use helm_core::{ConfigOption, ModelSettings, SlashCommand};
 use helm_harness::{
     Availability, Catalog, Cli, Environment, FetchOutcome, Harness, HarnessPrefs, RegistryCache,
     RegistryEntry, load_overrides, overrides_path, resolve_login_shell_env,
 };
 use helm_store::Store;
+
+use crate::slash_commands::KnownCommands;
 
 /// The setting that turns Xcode's tools for agents off ("off").
 const XCODE_TOOLS_KEY: &str = "tools.xcode";
@@ -27,10 +33,15 @@ const NOTIFICATIONS_KEY: &str = "notifications";
 const PREFS_KEY: &str = "harnesses";
 /// The setting that holds each agent's last offered settings.
 const AGENT_SETTINGS_KEY: &str = "agent-settings";
+const LEVELS_KEY: &str = "agent-levels";
 /// The setting that holds what each agent offers with each of its models.
 const MODEL_SETTINGS_KEY: &str = "agent-model-settings";
 /// The setting that lists the agents that can sign out.
 const SIGN_OUT_KEY: &str = "agent-sign-out";
+/// The setting that says which agents take pictures.
+const IMAGES_KEY: &str = "agent-images";
+/// The setting that holds [`KnownCommands`].
+const COMMANDS_KEY: &str = "agent-commands";
 /// The setting that holds the version of each agent Helm last saw.
 const VERSIONS_KEY: &str = "agent-versions";
 /// The setting that holds the size of each agent's context window.
@@ -38,6 +49,9 @@ const WINDOWS_KEY: &str = "agent-context-windows";
 /// How long Helm waits for an agent it starts only to learn its settings,
 /// or to sign out.
 const LEARN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an agent started only to learn its settings has to list its slash
+/// commands after that. Codex takes over two seconds to find its skills.
+const COMMANDS_TIMEOUT: Duration = Duration::from_secs(6);
 /// How stale the registry copy may get before Helm checks it at startup.
 const REGISTRY_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
@@ -72,6 +86,12 @@ pub struct AppState {
     /// it last started, so a new thread can show them before its agent runs.
     /// Saved between runs.
     agent_settings: HashMap<String, Vec<ConfigOption>>,
+    /// The same with the reasoning level the human last chose, for new threads
+    /// of theirs. Made from `agent_settings` and `levels`.
+    starting_settings: HashMap<String, Vec<ConfigOption>>,
+    /// The reasoning level the human last chose, by agent and model. Saved
+    /// between runs.
+    levels: HashMap<String, HashMap<String, String>>,
     /// What each agent offered with each of its models, by model, without
     /// the model setting: reasoning levels can differ between models. Saved
     /// between runs.
@@ -87,6 +107,12 @@ pub struct AppState {
     refreshed: HashSet<String>,
     /// Agents that said they can sign the user out. Saved between runs.
     can_sign_out: HashSet<String>,
+    /// Whether each agent takes pictures in a prompt, as its last session
+    /// said. Saved between runs.
+    images: HashMap<String, bool>,
+    /// The slash commands each agent offered, for threads whose agent isn't
+    /// running yet. Saved between runs.
+    commands: KnownCommands,
     /// Whether agents in Xcode projects get Xcode's tools.
     xcode_tools: bool,
     /// Whether agents keep the architecture map of repositories that have one.
@@ -115,6 +141,40 @@ pub struct HarnessStatus {
 pub type Install = Shared<Task<Result<(), String>>>;
 
 impl AppState {
+    /// Before anything is known or read.
+    fn new(store: Option<Store>) -> Self {
+        Self {
+            env: None,
+            catalog: Catalog::default(),
+            prefs: HarnessPrefs::default(),
+            listed: Rc::from([]),
+            status: HashMap::new(),
+            clis: HashMap::new(),
+            windows: HashMap::new(),
+            store,
+            registry: Vec::new(),
+            registry_checked: None,
+            registry_refreshing: false,
+            registry_error: None,
+            overrides_error: None,
+            installs: HashMap::new(),
+            install_errors: HashMap::new(),
+            agent_settings: HashMap::new(),
+            starting_settings: HashMap::new(),
+            levels: HashMap::new(),
+            model_settings: HashMap::new(),
+            versions: HashMap::new(),
+            learning: HashSet::new(),
+            refreshed: HashSet::new(),
+            can_sign_out: HashSet::new(),
+            images: HashMap::new(),
+            commands: KnownCommands::default(),
+            xcode_tools: true,
+            arch_tools: true,
+            notifications: true,
+        }
+    }
+
     pub fn xcode_tools(&self) -> bool {
         self.xcode_tools
     }
@@ -169,6 +229,48 @@ impl AppState {
             .get(harness)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    /// What a new thread of the human's starts with on `harness`: what the
+    /// agent last offered, on the reasoning level they last chose for that
+    /// model.
+    pub fn starting_settings(&self, harness: &str) -> &[ConfigOption] {
+        self.starting_settings
+            .get(harness)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The reasoning level the human last chose for a model of `harness`.
+    pub fn level_for(&self, harness: &str, model: &str) -> Option<&str> {
+        self.levels.get(harness)?.get(model).map(String::as_str)
+    }
+
+    /// The human chose a reasoning level: new threads on that model start
+    /// with it. Agents have defaults of their own, but those change with
+    /// their versions and models.
+    pub fn remember_level(&mut self, harness: &str, model: &str, level: &str) {
+        self.levels
+            .entry(harness.to_string())
+            .or_default()
+            .insert(model.to_string(), level.to_string());
+        self.refresh_starting(harness);
+        if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.levels)) {
+            store.set_setting(LEVELS_KEY, &json);
+        }
+    }
+
+    fn refresh_starting(&mut self, harness: &str) {
+        let mut options = self.agent_settings(harness).to_vec();
+        let model = helm_core::model_setting(&options)
+            .and_then(ConfigOption::current_value)
+            .unwrap_or_default();
+        let level = helm_core::reasoning_setting(&options)
+            .map(|setting| setting.id.clone())
+            .zip(self.level_for(harness, model).map(str::to_string));
+        // Kept only if it's still offered.
+        helm_core::keep_choices(&mut options, level.as_slice());
+        self.starting_settings.insert(harness.to_string(), options);
     }
 
     /// `harness`'s model setting as it last offered it, if it has one.
@@ -317,6 +419,7 @@ impl AppState {
         }
         self.agent_settings
             .insert(harness.to_string(), options.to_vec());
+        self.refresh_starting(harness);
         if let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.agent_settings))
         {
             store.set_setting(AGENT_SETTINGS_KEY, &json);
@@ -340,6 +443,41 @@ impl AppState {
                 (&self.store, serde_json::to_string(&self.can_sign_out))
         {
             store.set_setting(SIGN_OUT_KEY, &json);
+        }
+    }
+
+    /// Whether `harness` takes pictures in a prompt. `None` until Helm has
+    /// started it once.
+    pub fn takes_images(&self, harness: &str) -> Option<bool> {
+        self.images.get(harness).copied()
+    }
+
+    /// Keeps whether `harness` takes pictures, as a session of it said.
+    pub fn note_images(&mut self, harness: &str, takes: bool) {
+        if self.images.insert(harness.to_string(), takes) != Some(takes)
+            && let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.images))
+        {
+            store.set_setting(IMAGES_KEY, &json);
+        }
+    }
+
+    /// The slash commands `harness` last offered in `folder`, if it ran there.
+    pub fn commands_in(&self, harness: &str, folder: &Path) -> Option<&[SlashCommand]> {
+        self.commands.in_folder(harness, folder)
+    }
+
+    /// The slash commands `harness` likely offers in a folder it hasn't run in.
+    pub fn commands_anywhere(&self, harness: &str) -> Cow<'_, [SlashCommand]> {
+        self.commands.anywhere(harness)
+    }
+
+    /// Keeps the slash commands `harness` offers in `folder`, as a session
+    /// there said.
+    pub fn note_commands(&mut self, harness: &str, folder: &Path, commands: &[SlashCommand]) {
+        if self.commands.remember(harness, folder, commands)
+            && let (Some(store), Ok(json)) = (&self.store, serde_json::to_string(&self.commands))
+        {
+            store.set_setting(COMMANDS_KEY, &json);
         }
     }
 
@@ -555,6 +693,18 @@ impl AppState {
     }
 }
 
+/// The state without the environment, for tests: no agent can start.
+#[cfg(test)]
+pub fn init_for_tests(cx: &mut App) {
+    cx.set_global(AppState::new(None));
+}
+
+/// The same, with somewhere to save things.
+#[cfg(test)]
+pub fn init_with_store_for_tests(store: Store, cx: &mut App) {
+    cx.set_global(AppState::new(Some(store)));
+}
+
 pub fn init(cx: &mut App) {
     let store = open_store();
     if let Some(store) = store.clone() {
@@ -576,30 +726,10 @@ pub fn init(cx: &mut App) {
         .and_then(|cache| cache.load())
         .unwrap_or_default();
     let mut state = AppState {
-        env: None,
-        catalog: Catalog::default(),
         prefs,
-        listed: Rc::from([]),
-        status: HashMap::new(),
-        clis: HashMap::new(),
-        windows: HashMap::new(),
-        store,
         registry: cached.entries,
         registry_checked: cached.checked_at,
-        registry_refreshing: false,
-        registry_error: None,
-        overrides_error: None,
-        installs: HashMap::new(),
-        install_errors: HashMap::new(),
-        agent_settings: HashMap::new(),
-        model_settings: HashMap::new(),
-        versions: HashMap::new(),
-        learning: HashSet::new(),
-        refreshed: HashSet::new(),
-        can_sign_out: HashSet::new(),
-        xcode_tools: true,
-        arch_tools: true,
-        notifications: true,
+        ..AppState::new(store)
     };
     if let Some(store) = &state.store {
         state.xcode_tools = store
@@ -629,8 +759,26 @@ pub fn init(cx: &mut App) {
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
+        state.levels = store
+            .setting(LEVELS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
         state.can_sign_out = store
             .setting(SIGN_OUT_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        state.images = store
+            .setting(IMAGES_KEY)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        state.commands = store
+            .setting(COMMANDS_KEY)
             .ok()
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
@@ -647,6 +795,10 @@ pub fn init(cx: &mut App) {
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
+    }
+    let known: Vec<String> = state.agent_settings.keys().cloned().collect();
+    for harness in known {
+        state.refresh_starting(&harness);
     }
     state.rebuild();
     let stale = state
@@ -789,8 +941,24 @@ pub fn install_task(id: &str, env: Option<Environment>, cx: &mut App) -> Option<
 }
 
 /// Helm's data folder (`HELM_DATA_DIR`, or the platform's config folder).
+#[cfg(not(test))]
 pub fn data_dir() -> Option<PathBuf> {
     Some(helm_store::default_path()?.parent()?.to_path_buf())
+}
+
+/// A test keeps out of the real one.
+#[cfg(test)]
+pub fn data_dir() -> Option<PathBuf> {
+    Some(folder_for_tests().join("data"))
+}
+
+/// A folder of the running test's own, which goes away with it.
+#[cfg(test)]
+pub fn folder_for_tests() -> PathBuf {
+    thread_local! {
+        static FOLDER: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    FOLDER.with(|folder| folder.path().canonicalize().unwrap())
 }
 
 /// Where Helm installs agents it downloads: `<data>/harnesses`.
@@ -958,7 +1126,7 @@ pub fn with_api_keys(mut launch: AgentLaunch, keys: &[(String, String)]) -> Agen
 }
 
 /// Starts `harness` in `root`, only to learn the settings it offers with
-/// each of its models, when Helm hasn't seen them yet or not in this run; a
+/// each of its models and its slash commands, when Helm hasn't seen them yet or not in this run; a
 /// new thread shows them before its own agent starts with the first
 /// message. Nothing is installed for it, and an agent that needs sign-in is
 /// left alone until then. An adapter's agent can update itself while Helm
@@ -975,18 +1143,30 @@ pub fn learn_settings(harness: &Harness, root: &Path, cx: &mut App) {
     state.refreshed.insert(harness.id.clone());
     let (harness, root) = (harness.clone(), root.to_path_buf());
     cx.spawn(async move |cx| {
-        let learned = first_session(&harness, &root, cx).await;
-        cx.update(|cx| {
+        let session = first_session(&harness, &root, cx).await;
+        let agent = cx.update(|cx| {
             let state = cx.global_mut::<AppState>();
             state.learning.remove(&harness.id);
-            if let Some((ready, models)) = learned {
+            let agent = session.map(|session| {
+                let ready = session.ready;
                 state.note_version(&harness.id, ready.agent.version.as_deref());
                 state.remember_settings(&harness.id, &ready.config);
-                state.remember_models(&harness.id, models);
+                state.remember_models(&harness.id, session.learned.models);
                 state.note_sign_out(&harness.id, ready.agent.can_sign_out);
-            }
+                state.note_images(&harness.id, ready.agent.takes_images);
+                if let Some(commands) = &session.learned.commands {
+                    state.note_commands(&harness.id, &root, commands);
+                }
+                (session.handle, session.outputs)
+            });
             cx.refresh_windows();
+            agent
         });
+        // Its models don't wait for this: it may never list any.
+        if let Some((handle, outputs)) = agent {
+            learn_commands(&harness, &root, &outputs, cx).await;
+            handle.shutdown();
+        }
     })
     .detach();
     cx.refresh_windows();
@@ -1016,13 +1196,46 @@ fn learn_if_updated(harness: &Harness, root: &Path, cx: &mut App) {
     .detach();
 }
 
-/// Starts `harness` until its first session opens, and reports that and
-/// what it offers with each of its models.
-async fn first_session(
+/// An agent started only to learn about it, still running.
+struct FirstSession {
+    ready: SessionReady,
+    learned: Learned,
+    handle: AgentHandle,
+    outputs: Receiver<AgentOutput>,
+}
+
+/// Keeps the slash commands `harness` lists in `root` from now on, for a
+/// moment: an agent can list some at once and the rest when it finds them.
+async fn learn_commands(
     harness: &Harness,
     root: &Path,
+    outputs: &Receiver<AgentOutput>,
     cx: &mut AsyncApp,
-) -> Option<(SessionReady, ModelSettings)> {
+) {
+    let mut timer = cx.background_executor().timer(COMMANDS_TIMEOUT).fuse();
+    loop {
+        let output = futures::select_biased! {
+            output = outputs.recv().fuse() => output,
+            _ = timer => return,
+        };
+        match output {
+            Ok(AgentOutput::Events(events)) => {
+                if let Some(commands) = offered_commands(&events) {
+                    cx.update(|cx| {
+                        let state = cx.global_mut::<AppState>();
+                        state.note_commands(&harness.id, root, commands);
+                    });
+                }
+            }
+            Ok(AgentOutput::Failed { .. } | AgentOutput::Exited { .. }) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Starts `harness` until its first session opens, and reports that and
+/// what it offers with each of its models. It's left running.
+async fn first_session(harness: &Harness, root: &Path, cx: &mut AsyncApp) -> Option<FirstSession> {
     let env = environment(cx).await;
     let mut launch = agent_launch(harness, &env, root).ok()?;
     if let Some(cli) = find_cli(harness, &env, cx).await {
@@ -1047,20 +1260,30 @@ async fn first_session(
             }
         })
         .detach();
-    let mut session = None;
+    let mut commands = None;
     while let Ok(output) = outputs.recv().await {
         match output {
             AgentOutput::Ready(ready) => {
-                let models = helm_acp::learn_models(&handle, &outputs, &ready.config).await;
-                session = Some((ready, models));
-                break;
+                let mut learned = helm_acp::learn_models(&handle, &outputs, &ready.config).await;
+                learned.commands = learned.commands.or(commands);
+                return Some(FirstSession {
+                    ready,
+                    learned,
+                    handle,
+                    outputs,
+                });
             }
-            AgentOutput::Events(_) | AgentOutput::SignedIn => {}
+            AgentOutput::Events(events) => {
+                if let Some(listed) = offered_commands(&events) {
+                    commands = Some(listed.to_vec());
+                }
+            }
+            AgentOutput::SignedIn => {}
             _ => break,
         }
     }
     handle.shutdown();
-    session
+    None
 }
 
 /// Signs the user out of `harness`: Helm starts it on its own and asks it

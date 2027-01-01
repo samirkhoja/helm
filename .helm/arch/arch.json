@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "about": "The architecture map and decisions in Helm's Arch tab. Agents keep them up to date with Helm's tools."
+}

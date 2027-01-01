@@ -1,0 +1,45 @@
+{
+  "title": "Run a swarm with a lead",
+  "steps": [
+    {
+      "from": "window",
+      "to": "swarms",
+      "label": "You give a goal and pick the agents"
+    },
+    {
+      "from": "swarms",
+      "to": "threads",
+      "label": "Starts the lead's thread with the goal"
+    },
+    {
+      "from": "coding-agents",
+      "to": "mcp",
+      "label": "The lead plans tasks and spawns workers"
+    },
+    {
+      "from": "mcp",
+      "to": "swarms",
+      "label": "Passes on each call, with who's calling"
+    },
+    {
+      "from": "swarms",
+      "to": "swarm-rules",
+      "label": "Checks each call, one at a time"
+    },
+    {
+      "from": "window",
+      "to": "git",
+      "label": "Makes each worker a worktree and branch"
+    },
+    {
+      "from": "swarms",
+      "to": "threads",
+      "label": "Briefs the worker, and tells the lead when it's done"
+    },
+    {
+      "from": "swarms",
+      "to": "git",
+      "label": "Merges its branch when the lead asks and, by default, you agree"
+    }
+  ]
+}

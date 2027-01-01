@@ -1,0 +1,9 @@
+{
+  "name": "Agent runner",
+  "kind": "library",
+  "summary": "Finds, installs, starts and talks to coding agents.",
+  "paths": [
+    "crates/helm-acp",
+    "crates/helm-harness"
+  ]
+}

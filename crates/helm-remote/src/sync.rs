@@ -11,7 +11,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest;
-use helm_core::{Item, ThreadEvent, ThreadId, ToolCall, ToolContent, Transcript, TranscriptMeta};
+use helm_core::{
+    Attachment, Item, ThreadEvent, ThreadId, ToolCall, ToolContent, Transcript, TranscriptMeta,
+};
 use helm_remote_proto::{Bytes, Cursor, Push, Snapshot};
 use serde_json::Value;
 
@@ -157,8 +159,10 @@ fn join_events(last: &mut ThreadEvent, next: &ThreadEvent) -> bool {
 fn event_size(event: &ThreadEvent) -> usize {
     const REST: usize = 64;
     REST + match event {
-        ThreadEvent::UserPrompt { text, .. }
-        | ThreadEvent::UserMessageChunk { text }
+        ThreadEvent::UserPrompt {
+            text, attachments, ..
+        } => text.len() + attachments_size(attachments),
+        ThreadEvent::UserMessageChunk { text }
         | ThreadEvent::AgentMessageChunk { text, .. }
         | ThreadEvent::ThoughtChunk { text, .. }
         | ThreadEvent::Notice { text, .. } => text.len(),
@@ -168,13 +172,21 @@ fn event_size(event: &ThreadEvent) -> usize {
     }
 }
 
+/// What's attached is only named: a phone doesn't get the files.
+fn attachments_size(attachments: &[Attachment]) -> usize {
+    const EACH: usize = 512;
+    attachments.len() * EACH
+}
+
 fn item_size(item: &Item) -> usize {
     const REST: usize = 64;
     REST + match item {
-        Item::User { text, .. }
-        | Item::Agent { text, .. }
-        | Item::Thought { text, .. }
-        | Item::Notice { text, .. } => text.len(),
+        Item::User {
+            text, attachments, ..
+        } => text.len() + attachments_size(attachments),
+        Item::Agent { text, .. } | Item::Thought { text, .. } | Item::Notice { text, .. } => {
+            text.len()
+        }
         other => serde_json::to_vec(other).map_or(0, |json| json.len()),
     }
 }
@@ -523,12 +535,9 @@ impl Replica {
         first.map_or(Applied::Nothing, Applied::From)
     }
 
-    /// The prompt that started the turn that ends before `end`.
+    /// The first prompt of the turn that ends before `end`.
     fn turn_start(&self, end: usize) -> usize {
-        self.transcript.items()[..end]
-            .iter()
-            .rposition(|item| matches!(item, Item::User { .. }))
-            .unwrap_or(0)
+        self.transcript.last_turn_start(end).unwrap_or(0)
     }
 }
 
@@ -553,6 +562,7 @@ mod tests {
             turn,
             text: "go".into(),
             origin: TurnOrigin::User,
+            attachments: Vec::new(),
         }
     }
 

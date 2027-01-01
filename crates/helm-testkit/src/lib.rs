@@ -25,6 +25,22 @@
 //!   Helm's MCP tools, do the first one, and tell everyone. A lead's kickoff
 //!   (it mentions `worker_spawn`) plans two tasks and starts a worker for each.
 //! - `Your task from` (a worker's brief): write the task's file and complete it.
+//! - `Work on T` (an issue from a board): run the tests (asking permission),
+//!   write the issue's file and complete it. With `ask first` it asks for a
+//!   decision and waits for the answer; with `give up` it says it's stuck; with
+//!   `stop early` it has to be told to go on; and with `same file` it changes a
+//!   file others change too, so that branches conflict. A backquoted command in
+//!   the issue is asked for in place of `cargo test`.
+//! - `moments from the project` (a run that learns for the CTO): record a
+//!   principle for each message with "always" or "never" in it, and a decision
+//!   for each option that was picked, or note that it was seen again.
+//! - `An agent working on the project` (a question for the CTO): look it up,
+//!   pick the option a record names, or leave it to the human with a guess.
+//! - `It wants to run this` (a command for the CTO): allow `fmt`, refuse
+//!   `install`, leave the rest to the human.
+//! - `An agent finished this issue` (work for the CTO): find it good, but send
+//!   it back once when the issue says `needs work`, and leave it to the human
+//!   when it says `a matter of taste`.
 //! - A lead's delivery saying a worker finished: diff and merge its work, then
 //!   finish the swarm once every worker is merged.
 //! - `Tasks ready to claim` (a Helm note): claim the first task it can, run
@@ -34,8 +50,9 @@
 //!   permission, and report whether the edit was applied.
 //!
 //! Before any of these it says `Linked <name> <<uri>>` for each file the
-//! prompt links to (an ACP `resource_link`), and `Reminded.` when Helm's
-//! reminder to record architecture came with it.
+//! prompt links to (an ACP `resource_link`), `Saw <mime type>, <n> bytes` for
+//! each picture in it, and `Reminded.` when Helm's reminder to record
+//! architecture came with it.
 //!
 //! Environment switches: `FAKE_ACP_SKIP_TESTS=1` (peers don't ask to run
 //! tests), `FAKE_ACP_AUTH=1` (sign-in required; also `key` for an API key in
@@ -51,7 +68,12 @@
 //! `FAKE_ACP_WORKER_REASONING=<level>` (a lead lists the harnesses and starts
 //! its last worker on them, or without them if Helm refuses) and
 //! `FAKE_ACP_SLOW_START=<ms>` (a new session takes that long to open) and
-//! `FAKE_ACP_COMMANDS=1` (a new session offers a few slash commands).
+//! `FAKE_ACP_COMMANDS=1` (a new session offers a few slash commands) and
+//! `FAKE_ACP_IMAGES=1` (takes pictures in prompts; without it, a prompt with
+//! one is refused) and
+//! `FAKE_ACP_STEER=1` (takes messages while it works, the way Claude Code's
+//! and Codex's adapters do: at its next step in `slow`, `keep busy` and
+//! `follow a plan`; one with `refuse this` in it is turned down).
 //!
 //! The `helm-remote-cli` binary is a paired phone without the phone: the same
 //! core as the iPhone app, driven by lines on its standard input, with keys
@@ -78,6 +100,8 @@ pub mod keywords {
     /// Two minutes of steps, with a word on them now and then.
     pub const BUSY: &str = "keep busy";
     pub const SLOW: &str = "slow";
+    /// In a message sent while it works: it doesn't take it.
+    pub const REFUSE: &str = "refuse this";
     pub const CRASH: &str = "crash";
     pub const MAP: &str = "map it";
     /// How Helm's own prompt to map a repository starts.
@@ -89,6 +113,35 @@ pub mod keywords {
     pub const DELIVERY: &str = "<helm-messages>";
     pub const LEAD_KICKOFF: &str = "worker_spawn";
     pub const WORKER_BRIEF: &str = "Your task from";
+    /// How the prompt for an issue on a board starts.
+    pub const ISSUE_BRIEF: &str = "Work on T";
+    /// In an issue: ask for a decision before doing it.
+    pub const ISSUE_ASK: &str = "ask first";
+    pub const ISSUE_STUCK: &str = "give up";
+    /// In an issue: end the turn without finishing, until told to go on.
+    pub const ISSUE_STOP: &str = "stop early";
+    /// In an issue: change the file every such issue changes.
+    pub const ISSUE_CLASH: &str = "same file";
+    pub const ISSUE_ANSWER: &str = "The answer to your question";
+    pub const ISSUE_NUDGE: &str = "the issue isn't finished";
+    pub const ISSUE_BACK: &str = "wants changes";
+    pub const ISSUE_CONFLICT: &str = "Your work conflicts with";
+    pub const ISSUE_ON: &str = "Carry on";
+    /// In the prompt of a run that learns how the human decides.
+    pub const LEARN: &str = " moments from the project ";
+    /// In the prompt of a run that decides like them.
+    pub const DECIDE: &str = "An agent working on the project ";
+    /// In the prompt of a run that judges a command.
+    pub const JUDGE: &str = "It wants to run this in the issue's own folder:";
+    /// In the prompt of a run that looks at finished work.
+    pub const LOOK: &str = "An agent finished this issue in the project ";
+    /// In an issue that asks first: its question would be hard to undo.
+    pub const ISSUE_HARD: &str = "for good";
+    /// In an issue: its work is sent back once.
+    pub const ISSUE_NEEDS_WORK: &str = "needs work";
+    /// In an issue: its work is left to the human.
+    pub const ISSUE_UNSURE: &str = "a matter of taste";
+    pub const ISSUE_CHANGED: &str = "changed the answer to your question";
 }
 
 pub mod mcp {

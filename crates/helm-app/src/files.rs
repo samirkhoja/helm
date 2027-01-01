@@ -1,7 +1,8 @@
 //! The rail's Files tab (a lazy folder tree) and the read-only file preview.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::ActiveTheme as _;
@@ -16,7 +17,7 @@ use crate::items::{self, icon};
 use crate::theme::palette;
 
 /// Largest file the preview opens.
-const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 
 pub enum FilesEvent {
     Open(String),
@@ -183,6 +184,8 @@ pub struct FilePreview {
     path: String,
     /// Where the file is on disk, worked out once (for Reveal and Open).
     absolute: PathBuf,
+    /// When the file was last changed as of what's shown.
+    changed: Option<SystemTime>,
     lines: Result<Vec<SharedString>, String>,
     /// A Markdown file, rendered; `None` for any other file.
     markdown: Option<Entity<TextViewState>>,
@@ -194,8 +197,32 @@ pub struct FilePreview {
 }
 
 impl FilePreview {
+    /// The file `path` of the project in `root`.
     pub fn new(root: PathBuf, path: String, line: Option<u32>, cx: &mut Context<Self>) -> Self {
-        let text = helm_git::read_text_file(&root, &path, MAX_PREVIEW_BYTES)
+        let within = path.clone();
+        Self::read(root, &within, path, line, cx)
+    }
+
+    /// A file that isn't in the project, by its whole path.
+    pub fn outside(path: PathBuf, line: Option<u32>, cx: &mut Context<Self>) -> Self {
+        // Where a link leads: only that is in the folder it's in.
+        let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let name = real.file_name().unwrap_or_default().to_string_lossy();
+        let folder = real.parent().unwrap_or(&real).to_path_buf();
+        Self::read(folder, &name, path.display().to_string(), line, cx)
+    }
+
+    /// The file `within` the folder `root`, shown as `path`.
+    fn read(
+        root: PathBuf,
+        within: &str,
+        path: String,
+        line: Option<u32>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let absolute = helm_git::resolve_within(&root, within).unwrap_or_else(|_| root.clone());
+        let changed = changed_at(&absolute);
+        let text = helm_git::read_text_file(&root, within, MAX_PREVIEW_BYTES)
             .map_err(|error| error.to_string());
         let lines = text.as_ref().map_err(Clone::clone).map(|text| {
             text.lines()
@@ -214,10 +241,10 @@ impl FilePreview {
         if let Some(line) = line.filter(|line| *line > 0) {
             scroll.scroll_to_item(line as usize - 1, ScrollStrategy::Center);
         }
-        let absolute = helm_git::resolve_within(&root, &path).unwrap_or_else(|_| root.clone());
         Self {
             path,
             absolute,
+            changed,
             lines,
             markdown,
             // A search hit opens on its line, in the source.
@@ -226,6 +253,15 @@ impl FilePreview {
             scroll,
         }
     }
+
+    /// Whether the file is still as it's shown.
+    pub fn is_current(&self) -> bool {
+        self.changed == changed_at(&self.absolute)
+    }
+}
+
+fn changed_at(path: &Path) -> Option<SystemTime> {
+    path.metadata().ok()?.modified().ok()
 }
 
 fn is_markdown(path: &str) -> bool {
@@ -296,7 +332,7 @@ impl Render for FilePreview {
                 Button::new("preview-copy")
                     .icon(Icon::new(IconName::Copy))
                     .ghost()
-                    .tooltip("Copy relative path")
+                    .tooltip("Copy path")
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(relative.clone()))
                     }),
@@ -379,5 +415,35 @@ impl Render for FilePreview {
             .bg(palette::base())
             .child(header)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FilePreview;
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    #[gpui_kit::test]
+    fn a_file_outside_the_project_is_shown(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out.log");
+        std::fs::write(&file, "built\nsigned\n").unwrap();
+        let open = |path: std::path::PathBuf, cx: &mut TestAppContext| {
+            let view = cx.new(|cx| FilePreview::outside(path, Some(2), cx));
+            view.read_with(cx, |view, _| (view.path.clone(), view.lines.clone()))
+        };
+        let (path, lines) = open(file.clone(), cx);
+        assert_eq!(path, file.display().to_string());
+        assert_eq!(lines.unwrap(), ["built", "signed"]);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("last.log");
+            let other = tempfile::tempdir().unwrap();
+            let real = other.path().join("real.log");
+            std::fs::write(&real, "there").unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(open(link, cx).1.unwrap(), ["there"]);
+        }
+        assert!(open(dir.path().join("gone.log"), cx).1.is_err());
     }
 }

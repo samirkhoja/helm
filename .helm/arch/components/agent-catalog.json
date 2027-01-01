@@ -1,0 +1,15 @@
+{
+  "name": "Agent catalog",
+  "kind": "library",
+  "summary": "The agents Helm can run: built in, from the ACP registry with checked installs, or yours.",
+  "parent": "agent-runner",
+  "paths": [
+    "crates/helm-harness"
+  ],
+  "connections": [
+    {
+      "to": "acp-client",
+      "label": "makes launches for"
+    }
+  ]
+}

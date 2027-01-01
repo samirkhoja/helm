@@ -63,6 +63,9 @@ over exactly what's approved:
 - starting a swarm
 - changing a setting that could lift approvals (anything but the model and how
   it thinks)
+- merging a board's issue
+- switching on Auto or Delegate, and allowing a command on a board
+- changing, removing or settling what Delegate goes by, as it decides from that
 
 The signing keys are made in the phone's Secure Enclave, can't leave it, need
 Face ID or Touch ID for each use, and stop working when a face or finger is
@@ -95,6 +98,11 @@ only there. Input that's too long to send along is cut and says so, and
 only when everything that's asked for fits on it. Otherwise it leads to the
 whole request.
 
+The way back takes no signature: switching those off, taking an allowed command
+back, pausing a board. Nor does answering a question an agent asked, or overruling
+an answer Delegate gave: that's like writing to its thread. Overruling a command
+Delegate turned down allows it from then on, and so does take one.
+
 **What a phone can't do at all:** run commands itself, open files (other than
 the changes git lists), see or change credentials, sign in, or add agents.
 
@@ -126,6 +134,29 @@ and may be classical. It only covers metadata.
   requests as the computer. It doesn't add a sandbox.
 - **A sleeping or powered-off computer.** Helm can keep it from falling asleep
   while remote access is on. Closing a laptop's lid still puts it to sleep.
+
+## Boards and Delegate
+
+The lists hold a line for each issue on each board. The rest of an issue is asked
+for when it's opened. Its line has a `version`, a hash of all there is about it, so
+the phone knows when to ask again; Delegate has one for its decisions and records.
+What an issue's agent is doing comes with its thread, so the lists aren't sent
+again for every step.
+
+- The computer says which steps an issue offers (`IssueDetail::steps`) and checks
+  them again when one is asked for: the issue may have moved on.
+- What an issue runs on, when it has that of its own, comes twice: to change
+  (`IssueDetail::agent`) and in words (`runs_on`), since the phone may not know that
+  agent's models. Editing an issue replaces it along with the text.
+- A merge works as for a swarm: it names the commit and the files the phone showed.
+  If the work changed, nothing is merged, and the issue says to look again.
+- Those that wait for the human are marked in the lists rather than sent as a
+  `WaitingItem`. An app from before boards reads past them instead of failing.
+- An app that's newer than the computer finds no `delegate` in the lists, and shows
+  no boards.
+
+What Delegate learns from, "Forget everything", and starting to learn stay on the
+computer, where the page says what would be sent first.
 
 ## Staying in sync
 

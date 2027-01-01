@@ -1,0 +1,8 @@
+{
+  "name": "Helm's MCP server",
+  "kind": "service",
+  "summary": "Gives agents Helm's own tools: tasks, issues, the map and Delegate's answers.",
+  "paths": [
+    "crates/helm-mcp"
+  ]
+}

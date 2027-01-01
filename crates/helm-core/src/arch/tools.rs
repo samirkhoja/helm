@@ -63,6 +63,10 @@ yourself, and when you commit your work, commit what they changed there with it.
 pub const BRIEFING_MEMBER: &str = "\
 Record what a task changed before you call task_complete: it merges with your branch.";
 
+/// Added for an agent that works on a board's issue.
+pub const BRIEFING_ISSUE: &str = "\
+Record what your issue changed before you call issue_complete: it merges with your branch.";
+
 /// Added for a swarm's lead.
 pub const BRIEFING_LEAD: &str = "\
 Workers record what they change, and it merges with their work. Record only what you decide or \

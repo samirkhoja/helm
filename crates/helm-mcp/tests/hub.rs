@@ -7,9 +7,10 @@ use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{GenericFilePath, GenericNamespaced, Stream};
 use serde_json::{Value, json};
 
+use helm_core::cto::Job;
 use helm_core::swarm::{Swarm, SwarmAgent, SwarmKind, SwarmRole, ToolReply};
 use helm_core::{ProjectId, ThreadId};
-use helm_mcp::{Backend, Caller, HANDSHAKE, Hub, Member};
+use helm_mcp::{Backend, Caller, HANDSHAKE, Hub, IssueSeat, Member};
 
 /// A backend holding one swarm, the way the app's coordinator does.
 struct SwarmBackend {
@@ -79,6 +80,8 @@ fn setup(handles: &[String]) -> (Hub, Arc<SwarmBackend>, Vec<(Caller, String)>) 
                 handle: agent.handle.clone(),
                 role: agent.role,
             }),
+            issue: None,
+            cto: None,
         })
         .collect();
     let backend = Arc::new(SwarmBackend {
@@ -248,6 +251,8 @@ fn tools_follow_from_who_is_calling() {
         agent: "Fake agent".into(),
         arch: Some("/repo".into()),
         member: None,
+        issue: None,
+        cto: None,
     };
     let look = |caller: Caller| {
         let token = hub.register(caller).unwrap();
@@ -280,6 +285,39 @@ fn tools_follow_from_who_is_calling() {
     assert!(names.iter().all(|name| !name.starts_with("arch_")));
     assert!(!told.contains("arch_"));
     assert!(!client.call("arch_read", json!({})).0);
+
+    // On an issue from a board: its tools, and nothing of a swarm's.
+    let (_client, told, names, tools) = look(Caller {
+        arch: None,
+        issue: Some(IssueSeat {
+            project: ProjectId::new(),
+            number: 3,
+        }),
+        ..solo.clone()
+    });
+    assert_eq!(names, helm_core::board::TOOL_NAMES);
+    assert!(told.contains("issue_complete") && !told.contains("swarm"));
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+
+    // A run of the CTO's: its own tools only, whatever else it's given.
+    for (job, last) in [(Job::Learn, "cto_done"), (Job::Decide, "cto_answer")] {
+        let (mut client, told, names, tools) = look(Caller {
+            cto: Some(job),
+            ..solo.clone()
+        });
+        assert_eq!(names.first().unwrap(), "cto_lookup");
+        assert_eq!(names.last().unwrap(), last);
+        assert!(names.iter().all(|name| name.starts_with("cto_")));
+        assert!(told.contains("cto_lookup") && !told.contains("arch_"));
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        assert!(!client.call("arch_read", json!({})).0);
+    }
+    let (mut client, ..) = look(Caller {
+        cto: Some(Job::Decide),
+        ..solo.clone()
+    });
+    // One that decides can't add to what it decides from.
+    assert!(!client.call("cto_record", json!({})).0);
 
     // Both, when both hold.
     let (_client, told, names, _) = look(Caller {

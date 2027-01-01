@@ -1,0 +1,8 @@
+{
+  "name": "Git",
+  "kind": "library",
+  "summary": "Status, diffs, commits, worktrees and merges through the git command line.",
+  "paths": [
+    "crates/helm-git"
+  ]
+}

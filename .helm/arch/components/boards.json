@@ -1,0 +1,43 @@
+{
+  "name": "Board runner",
+  "kind": "module",
+  "summary": "Works through a project's issues: a worktree and agent for each, up to your merge.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/boards.rs",
+    "crates/helm-app/src/board_view.rs",
+    "crates/helm-app/src/board_view",
+    "crates/helm-app/src/workspace/board.rs",
+    "docs/design/board.md"
+  ],
+  "connections": [
+    {
+      "to": "board-rules",
+      "label": "decides with"
+    },
+    {
+      "to": "threads",
+      "label": "prompts and watches"
+    },
+    {
+      "to": "delegate",
+      "label": "refers decisions to"
+    },
+    {
+      "to": "swarms",
+      "label": "shares merging with"
+    },
+    {
+      "to": "map-files",
+      "label": "pauses map writes in"
+    },
+    {
+      "to": "git",
+      "label": "works on branches with"
+    },
+    {
+      "to": "store",
+      "label": "saves to"
+    }
+  ]
+}

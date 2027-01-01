@@ -1,25 +1,31 @@
 //! The per-agent connection actor.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema as acp;
-use agent_client_protocol::{Agent, ByteStreams, Client};
+use agent_client_protocol::{Agent, ByteStreams, Client, UntypedMessage};
 use async_channel::{Receiver, Sender};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use blocking::Unblock;
-use futures::FutureExt as _;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt as _, StreamExt as _};
 use helm_core::{
-    ConfigCategory, ConfigOption, LEGACY_MODE_OPTION_ID, PermissionRequest, StopReason, ThreadEvent,
+    ConfigCategory, ConfigOption, LEGACY_MODE_OPTION_ID, LEGACY_MODEL_OPTION_ID, NoticeSeverity,
+    PermissionRequest, StopReason, ThreadEvent,
 };
 
 use crate::normalize::{
-    config_options, legacy_modes, normalize_update, permission_choices, stop_reason, tool_patch,
-    turn_usage,
+    LegacyModels, config_options, legacy_models, legacy_modes, normalize_update,
+    permission_choices, stop_reason, tool_patch, turn_usage, with_legacy,
 };
 
 use crate::process::{AgentLaunch, AgentProcess};
@@ -27,12 +33,15 @@ use crate::process::{AgentLaunch, AgentProcess};
 /// Commands the app sends to a running agent.
 #[derive(Clone, Debug)]
 pub enum AgentCommand {
-    /// Start a turn. Prompts sent while a turn runs are queued until it ends.
-    /// `files` go with the text as ACP `resource_link` blocks.
-    Prompt {
-        turn: u32,
-        text: String,
-        files: Vec<FileLink>,
+    /// Start a turn with one or more messages. Prompts sent while a turn runs
+    /// are queued until it ends.
+    Prompt { turn: u32, messages: Vec<Message> },
+    /// Give the agent more messages in the turn under way, which it reads at
+    /// its next step. Only for an agent that [takes them](AgentInfo::can_steer);
+    /// `ids` come back in [`AgentOutput::Steered`], which says how it went.
+    Steer {
+        ids: Vec<u64>,
+        messages: Vec<Message>,
     },
     /// Cancel the running turn, if any.
     Cancel,
@@ -52,13 +61,43 @@ pub enum AgentCommand {
     Shutdown,
 }
 
+/// A message for the agent: its text, and the files that go with it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    pub files: Vec<FileLink>,
+}
+
+/// How messages sent into a turn went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Steered {
+    /// The agent has them, in the turn under way.
+    Joined,
+    /// There was no turn to join: it had just ended. They weren't taken.
+    NoTurn,
+    /// It didn't take them, and why.
+    Refused(String),
+}
+
 /// A file sent with a prompt, as an ACP `resource_link` the agent can read.
+/// Every agent takes those.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileLink {
     /// Where the file is: absolute.
     pub path: PathBuf,
     /// Its size in bytes, when known.
     pub size: Option<u64>,
+    /// For a picture: what an agent that takes images gets to see, ahead of
+    /// the link that says where it is.
+    pub image: Option<ImageFile>,
+}
+
+/// A picture as an agent gets it, as ACP `image` content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageFile {
+    pub path: PathBuf,
+    /// Such as `image/png`.
+    pub mime_type: String,
 }
 
 impl FileLink {
@@ -66,6 +105,7 @@ impl FileLink {
         Self {
             path: path.into(),
             size: None,
+            image: None,
         }
     }
 
@@ -73,28 +113,71 @@ impl FileLink {
     pub fn uri(&self) -> Option<String> {
         file_uri(&self.path)
     }
+
+    fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
 }
 
 fn file_uri(path: &Path) -> Option<String> {
     url::Url::from_file_path(path).ok().map(String::from)
 }
 
-/// The content of a prompt: the text, then a link to each file.
-fn prompt_blocks(text: String, files: &[FileLink]) -> Vec<acp::ContentBlock> {
-    let mut blocks = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
-    blocks.extend(files.iter().filter_map(|file| {
-        let uri = file.uri()?;
-        let name = file
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| file.path.display().to_string());
-        let size = file.size.and_then(|size| i64::try_from(size).ok());
-        Some(acp::ContentBlock::ResourceLink(
-            acp::ResourceLink::new(name, uri).size(size),
-        ))
-    }));
-    blocks
+/// The content of a prompt with several messages, each as
+/// [`prompt_blocks`] has it. Blocking.
+fn message_blocks(
+    messages: Vec<Message>,
+    takes_images: bool,
+) -> (Vec<acp::ContentBlock>, Vec<String>) {
+    let mut blocks = Vec::new();
+    let mut unread = Vec::new();
+    for Message { text, files } in messages {
+        let (its_blocks, its_unread) = prompt_blocks(text, &files, takes_images);
+        blocks.extend(its_blocks);
+        unread.extend(its_unread);
+    }
+    (blocks, unread)
+}
+
+/// The content of a prompt: the text, if any, then a link to each file,
+/// with the picture itself before its link for an agent that takes images.
+/// Also says which pictures couldn't be read. Blocking.
+fn prompt_blocks(
+    text: String,
+    files: &[FileLink],
+    takes_images: bool,
+) -> (Vec<acp::ContentBlock>, Vec<String>) {
+    let mut blocks = Vec::new();
+    let mut unread = Vec::new();
+    // Models refuse an empty text.
+    if !text.is_empty() || files.is_empty() {
+        blocks.push(acp::ContentBlock::Text(acp::TextContent::new(text)));
+    }
+    for file in files {
+        let uri = file.uri();
+        if takes_images && let Some(image) = &file.image {
+            match std::fs::read(&image.path) {
+                Ok(bytes) => blocks.push(acp::ContentBlock::Image(
+                    acp::ImageContent::new(BASE64.encode(bytes), image.mime_type.clone())
+                        .uri(uri.clone()),
+                )),
+                Err(error) => unread.push(format!(
+                    "Helm couldn't read “{}” ({error}), so the agent got only a link to it.",
+                    file.name()
+                )),
+            }
+        }
+        if let Some(uri) = uri {
+            let size = file.size.and_then(|size| i64::try_from(size).ok());
+            blocks.push(acp::ContentBlock::ResourceLink(
+                acp::ResourceLink::new(file.name(), uri).size(size),
+            ));
+        }
+    }
+    (blocks, unread)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,6 +189,10 @@ pub struct AgentInfo {
     pub auth_methods: Vec<AuthChoice>,
     /// It can sign the user out ([`sign_out`]).
     pub can_sign_out: bool,
+    /// It takes pictures in a prompt. One that doesn't gets a link to each.
+    pub takes_images: bool,
+    /// It takes messages while it works ([`AgentCommand::Steer`]).
+    pub can_steer: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -140,6 +227,17 @@ pub struct PendingPermission {
 }
 
 impl PendingPermission {
+    /// A request whose answer goes to `reply`, once.
+    pub fn new(
+        request: PermissionRequest,
+        reply: impl FnOnce(Option<String>) + Send + 'static,
+    ) -> Self {
+        Self {
+            request,
+            reply: Some(Box::new(reply)),
+        }
+    }
+
     /// Answers with the chosen option, or `None` to cancel.
     pub fn respond(mut self, option_id: Option<String>) {
         if let Some(reply) = self.reply.take() {
@@ -182,6 +280,9 @@ pub enum AgentOutput {
     },
     /// A mid-session [`AgentCommand::Authenticate`] succeeded.
     SignedIn,
+    /// How an [`AgentCommand::Steer`] went. Always before the end of the turn
+    /// it was for.
+    Steered { ids: Vec<u64>, outcome: Steered },
     /// The connection failed (startup error, authentication required, protocol error).
     Failed {
         message: String,
@@ -339,6 +440,13 @@ pub struct AgentHandle {
 }
 
 impl AgentHandle {
+    /// A handle to the process `pid`, and the commands sent with it: the end
+    /// a connection reads.
+    pub fn channel(pid: u32) -> (Self, Receiver<AgentCommand>) {
+        let (commands, sent) = async_channel::unbounded();
+        (Self { commands, pid }, sent)
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -352,18 +460,25 @@ impl AgentHandle {
         self.prompt_with_files(turn, text, Vec::new())
     }
 
-    /// Sends `text` with a link to each of `files`.
+    /// Sends `text` with `files` (see [`FileLink`]).
     pub fn prompt_with_files(
         &self,
         turn: u32,
         text: impl Into<String>,
         files: Vec<FileLink>,
     ) -> bool {
-        self.send(AgentCommand::Prompt {
-            turn,
-            text: text.into(),
-            files,
-        })
+        let text = text.into();
+        self.prompt_with_messages(turn, vec![Message { text, files }])
+    }
+
+    /// Starts a turn with several messages at once.
+    pub fn prompt_with_messages(&self, turn: u32, messages: Vec<Message>) -> bool {
+        self.send(AgentCommand::Prompt { turn, messages })
+    }
+
+    /// Sends messages into the turn under way (see [`AgentCommand::Steer`]).
+    pub fn steer(&self, ids: Vec<u64>, messages: Vec<Message>) -> bool {
+        self.send(AgentCommand::Steer { ids, messages })
     }
 
     pub fn cancel(&self) -> bool {
@@ -443,8 +558,7 @@ pub fn start(
     impl Future<Output = ()> + Send + 'static,
 )> {
     let (process, pipes) = AgentProcess::spawn(&launch)?;
-    let pid = launch_pid(&process);
-    let (command_tx, command_rx) = async_channel::unbounded();
+    let (handle, command_rx) = AgentHandle::channel(launch_pid(&process));
     let (output_tx, output_rx) = async_channel::unbounded();
     let cwd = launch.cwd.clone();
     let shared = Shared::default();
@@ -464,7 +578,13 @@ pub fn start(
                         if shared.replaying.load(Ordering::SeqCst) {
                             return Ok(());
                         }
-                        let events = normalize_update(notification.update);
+                        let mut events = normalize_update(notification.update);
+                        for event in &mut events {
+                            if let ThreadEvent::ConfigOptions { options } = event {
+                                let now = shared.offered.get();
+                                *options = with_legacy(std::mem::take(options), &now);
+                            }
+                        }
                         shared.offered.follow(&events);
                         if !events.is_empty() {
                             let _ = output.try_send(AgentOutput::Events(events));
@@ -544,14 +664,7 @@ pub fn start(
         let _ = output_tx.send(message).await;
     };
 
-    Ok((
-        AgentHandle {
-            commands: command_tx,
-            pid,
-        },
-        output_rx,
-        driver,
-    ))
+    Ok((handle, output_rx, driver))
 }
 
 fn launch_pid(process: &AgentProcess) -> u32 {
@@ -581,7 +694,10 @@ async fn run_session(
         load_session: init.agent_capabilities.load_session,
         auth_methods: auth_choices(&init.auth_methods),
         can_sign_out: init.agent_capabilities.auth.logout.is_some(),
+        takes_images: init.agent_capabilities.prompt_capabilities.image,
+        can_steer: can_steer(init.meta.as_ref()),
     };
+    let takes_images = agent.takes_images;
 
     let can_resume = init
         .agent_capabilities
@@ -608,7 +724,7 @@ async fn run_session(
         })
         .map(|method| method.id.clone());
     let mut deferred: std::collections::VecDeque<AgentCommand> = Default::default();
-    let (session_id, offered_options, modes, origin) = loop {
+    let (session_id, offered_options, modes, models, origin) = loop {
         let opened = match resume.clone() {
             Some(id) => {
                 reopen_session(
@@ -630,20 +746,18 @@ async fn run_session(
         if let Some(opened) = opened {
             break opened;
         }
-        match connection
-            .send_request(
-                acp::NewSessionRequest::new(cwd.clone())
-                    .mcp_servers(servers.clone())
-                    .system_prompt(system_prompt.clone()),
-            )
-            .block_task()
-            .await
-        {
-            Ok(session) => {
+        let request = acp::NewSessionRequest::new(cwd.clone())
+            .mcp_servers(servers.clone())
+            .system_prompt(system_prompt.clone());
+        let session: Result<(acp::NewSessionResponse, _), _> =
+            open_session(&connection, "session/new", &request).await;
+        match session {
+            Ok((session, models)) => {
                 break (
                     session.session_id,
                     session.config_options,
                     session.modes,
+                    models,
                     SessionOrigin::New,
                 );
             }
@@ -703,6 +817,11 @@ async fn run_session(
     {
         config.push(legacy_modes(modes));
     }
+    if let Some(models) = models.and_then(legacy_models)
+        && helm_core::model_setting(&config).is_none()
+    {
+        config.push(models);
+    }
     shared.offered.set(config.clone());
     let _ = output.try_send(AgentOutput::Ready(SessionReady {
         session_id: session_id.0.to_string(),
@@ -726,25 +845,85 @@ async fn run_session(
             },
         };
         match command {
-            AgentCommand::Prompt { turn, text, files } => {
-                let request =
-                    acp::PromptRequest::new(session_id.clone(), prompt_blocks(text, &files));
+            AgentCommand::Prompt { turn, messages } => {
+                let blocks = read_messages(messages, takes_images, &output).await;
+                let request = acp::PromptRequest::new(session_id.clone(), blocks);
                 let prompt = connection.send_request(request).block_task().fuse();
                 futures::pin_mut!(prompt);
+                let mut steers = FuturesUnordered::new();
+                let mut unanswered: Vec<Vec<u64>> = Vec::new();
+                // Settings changed meanwhile, one after the other: what one
+                // offers can depend on the one before. They don't wait for the
+                // turn: it may be waiting itself, for an approval that another
+                // mode is meant to save.
+                let mut changes = VecDeque::new();
+                let mut changing = FuturesUnordered::new();
+                let change = |(option_id, value, shown): (String, String, Option<ConfigOption>)| {
+                    let (connection, session_id) = (&connection, &session_id);
+                    let offered = &shared.offered;
+                    async move {
+                        let shown = shown.as_ref();
+                        set_config(connection, session_id, offered, &option_id, &value, shown).await
+                    }
+                };
+                let answered = |unanswered: &mut Vec<Vec<u64>>, ids: Vec<u64>, outcome| {
+                    unanswered.retain(|other| *other != ids);
+                    let _ = output.try_send(AgentOutput::Steered { ids, outcome });
+                };
                 let result = loop {
                     futures::select! {
                         result = prompt => break result,
+                        (ids, outcome) = steers.select_next_some() => {
+                            answered(&mut unanswered, ids, outcome);
+                        }
+                        events = changing.select_next_some() => {
+                            let _ = output.try_send(AgentOutput::Events(events));
+                            changing.extend(changes.pop_front().map(&change));
+                        }
                         command = commands.recv().fuse() => match command {
                             Ok(AgentCommand::Cancel) => {
                                 connection.send_notification(
                                     acp::CancelNotification::new(session_id.clone()),
                                 )?;
                             }
+                            Ok(AgentCommand::Steer { ids, messages }) => {
+                                unanswered.push(ids.clone());
+                                let (connection, session_id) = (&connection, &session_id);
+                                let output = &output;
+                                steers.push(async move {
+                                    let blocks =
+                                        read_messages(messages, takes_images, output).await;
+                                    (ids, steer(connection, session_id, blocks).await)
+                                });
+                            }
+                            Ok(AgentCommand::SetConfig { option_id, value, shown }) => {
+                                changes.push_back((option_id, value, shown));
+                                if changing.is_empty() {
+                                    changing.extend(changes.pop_front().map(&change));
+                                }
+                            }
                             Ok(AgentCommand::Shutdown) | Err(_) => return Ok(()),
                             Ok(other) => deferred.push_back(other),
                         },
                     }
                 };
+                // Whether a message made it into the turn is told before the
+                // turn's end, so that it goes with the next one if it didn't.
+                if !steers.is_empty() {
+                    let late = blocking::unblock(|| std::thread::sleep(STEER_GRACE)).fuse();
+                    futures::pin_mut!(late);
+                    while !steers.is_empty() {
+                        futures::select! {
+                            (ids, outcome) = steers.select_next_some() => {
+                                answered(&mut unanswered, ids, outcome);
+                            }
+                            _ = late => break,
+                        }
+                    }
+                }
+                for ids in std::mem::take(&mut unanswered) {
+                    answered(&mut unanswered, ids, Steered::NoTurn);
+                }
                 let usage = result
                     .as_ref()
                     .ok()
@@ -791,8 +970,24 @@ async fn run_session(
                         error: None,
                     });
                 }
+                // Settings the agent hasn't answered about go first of what
+                // comes next.
+                while !changing.is_empty() {
+                    futures::select! {
+                        events = changing.select_next_some() => {
+                            let _ = output.try_send(AgentOutput::Events(events));
+                            changing.extend(changes.pop_front().map(&change));
+                        }
+                        _ = connection.incoming_closed().fuse() => return Ok(()),
+                    }
+                }
             }
             AgentCommand::Cancel => {}
+            // The turn it was for has ended.
+            AgentCommand::Steer { ids, .. } => {
+                let outcome = Steered::NoTurn;
+                let _ = output.try_send(AgentOutput::Steered { ids, outcome });
+            }
             AgentCommand::Authenticate { method_id } => {
                 match connection
                     .send_request(acp::AuthenticateRequest::new(method_id))
@@ -831,6 +1026,68 @@ async fn run_session(
     }
 }
 
+/// The messages as a prompt's content. What couldn't be read is said in the
+/// thread.
+async fn read_messages(
+    messages: Vec<Message>,
+    takes_images: bool,
+    output: &Sender<AgentOutput>,
+) -> Vec<acp::ContentBlock> {
+    let (blocks, unread) = blocking::unblock(move || message_blocks(messages, takes_images)).await;
+    if !unread.is_empty() {
+        let notes = unread.into_iter().map(|text| ThreadEvent::Notice {
+            severity: NoticeSeverity::Warning,
+            text,
+        });
+        let _ = output.try_send(AgentOutput::Events(notes.collect()));
+    }
+    blocks
+}
+
+/// The request that sends messages into a running turn. It isn't part of ACP
+/// itself: the adapters for Claude Code and Codex agreed on it, and an agent
+/// that has it says so in `initialize` (`_meta.steering.supported`).
+const STEER_METHOD: &str = "_session/steering";
+
+/// How long after a turn ends Helm waits to hear whether a message sent into
+/// it was taken. Agents answer at once.
+const STEER_GRACE: Duration = Duration::from_secs(2);
+
+fn can_steer(meta: Option<&acp::Meta>) -> bool {
+    meta.and_then(|meta| meta.get("steering"))
+        .and_then(|steering| steering.get("supported"))
+        .and_then(|supported| supported.as_bool())
+        .unwrap_or(false)
+}
+
+async fn steer(
+    connection: &ConnectionTo<Agent>,
+    session_id: &acp::SessionId,
+    prompt: Vec<acp::ContentBlock>,
+) -> Steered {
+    let request = UntypedMessage::new(
+        STEER_METHOD,
+        serde_json::json!({
+            "sessionId": session_id,
+            "prompt": prompt,
+            // With no turn to join, Helm starts one itself, to follow it.
+            "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+        }),
+    );
+    let answer = match request {
+        Ok(request) => connection.send_request(request).block_task().await,
+        Err(error) => Err(error),
+    };
+    match answer {
+        Ok(answer) => match answer.get("outcome").and_then(|outcome| outcome.as_str()) {
+            Some("injected" | "startedNewTurn") => Steered::Joined,
+            Some("promptRequired") => Steered::NoTurn,
+            _ => Steered::Refused(String::new()),
+        },
+        Err(error) => Steered::Refused(error.message),
+    }
+}
+
 /// Chooses `value` for `option_id`, if the session offers it, and says how
 /// that went: the agent's settings as they are now, and a note when the
 /// choice wasn't made.
@@ -843,7 +1100,7 @@ async fn set_config(
     shown: Option<&ConfigOption>,
 ) -> Vec<ThreadEvent> {
     let warning = |text: String| ThreadEvent::Notice {
-        severity: helm_core::NoticeSeverity::Warning,
+        severity: NoticeSeverity::Warning,
         text,
     };
     let now = offered.get();
@@ -883,6 +1140,27 @@ async fn set_config(
             ))],
         };
     }
+    if option_id == LEGACY_MODEL_OPTION_ID {
+        let chosen = serde_json::json!({ "sessionId": session_id, "modelId": value });
+        let answer = match UntypedMessage::new("session/set_model", chosen) {
+            Ok(request) => connection.send_request(request).block_task().await,
+            Err(error) => Err(error),
+        };
+        return match answer {
+            Ok(_) => {
+                let event = ThreadEvent::ConfigValueChanged {
+                    option_id,
+                    value: value.to_string(),
+                };
+                offered.follow(std::slice::from_ref(&event));
+                vec![event]
+            }
+            Err(error) => vec![warning(format!(
+                "Could not change the model: {}",
+                error.message
+            ))],
+        };
+    }
     match connection
         .send_request(acp::SetSessionConfigOptionRequest::new(
             session_id.clone(),
@@ -893,7 +1171,7 @@ async fn set_config(
         .await
     {
         Ok(response) => {
-            let options = config_options(response.config_options);
+            let options = with_legacy(config_options(response.config_options), &now);
             let ignored = helm_core::check_applied(&options, &option_id, value, shown);
             offered.set(options.clone());
             let mut events = vec![ThreadEvent::ConfigOptions { options }];
@@ -969,8 +1247,26 @@ type OpenedSession = (
     acp::SessionId,
     Option<Vec<acp::SessionConfigOption>>,
     Option<acp::SessionModeState>,
+    Option<LegacyModels>,
     SessionOrigin,
 );
+
+/// Sends one of the requests that open a session. The protocol no longer has
+/// the models that some agents still list beside it, so they're read here.
+async fn open_session<R: serde::de::DeserializeOwned>(
+    connection: &ConnectionTo<Agent>,
+    method: &'static str,
+    request: &impl serde::Serialize,
+) -> Result<(R, Option<LegacyModels>), agent_client_protocol::Error> {
+    let request = UntypedMessage::new(method, request)?;
+    let answer = connection.send_request(request).block_task().await?;
+    let models = answer
+        .get("models")
+        .and_then(|models| serde_json::from_value(models.clone()).ok());
+    let session = serde_json::from_value(answer)
+        .map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()))?;
+    Ok((session, models))
+}
 
 struct Reopen<'a> {
     can_resume: bool,
@@ -988,20 +1284,18 @@ async fn reopen_session(
     replaying: &AtomicBool,
 ) -> Option<OpenedSession> {
     if reopen.can_resume {
-        match connection
-            .send_request(
-                acp::ResumeSessionRequest::new(id.clone(), cwd.to_path_buf())
-                    .mcp_servers(reopen.servers.to_vec())
-                    .system_prompt(reopen.system_prompt.clone()),
-            )
-            .block_task()
-            .await
-        {
-            Ok(resumed) => {
+        let request = acp::ResumeSessionRequest::new(id.clone(), cwd.to_path_buf())
+            .mcp_servers(reopen.servers.to_vec())
+            .system_prompt(reopen.system_prompt.clone());
+        let resumed: Result<(acp::ResumeSessionResponse, _), _> =
+            open_session(connection, "session/resume", &request).await;
+        match resumed {
+            Ok((resumed, models)) => {
                 return Some((
                     acp::SessionId::new(id),
                     resumed.config_options,
                     resumed.modes,
+                    models,
                     SessionOrigin::Resumed,
                 ));
             }
@@ -1010,21 +1304,19 @@ async fn reopen_session(
     }
     if reopen.can_load {
         replaying.store(true, Ordering::SeqCst);
-        let loaded = connection
-            .send_request(
-                acp::LoadSessionRequest::new(id.clone(), cwd.to_path_buf())
-                    .mcp_servers(reopen.servers.to_vec())
-                    .system_prompt(reopen.system_prompt.clone()),
-            )
-            .block_task()
-            .await;
+        let request = acp::LoadSessionRequest::new(id.clone(), cwd.to_path_buf())
+            .mcp_servers(reopen.servers.to_vec())
+            .system_prompt(reopen.system_prompt.clone());
+        let loaded: Result<(acp::LoadSessionResponse, _), _> =
+            open_session(connection, "session/load", &request).await;
         replaying.store(false, Ordering::SeqCst);
         match loaded {
-            Ok(loaded) => {
+            Ok((loaded, models)) => {
                 return Some((
                     acp::SessionId::new(id),
                     loaded.config_options,
                     loaded.modes,
+                    models,
                     SessionOrigin::Loaded,
                 ));
             }
@@ -1073,20 +1365,27 @@ async fn wait_for_sign_in(
 
 #[cfg(test)]
 mod tests {
-    use super::{FileLink, acp, prompt_blocks, provider_variable};
+    use serde_json::json;
+
+    use super::{
+        FileLink, ImageFile, Message, acp, can_steer, message_blocks, prompt_blocks,
+        provider_variable,
+    };
 
     #[test]
     fn a_prompt_is_its_text_then_a_link_per_file() {
-        let blocks = prompt_blocks(
+        let (blocks, unread) = prompt_blocks(
             "look at @src/main.rs".into(),
             &[
                 FileLink {
-                    path: "/work/my project/src/main.rs".into(),
                     size: Some(120),
+                    ..FileLink::new("/work/my project/src/main.rs")
                 },
                 FileLink::new("/work/notes.md"),
             ],
+            true,
         );
+        assert!(unread.is_empty());
         assert_eq!(blocks.len(), 3);
         let acp::ContentBlock::Text(text) = &blocks[0] else {
             panic!("text first: {blocks:?}");
@@ -1106,9 +1405,88 @@ mod tests {
     }
 
     #[test]
+    fn several_messages_keep_their_files_beside_them() {
+        let message = |text: &str, file: &str| Message {
+            text: text.into(),
+            files: vec![FileLink::new(file)],
+        };
+        let messages = vec![message("look", "/work/a.md"), message("and", "/work/b.md")];
+        let (blocks, _) = message_blocks(messages, true);
+        let order: Vec<&str> = blocks
+            .iter()
+            .map(|block| match block {
+                acp::ContentBlock::Text(text) => text.text.as_str(),
+                acp::ContentBlock::ResourceLink(link) => link.name.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(order, ["look", "a.md", "and", "b.md"]);
+    }
+
+    #[test]
+    fn an_agent_says_whether_it_takes_messages_while_it_works() {
+        let says = |meta: serde_json::Value| can_steer(meta.as_object());
+        assert!(says(json!({ "steering": { "supported": true } })));
+        assert!(!says(json!({ "steering": { "supported": false } })));
+        assert!(!says(json!({ "steering": true })));
+        assert!(!can_steer(None));
+    }
+
+    #[test]
     fn relative_paths_are_not_linked() {
-        let blocks = prompt_blocks("hi".into(), &[FileLink::new("src/main.rs")]);
+        let (blocks, _) = prompt_blocks("hi".into(), &[FileLink::new("src/main.rs")], true);
         assert_eq!(blocks.len(), 1);
+    }
+
+    /// A picture at `path`, sent from Helm's copy of it at `copy`.
+    fn picture(path: &std::path::Path, copy: &std::path::Path) -> FileLink {
+        FileLink {
+            image: Some(ImageFile {
+                path: copy.into(),
+                mime_type: "image/png".into(),
+            }),
+            ..FileLink::new(path)
+        }
+    }
+
+    #[test]
+    fn a_picture_goes_with_its_link_to_an_agent_that_takes_images() {
+        let place = tempfile::tempdir().unwrap();
+        let (file, copy) = (place.path().join("shot.heic"), place.path().join("1.png"));
+        std::fs::write(&copy, b"picture").unwrap();
+        let files = [picture(&file, &copy)];
+
+        // Without a word: only what's attached goes.
+        let (blocks, unread) = prompt_blocks(String::new(), &files, true);
+        assert!(unread.is_empty());
+        let [
+            acp::ContentBlock::Image(image),
+            acp::ContentBlock::ResourceLink(link),
+        ] = &blocks[..]
+        else {
+            panic!("the picture, then where it is: {blocks:?}");
+        };
+        assert_eq!(image.data, "cGljdHVyZQ==");
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(link.name, "shot.heic");
+        assert_eq!(image.uri.as_ref(), Some(&link.uri));
+
+        // An agent that doesn't take images gets the link alone.
+        let (blocks, unread) = prompt_blocks(String::new(), &files, false);
+        assert!(unread.is_empty());
+        assert!(matches!(
+            &blocks[..],
+            [acp::ContentBlock::ResourceLink(link)] if link.name == "shot.heic"
+        ));
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_is_reported() {
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("shot.png");
+        let (blocks, unread) = prompt_blocks("see".into(), &[picture(&file, &file)], true);
+        assert_eq!(blocks.len(), 2, "the text and a link");
+        assert!(unread[0].contains("“shot.png”"), "{unread:?}");
     }
 
     #[test]

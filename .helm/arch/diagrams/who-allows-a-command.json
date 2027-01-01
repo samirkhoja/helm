@@ -1,0 +1,308 @@
+{
+  "title": "Who allows a command an agent wants to run?",
+  "summary": "Change where the agent works and what it wants to run, and see whether it reaches you.",
+  "controls": [
+    {
+      "id": "place",
+      "label": "The agent works",
+      "kind": "choice",
+      "start": "board",
+      "options": [
+        {
+          "id": "board",
+          "label": "On a board's issue"
+        },
+        {
+          "id": "swarm",
+          "label": "In a swarm"
+        },
+        {
+          "id": "alone",
+          "label": "In a thread of yours"
+        }
+      ]
+    },
+    {
+      "id": "command",
+      "label": "The command is",
+      "kind": "choice",
+      "start": "unlisted",
+      "options": [
+        {
+          "id": "listed",
+          "label": "On the project's list"
+        },
+        {
+          "id": "unlisted",
+          "label": "Not on the list"
+        },
+        {
+          "id": "unreadable",
+          "label": "Too tangled for Helm to read"
+        },
+        {
+          "id": "always_yours",
+          "label": "Always yours, like git push"
+        }
+      ]
+    },
+    {
+      "id": "delegate",
+      "label": "Delegate is on",
+      "kind": "switch",
+      "start": true
+    },
+    {
+      "id": "auto",
+      "label": "The board is on Auto",
+      "kind": "switch",
+      "start": false
+    },
+    {
+      "id": "github",
+      "label": "The issue came from GitHub",
+      "kind": "switch",
+      "start": false
+    }
+  ],
+  "nodes": [
+    {
+      "id": "agent",
+      "component": "coding-agents"
+    },
+    {
+      "id": "thread",
+      "component": "threads"
+    },
+    {
+      "id": "swarm-rules",
+      "component": "swarm-rules",
+      "when": "place == 'swarm'"
+    },
+    {
+      "id": "board",
+      "detail": "reads the command itself",
+      "component": "boards",
+      "when": "place == 'board'"
+    },
+    {
+      "id": "delegate",
+      "detail": "goes by what you chose before",
+      "component": "delegate",
+      "when": "place == 'board' and delegate and not github"
+    },
+    {
+      "id": "you",
+      "label": "You",
+      "detail": "here or on your iPhone"
+    }
+  ],
+  "edges": [
+    {
+      "from": "agent",
+      "to": "thread",
+      "label": "asks"
+    },
+    {
+      "from": "thread",
+      "to": "swarm-rules",
+      "label": "checks with",
+      "when": "place == 'swarm'"
+    },
+    {
+      "from": "thread",
+      "to": "board",
+      "label": "checks with",
+      "when": "place == 'board'"
+    },
+    {
+      "from": "board",
+      "to": "delegate",
+      "label": "refers to",
+      "when": "place == 'board' and delegate and not github"
+    },
+    {
+      "from": "thread",
+      "to": "you",
+      "label": "asks"
+    }
+  ],
+  "steps": [
+    {
+      "id": "wants",
+      "from": "agent",
+      "label": "The agent wants to run a command",
+      "next": [
+        {
+          "to": "unasked",
+          "label": "It finds it safe",
+          "when": "place == 'board' and auto and not github"
+        },
+        {
+          "to": "board-check",
+          "label": "It finds it unsafe, so it asks",
+          "when": "place == 'board' and auto and not github"
+        },
+        {
+          "to": "board-check",
+          "when": "place == 'board' and (not auto or github)"
+        },
+        {
+          "to": "swarm-check",
+          "when": "place == 'swarm'"
+        },
+        {
+          "to": "yours",
+          "when": "place == 'alone'"
+        }
+      ]
+    },
+    {
+      "id": "unasked",
+      "from": "agent",
+      "label": "It runs it, and Helm is never asked",
+      "next": []
+    },
+    {
+      "id": "swarm-check",
+      "from": "thread",
+      "to": "swarm-rules",
+      "label": "Swarm rules let it read, and edit its own folder, but not run commands",
+      "next": [
+        {
+          "to": "yours"
+        }
+      ]
+    },
+    {
+      "id": "board-check",
+      "from": "thread",
+      "to": "board",
+      "label": "The board reads every part of the command",
+      "next": [
+        {
+          "to": "runs",
+          "when": "command == 'listed'"
+        },
+        {
+          "to": "decides",
+          "when": "command == 'unlisted' and delegate and not github"
+        },
+        {
+          "to": "plainer",
+          "label": "The first three times",
+          "when": "command == 'unreadable' and delegate and not github"
+        },
+        {
+          "to": "yours",
+          "label": "After that",
+          "when": "command == 'unreadable' and delegate and not github"
+        },
+        {
+          "to": "yours",
+          "when": "command == 'always_yours' or (command != 'listed' and (not delegate or github))"
+        }
+      ]
+    },
+    {
+      "id": "decides",
+      "from": "board",
+      "to": "delegate",
+      "label": "Delegate decides, or leaves it to you",
+      "next": [
+        {
+          "to": "runs",
+          "label": "Yes: it stays inside and can be undone"
+        },
+        {
+          "to": "refused",
+          "label": "No"
+        },
+        {
+          "to": "yours",
+          "label": "Not sure, or it took over 4 minutes"
+        }
+      ]
+    },
+    {
+      "id": "plainer",
+      "from": "thread",
+      "to": "agent",
+      "label": "It's refused, and told to put it more plainly",
+      "next": [
+        {
+          "to": "again"
+        }
+      ]
+    },
+    {
+      "id": "again",
+      "from": "agent",
+      "to": "thread",
+      "label": "It asks again, with a command Helm can read",
+      "set": {
+        "command": "'unlisted'"
+      },
+      "next": [
+        {
+          "to": "board-check"
+        }
+      ]
+    },
+    {
+      "id": "yours",
+      "from": "thread",
+      "to": "you",
+      "label": "It waits for you",
+      "next": [
+        {
+          "to": "runs",
+          "label": "You allow it"
+        },
+        {
+          "to": "refused",
+          "label": "You don't"
+        }
+      ]
+    },
+    {
+      "id": "runs",
+      "from": "thread",
+      "to": "agent",
+      "label": "The agent runs it",
+      "next": []
+    },
+    {
+      "id": "refused",
+      "from": "thread",
+      "to": "agent",
+      "label": "The agent has to do without it",
+      "next": []
+    }
+  ],
+  "notes": [
+    {
+      "text": "Someone else may have written a GitHub issue, so neither Auto nor Delegate counts for its commands.",
+      "when": "place == 'board' and github"
+    },
+    {
+      "text": "On Auto, the project's list only matters for what the agent itself finds unsafe.",
+      "when": "place == 'board' and auto and not github"
+    },
+    {
+      "text": "Delegate never allows what's always yours, or what Helm can't read.",
+      "when": "place == 'board' and delegate and not github"
+    },
+    {
+      "text": "The list, Auto and Delegate only count on a board; elsewhere the agent's own mode decides what it asks about.",
+      "when": "place != 'board'"
+    },
+    {
+      "text": "This decides what's asked. It isn't a sandbox.",
+      "when": "place == 'board'"
+    },
+    {
+      "text": "Allowing it from the iPhone takes Face ID."
+    }
+  ]
+}

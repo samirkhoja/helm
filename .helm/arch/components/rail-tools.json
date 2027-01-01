@@ -1,0 +1,19 @@
+{
+  "name": "Changes, files, terminal",
+  "kind": "module",
+  "summary": "The rail's tabs for reviewing and committing changes, browsing files and running a shell.",
+  "parent": "desktop-app",
+  "paths": [
+    "crates/helm-app/src/changes.rs",
+    "crates/helm-app/src/files.rs",
+    "crates/helm-app/src/file_links.rs",
+    "crates/helm-app/src/terminal.rs",
+    "crates/helm-app/src/commands.rs"
+  ],
+  "connections": [
+    {
+      "to": "git",
+      "label": "reads and commits with"
+    }
+  ]
+}

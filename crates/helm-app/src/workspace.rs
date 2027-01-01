@@ -1,7 +1,10 @@
 //! The main window: sidebar of projects and threads, the active thread, and
 //! the rail with everything that needs you.
 
+mod board;
+mod cto;
 pub mod remote;
+mod remote_board;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,15 +24,21 @@ use helm_core::swarm::{DEFAULT_HANDLES, Swarm, SwarmAgent, SwarmKind, SwarmRole,
 use helm_core::{ConfigKind, PermissionKind, PermissionRequest, ProjectId, SwarmId, ThreadId};
 use helm_store::{ProjectRecord, Store, ThreadRecord, now_ms};
 
+use self::board::Page;
 use crate::actions::{
     CloseThread, Dismiss, FocusComposer, NewSwarm, NewThread, NextThread, OpenPalette, OpenProject,
-    OpenSettings, PreviousThread, StopTurn, ToggleRail, ToggleSidebar,
+    OpenSettings, PreviousThread, StopTurn, ToggleBoard, ToggleRail, ToggleSidebar,
 };
 use crate::app_state::AppState;
 use crate::arch::architecture;
 use crate::arch_view::{ArchEvent, ArchPanel};
+use crate::board_view::{BoardView, DraggedSide, Side, allow_rule_button, save_side_width};
+use crate::boards::Boards;
 use crate::changes::ChangesPanel;
 use crate::command_palette::{Palette, PaletteAction, PaletteEvent, PaletteTarget, PaletteThread};
+use crate::cto::Cto;
+use crate::cto_view::CtoView;
+use crate::file_links::{self, Found};
 use crate::files::{FilePreview, FilesEvent, FilesPanel};
 use crate::harness_settings::{HarnessSettings, SettingsEvent, SettingsTab};
 use crate::items::{self, icon};
@@ -124,7 +133,7 @@ struct SidebarSwarm {
 }
 
 /// What a running thread is doing now: its latest tool call still under way.
-fn thread_activity(thread: &ThreadModel) -> Option<String> {
+pub(crate) fn thread_activity(thread: &ThreadModel) -> Option<String> {
     let transcript = &thread.transcript;
     for item in transcript.items().iter().rev() {
         match item {
@@ -165,6 +174,7 @@ enum Waiting {
     Ask(PendingAsk),
     Merge(SwarmId, helm_core::swarm::MergeRequest),
     Message(SwarmId, helm_core::swarm::SwarmMessage),
+    Issue(board::WaitingIssue),
 }
 
 pub struct Workspace {
@@ -177,6 +187,8 @@ pub struct Workspace {
     rail_open: bool,
     /// The rail's width as last dragged; kept between runs.
     rail_width: Pixels,
+    /// The Arch tab fills the window, for as long as it's the one showing.
+    arch_full: bool,
     /// The "Waiting on you" tab, which belongs to no folder: whether it's
     /// open, and whether it's the one showing.
     waiting_tab: bool,
@@ -189,6 +201,14 @@ pub struct Workspace {
     login: Option<Entity<LoginTerminal>>,
     /// The swarm coordinator.
     swarms: Entity<Swarms>,
+    /// Each project's board, and what runs them.
+    boards: Entity<Boards>,
+    board_views: HashMap<ProjectId, Entity<BoardView>>,
+    /// What learns how the human decides, and its page once it was opened.
+    cto: Entity<Cto>,
+    cto_view: Option<Entity<CtoView>>,
+    /// What's shown in place of the thread.
+    page: Option<Page>,
     /// The New swarm sheet, while open.
     swarm_sheet: Option<Entity<SwarmSheet>>,
     swarm_panels: HashMap<SwarmId, Entity<SwarmPanel>>,
@@ -202,6 +222,11 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::open(initial_project(), window, cx)
+    }
+
+    /// A workspace at `project`, or where the human left off.
+    fn open(project: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CLOCK_TICK).await;
@@ -229,6 +254,11 @@ impl Workspace {
                 this.spawn_worker_thread(event.swarm, event.handle.clone(), window, cx)
             },
         );
+        let (boards, board_watch) = board::start(window, cx);
+        let (cto, cto_watch) = cto::start(cx);
+        boards.update(cx, |boards, cx| boards.follow_cto(&cto, cx));
+        let mut watches = vec![watch_swarms, watch_arch, workers, archived, cto_watch];
+        watches.extend(board_watch);
         let mut workspace = Self {
             projects: Vec::new(),
             views: HashMap::new(),
@@ -237,36 +267,44 @@ impl Workspace {
             folders: HashMap::new(),
             rail_open: false,
             rail_width: px(saved_rail_width(cx)),
+            arch_full: false,
             waiting_tab: false,
             waiting_selected: false,
             palette: None,
             settings: None,
             login: None,
             swarms,
+            boards,
+            board_views: HashMap::new(),
+            cto,
+            cto_view: None,
+            page: None,
             swarm_sheet: None,
             swarm_panels: HashMap::new(),
             collapsed_swarms: HashSet::new(),
             notifier: Notifier::default(),
             focus_handle: cx.focus_handle(),
             _clock: clock,
-            _subscriptions: vec![watch_swarms, watch_arch, workers, archived],
+            _subscriptions: watches,
         };
         workspace.listen_for_notices(window, cx);
         workspace.restore(window, cx);
 
         // Open the project Helm was started in, at its latest thread; else the
         // latest thread anywhere.
-        let initial = initial_project().map(|root| workspace.add_project(root, cx));
+        let initial = project.map(|root| workspace.add_project(root, cx));
+        let own = |thread: &Entity<ThreadModel>| thread.read(cx).issue.is_none();
         let latest = match initial {
             Some(project) => workspace
                 .projects
                 .iter()
                 .find(|p| p.id == project)
-                .and_then(|p| p.threads.first().cloned()),
+                .and_then(|p| p.threads.iter().find(|thread| own(thread)).cloned()),
             None => workspace
                 .projects
                 .iter()
                 .flat_map(|p| p.threads.iter())
+                .filter(|thread| own(thread))
                 .max_by_key(|thread| thread.read(cx).last_activity)
                 .cloned(),
         };
@@ -336,6 +374,12 @@ impl Workspace {
                 .update(cx, |swarms, cx| swarms.restore(saved, cx)),
             Err(error) => tracing::error!("{error:#}; starting without saved swarms"),
         }
+        match store.load_boards() {
+            Ok(saved) => self
+                .boards
+                .update(cx, |boards, cx| boards.restore(saved, cx)),
+            Err(error) => tracing::error!("{error:#}; starting without saved boards"),
+        }
         let threads: Vec<_> = self
             .projects
             .iter()
@@ -348,7 +392,28 @@ impl Workspace {
             if membership.is_some() {
                 thread.update(cx, |thread, _| thread.membership = membership);
             }
+            let issue = self
+                .boards
+                .update(cx, |boards, cx| boards.attach_thread(&thread, cx));
+            if issue.is_some() {
+                thread.update(cx, |thread, _| thread.issue = issue);
+            }
             self.track(&thread, window, cx);
+        }
+        self.boards.update(cx, |boards, cx| boards.catch_up(cx));
+        match store.load_cto() {
+            Ok(saved) => {
+                let settings = crate::cto::saved_settings(&store);
+                self.cto
+                    .update(cx, |cto, cx| cto.restore(saved, settings, cx));
+                match store.logged_switches() {
+                    Ok(said) => self
+                        .boards
+                        .update(cx, |boards, cx| boards.log_from(said, cx)),
+                    Err(error) => tracing::error!("{error:#}; the log won't say who decides"),
+                }
+            }
+            Err(error) => tracing::error!("{error:#}; starting without what the CTO knows"),
         }
     }
 
@@ -395,7 +460,10 @@ impl Workspace {
                     this.thread_status_changed(thread, cx);
                 }
                 // Work finished in the thread you're looking at is already read.
-                if this.active == Some(thread.read(cx).id) && thread.read(cx).unread {
+                if this.active == Some(thread.read(cx).id)
+                    && this.page.is_none()
+                    && thread.read(cx).unread
+                {
                     thread.update(cx, |thread, cx| thread.mark_read(cx));
                 }
                 // The agent may have changed files; update its folder's Changes.
@@ -433,6 +501,14 @@ impl Workspace {
             });
             cx.activate(true);
         });
+        // What had the keyboard can go out of view with a page's side; without
+        // this, no shortcut would work until something is clicked.
+        self._subscriptions
+            .push(cx.on_focus_lost(window, |this, window, cx| {
+                if this.page.is_some() {
+                    this.focus_handle.focus(window, cx);
+                }
+            }));
         self._subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -495,7 +571,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let model = thread.read(cx);
-        let role = model.membership.as_ref().map(|membership| membership.role);
+        let role = board::role_for_news(model);
         let enabled = AppState::global(cx).notifications();
         if !notify::should_tell(enabled, notify::in_front(window), role, &moment) {
             return;
@@ -1167,6 +1243,9 @@ impl Workspace {
             return;
         };
         self.active = Some(id);
+        // It's the thread they want to see.
+        self.arch_full = false;
+        self.page = None;
         // Views are made on first open; restored transcripts load then too.
         let view = match self.views.get(&id) {
             Some(view) => view.clone(),
@@ -1179,6 +1258,14 @@ impl Workspace {
                         ThreadViewEvent::Run(command) => {
                             let root = view.read(cx).thread().read(cx).root.clone();
                             this.run_command(root, command.clone(), window, cx);
+                        }
+                        ThreadViewEvent::Issue(text) => {
+                            let project = view.read(cx).thread().read(cx).project_id;
+                            this.write_issue(project, text, window, cx);
+                        }
+                        ThreadViewEvent::Read(found) => {
+                            let root = view.read(cx).thread().read(cx).root.clone();
+                            this.open_found(root, found.clone(), cx);
                         }
                     },
                 ));
@@ -1238,7 +1325,10 @@ impl Workspace {
         self.projects
             .iter()
             .filter(|project| !project.collapsed)
-            .flat_map(|project| project.threads.iter().map(|thread| thread.read(cx).id))
+            .flat_map(|project| project.threads.iter().map(|thread| thread.read(cx)))
+            // Those of a board's issues are opened from there.
+            .filter(|thread| thread.issue.is_none())
+            .map(|thread| thread.id)
             .collect()
     }
 
@@ -1301,6 +1391,18 @@ impl Workspace {
     }
 
     fn close_thread(&mut self, _: &CloseThread, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page.is_some() {
+            self.close_page(window, cx);
+            return;
+        }
+        // An issue's thread belongs to its board.
+        if let Some(seat) = self
+            .active_thread(cx)
+            .and_then(|thread| thread.read(cx).issue)
+        {
+            self.open_board(seat.project, None, window, cx);
+            return;
+        }
         let Some(active) = self.active else {
             return;
         };
@@ -1310,7 +1412,7 @@ impl Workspace {
         // Archiving it would leave the swarm delivering to a hidden thread.
         if self
             .thread(active, cx)
-            .is_some_and(|thread| thread.read(cx).membership.is_some())
+            .is_some_and(|thread| thread.read(cx).is_managed())
         {
             let next = position
                 .map(|position| if position == 0 { 1 } else { position - 1 })
@@ -1344,7 +1446,7 @@ impl Workspace {
             else {
                 continue;
             };
-            if project.threads[index].read(cx).membership.is_some() {
+            if project.threads[index].read(cx).is_managed() {
                 return;
             }
             let thread = project.threads.remove(index);
@@ -1371,7 +1473,7 @@ impl Workspace {
     /// Asks before deleting a solo thread, live or archived.
     fn confirm_delete(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let title = match self.thread(id, cx) {
-            Some(thread) if thread.read(cx).membership.is_some() => return,
+            Some(thread) if thread.read(cx).is_managed() => return,
             Some(thread) => thread.read(cx).display_title(),
             None => match self
                 .projects
@@ -1411,7 +1513,7 @@ impl Workspace {
                 .iter()
                 .position(|thread| thread.read(cx).id == id)
             {
-                if project.threads[index].read(cx).membership.is_some() {
+                if project.threads[index].read(cx).is_managed() {
                     return;
                 }
                 let thread = project.threads.remove(index);
@@ -1474,7 +1576,7 @@ impl Workspace {
         let threads = project
             .threads
             .iter()
-            .filter(|thread| thread.read(cx).membership.is_none())
+            .filter(|thread| !thread.read(cx).is_managed())
             .count()
             + project.archived.len();
         let swarms = self
@@ -1554,6 +1656,10 @@ impl Workspace {
         for id in &ids {
             self.swarms.read(cx).forget(*id);
         }
+        self.boards
+            .update(cx, |boards, cx| boards.forget(project_id, cx));
+        self.board_views.remove(&project_id);
+        self.page = self.page.filter(|page| *page != Page::Board(project_id));
         let swarms: Vec<SwarmId> = self
             .swarms
             .read(cx)
@@ -1630,6 +1736,10 @@ impl Workspace {
             match tab.trim() {
                 "files" => self.open_tab(RailTab::Files, cx),
                 "arch" => self.open_tab(RailTab::Arch, cx),
+                "arch-full" => {
+                    self.open_tab(RailTab::Arch, cx);
+                    self.arch_full = true;
+                }
                 "thread" => self.open_tab(RailTab::Thread, cx),
                 "agents" => self.open_tab(RailTab::Agents, cx),
                 "tasks" => self.open_tab(RailTab::Tasks, cx),
@@ -1713,18 +1823,56 @@ impl Workspace {
         } else {
             px(12.)
         };
-        let thread = self.active_thread(cx).map(|thread| thread.read(cx));
+        let chevron = || {
+            icon(IconName::ChevronRight)
+                .with_size(px(14.))
+                .text_color(palette::subtle().opacity(0.7))
+        };
+        let board = self.shown_board().and_then(|shown| {
+            let project = self.projects.iter().find(|project| project.id == shown)?;
+            Some(
+                h_flex()
+                    .min_w_0()
+                    .gap_1p5()
+                    .text_sm()
+                    .child(
+                        div()
+                            .text_color(palette::subtle())
+                            .child(project.name.clone()),
+                    )
+                    .child(chevron())
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette::text())
+                            .child("Board"),
+                    ),
+            )
+        });
+        let board = board.or_else(|| {
+            (self.page == Some(Page::Cto)).then(|| {
+                h_flex().text_sm().child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette::text())
+                        .child("Delegate"),
+                )
+            })
+        });
+        // A page is about no thread.
+        let thread = self
+            .active_thread(cx)
+            .filter(|_| self.page.is_none())
+            .map(|thread| thread.read(cx));
         let breadcrumb = thread.map(|thread| {
-            let swarm_title = thread.membership.as_ref().and_then(|membership| {
-                self.swarms
+            let swarm_title = match (&thread.membership, thread.issue) {
+                (Some(membership), _) => self
+                    .swarms
                     .read(cx)
                     .get(membership.swarm)
-                    .map(|swarm| swarm.title.clone())
-            });
-            let chevron = || {
-                icon(IconName::ChevronRight)
-                    .with_size(px(14.))
-                    .text_color(palette::subtle().opacity(0.7))
+                    .map(|swarm| swarm.title.clone()),
+                (None, Some(_)) => Some("Board".into()),
+                (None, None) => None,
             };
             h_flex()
                 .min_w_0()
@@ -1842,6 +1990,7 @@ impl Workspace {
             .gap_3()
             .border_b_1()
             .border_color(palette::hairline().opacity(0.75))
+            .children(board)
             .children(breadcrumb)
             .child(div().flex_1())
             .children(status)
@@ -1871,16 +2020,19 @@ impl Workspace {
                         .child(div().min_w_0().truncate().child(branch)),
                 )
             })
-            .child(
-                Button::new("toggle-rail")
-                    .icon(Icon::new(IconName::PanelRight))
-                    .ghost()
-                    .tooltip("Changes, files and swarm (⌥⌘B)")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.rail_open = !this.rail_open;
-                        cx.notify();
-                    })),
-            );
+            .when_some(self.rail_tip(cx), |bar, tip| {
+                bar.child(
+                    div().debug_selector(|| "toggle-rail".into()).child(
+                        Button::new("toggle-rail")
+                            .icon(Icon::new(IconName::PanelRight))
+                            .ghost()
+                            .tooltip(tip)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.toggle_rail(window, cx)
+                            })),
+                    ),
+                )
+            });
 
         TitleBar::new()
             .h(px(44.))
@@ -2083,7 +2235,7 @@ impl Workspace {
     ) -> AnyElement {
         let model = thread.read(cx);
         let id = model.id;
-        let active = self.active == Some(id);
+        let active = self.active == Some(id) && self.page.is_none();
         let unread = model.unread && !active;
         let ring = if active {
             palette::selected()
@@ -2502,6 +2654,7 @@ impl Workspace {
             if collapsed {
                 continue;
             }
+            rows.push(self.render_board_row(project_id, cx));
             let project_swarms = self.sidebar_swarms(project_id, cx);
             for swarm in project_swarms {
                 let collapsed = self.collapsed_swarms.contains(&swarm.id);
@@ -2521,7 +2674,7 @@ impl Workspace {
                 }
             }
             for thread in &project.threads {
-                if thread.read(cx).membership.is_none() {
+                if !thread.read(cx).is_managed() {
                     rows.push(self.render_thread_row(thread, false, cx));
                 }
             }
@@ -2551,6 +2704,8 @@ impl Workspace {
                 .child(icon(name))
                 .child(div().flex_1().min_w_0().truncate().child(label))
         };
+        // Records that don't go together, for the human to say which holds.
+        let to_settle = self.cto.read(cx).known().conflicts().len();
         let shortcut =
             |keys: &'static str| div().text_xs().text_color(palette::subtle()).child(keys);
         let nav = v_flex()
@@ -2593,6 +2748,29 @@ impl Workspace {
                         )
                     })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_waiting(cx))),
+            )
+            .child(
+                nav_row("nav-cto", IconName::Compass, "Delegate".into())
+                    .when(
+                        self.page == Some(Page::Cto) && self.settings.is_none(),
+                        |row| row.bg(palette::selected()).text_color(palette::text()),
+                    )
+                    .when(
+                        self.cto.read(cx).is_working() || self.cto.read(cx).is_deciding(),
+                        |row| row.child(div().size(px(7.)).rounded_full().bg(palette::running())),
+                    )
+                    .when(to_settle > 0, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette::attention())
+                                .child(to_settle.to_string()),
+                        )
+                    })
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_cto(window, cx)),
+                    ),
             );
         let projects_label = h_flex()
             .px(px(10.))
@@ -2678,10 +2856,19 @@ impl Workspace {
     fn render_ask(&self, ask: PendingAsk, cx: &mut Context<Self>) -> AnyElement {
         let request_id = ask.request.request_id;
         let thread_id = ask.thread_id;
+        let model = ask.thread.read(cx);
+        let on_board = model.issue.is_some();
+        let asked = model
+            .ask_note(request_id)
+            .map(|(note, rules)| (note.to_string(), rules.to_vec()));
+        let (note, rules) = asked.map_or((None, Vec::new()), |(note, rules)| (Some(note), rules));
+        let always = allow_rule_button(&ask.thread, &ask.request, rules, cx);
         let buttons: Vec<AnyElement> = ask
             .request
             .options
             .iter()
+            // On a board, what's always allowed is up to its own list.
+            .filter(|option| !(on_board && option.kind == PermissionKind::AllowAlways))
             .map(|option| {
                 let thread = ask.thread.clone();
                 let option_id = option.id.clone();
@@ -2757,7 +2944,14 @@ impl Workspace {
                     ))
                     .child(div().flex_1().min_w_0().child(ask.request.title.clone())),
             )
-            .child(h_flex().gap_1p5().flex_wrap().children(buttons))
+            .children(note.map(|note| div().text_xs().text_color(palette::subtle()).child(note)))
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .children(buttons)
+                    .children(always),
+            )
             .into_any_element()
     }
 
@@ -2793,9 +2987,11 @@ impl Workspace {
             .human_inbox()
             .into_iter()
             .map(|(swarm, message)| Waiting::Message(swarm, message));
+        let issues = self.waiting_issues(cx).into_iter().map(Waiting::Issue);
         paused
             .chain(sign_ins)
             .chain(asks)
+            .chain(issues)
             .chain(merges)
             .chain(inbox)
             .collect()
@@ -3197,6 +3393,31 @@ impl Workspace {
         }
     }
 
+    /// Shows or hides what's on the right: the rail, or on a board what's
+    /// beside its columns. Another page has nothing there, and leaves the rail
+    /// as the threads had it.
+    fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page.is_none() {
+            self.rail_open = !self.rail_open;
+        } else if let Some(board) = self.board_in_view().cloned() {
+            board.update(cx, |board, cx| board.toggle_side(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// What the button for that says, where there's something for it to do.
+    fn rail_tip(&self, cx: &App) -> Option<&'static str> {
+        if self.page.is_none() {
+            return Some("Changes, files and swarm (⌥⌘B)");
+        }
+        let shown = self.board_in_view()?.read(cx).shown_side().is_some();
+        Some(if shown {
+            "Hide the panel (⌥⌘B)"
+        } else {
+            "Show the panel (⌥⌘B)"
+        })
+    }
+
     /// The tab the rail shows.
     fn rail_selection(&self, cx: &App) -> Option<RailSelection> {
         if self.waiting_tab && self.waiting_selected {
@@ -3237,6 +3458,7 @@ impl Workspace {
         };
         self.waiting_selected = false;
         self.rail_open = true;
+        self.page = None;
         self.tab_shown(&root, cx);
         cx.notify();
     }
@@ -3362,6 +3584,7 @@ impl Workspace {
         self.waiting_tab = true;
         self.waiting_selected = true;
         self.rail_open = true;
+        self.page = None;
         cx.notify();
     }
 
@@ -3460,7 +3683,11 @@ impl Workspace {
                     .flat_map(|project| &project.threads)
                     .map(|thread| thread.read(cx).id)
                     .collect();
-                panel.update(cx, |panel, cx| panel.set_threads(threads, cx));
+                let full = self.arch_full;
+                panel.update(cx, |panel, cx| {
+                    panel.set_threads(threads, cx);
+                    panel.set_full(full, cx);
+                });
                 Some(panel.into())
             }
             RailTab::Thread => None,
@@ -3496,18 +3723,50 @@ impl Workspace {
                     if let Some(thread) = thread {
                         this.activate(*thread, window, cx);
                     }
+                    this.arch_full = false;
                     if let Some(view) = this.active.and_then(|id| this.views.get(&id)) {
                         view.update(cx, |view, cx| view.add_to_draft(text, window, cx));
                     }
+                    cx.notify();
                 }
+                ArchEvent::Full(full) => this.set_arch_full(*full, window, cx),
             },
         ));
         self.folder(root, cx).arch = Some(panel.clone());
         panel
     }
 
-    /// Starts tracking a project's architecture, and a thread that maps it.
+    /// Gives the Arch tab the whole window, or puts it back in the rail.
+    fn set_arch_full(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.arch_full = full;
+        if full {
+            self.open_tab(RailTab::Arch, cx);
+            // The message box is out of sight, so Esc comes here.
+            self.focus_handle.focus(window, cx);
+        } else if let Some(view) = self.active.and_then(|id| self.views.get(&id)) {
+            view.update(cx, |view, cx| view.focus_composer(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Whether the Arch tab has the window to itself. Something else opening
+    /// (a file from the map, say) ends that.
+    fn shows_arch_full(&mut self, cx: &App) -> bool {
+        self.arch_full &= self.rail_open
+            && self.settings.is_none()
+            && matches!(
+                self.rail_selection(cx),
+                Some(RailSelection::Tab(RailTab::Arch))
+            );
+        self.arch_full
+    }
+
+    /// Starts tracking a project's architecture, and a thread that maps it,
+    /// on what the open thread runs on.
     fn map_repository(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let like = self
+            .active_thread(cx)
+            .map(|thread| thread.read(cx).runs_on());
         let start = architecture(cx).update(cx, |arch, cx| arch.start(&root, cx));
         cx.spawn_in(window, async move |this, cx| {
             if let Err(error) = start.await {
@@ -3538,6 +3797,9 @@ impl Workspace {
                 this.new_thread_in(project, window, cx);
                 if let Some(thread) = this.active_thread(cx) {
                     thread.update(cx, |thread, cx| {
+                        if let Some(like) = like {
+                            thread.run_like(like, cx);
+                        }
                         thread.send_prompt(helm_core::arch::MAP_PROMPT.into(), cx)
                     });
                 }
@@ -3546,8 +3808,7 @@ impl Workspace {
         .detach();
     }
 
-    /// Shows a file in a rail tab of its own; a file already open is shown
-    /// again, at `line` when one is given.
+    /// Shows a file of the project in a rail tab of its own.
     fn open_preview(
         &mut self,
         root: PathBuf,
@@ -3555,16 +3816,47 @@ impl Workspace {
         line: Option<u32>,
         cx: &mut Context<Self>,
     ) {
+        let (folder, file) = (root.clone(), path.clone());
+        self.open_file_tab(root, path, line, cx, |cx| {
+            FilePreview::new(folder, file, line, cx)
+        });
+    }
+
+    /// Shows the file a link in a thread goes to, in or outside its project.
+    fn open_found(&mut self, root: PathBuf, found: Found, cx: &mut Context<Self>) {
+        let Found { path, line } = found;
+        match file_links::inside(&root, &path) {
+            Some(path) => self.open_preview(root, path, line, cx),
+            None => self.open_file_tab(root, path.display().to_string(), line, cx, |cx| {
+                FilePreview::outside(path, line, cx)
+            }),
+        }
+    }
+
+    /// Opens the tab for the file `path`; one already open is shown again,
+    /// at `line` when one is given.
+    fn open_file_tab(
+        &mut self,
+        root: PathBuf,
+        path: String,
+        line: Option<u32>,
+        cx: &mut Context<Self>,
+        read: impl FnOnce(&mut Context<FilePreview>) -> FilePreview,
+    ) {
         let open = self
             .folder(&root, cx)
             .tabs
             .iter()
             .position(|tab| matches!(tab, RailTab::File { path: shown, .. } if *shown == path));
-        let tab = match (open, line) {
-            // Already open, and no line to go to: just show it.
-            (Some(index), None) => self.folder(&root, cx).tabs[index].clone(),
-            _ => {
-                let view = cx.new(|cx| FilePreview::new(root.clone(), path.clone(), line, cx));
+        // Already open as the file is now, and no line to go to: just show it.
+        let shown = open
+            .filter(|_| line.is_none())
+            .map(|index| self.folder(&root, cx).tabs[index].clone())
+            .filter(|tab| matches!(tab, RailTab::File { view, .. } if view.read(cx).is_current()));
+        let tab = match shown {
+            Some(tab) => tab,
+            None => {
+                let view = cx.new(read);
                 let tab = RailTab::File { path, view };
                 if let Some(index) = open {
                     self.folder(&root, cx).tabs[index] = tab.clone();
@@ -3662,13 +3954,16 @@ impl Workspace {
                     self.sidebar_open = !self.sidebar_open;
                     cx.notify();
                 }
-                PaletteAction::ToggleRail => {
-                    self.rail_open = !self.rail_open;
-                    cx.notify();
-                }
+                PaletteAction::ToggleRail => self.toggle_rail(window, cx),
                 PaletteAction::ShowChanges => self.open_tab(RailTab::Changes, cx),
                 PaletteAction::ShowFiles => self.open_tab(RailTab::Files, cx),
                 PaletteAction::ShowArch => self.open_tab(RailTab::Arch, cx),
+                PaletteAction::ArchFull => self.set_arch_full(true, window, cx),
+                PaletteAction::ShowBoard => self.open_active_board(None, window, cx),
+                PaletteAction::ShowCto => self.open_cto(window, cx),
+                PaletteAction::NewIssue => {
+                    self.open_active_board(Some(Side::Write(None)), window, cx)
+                }
                 PaletteAction::StopTurn => {
                     if let Some(thread) = self.active_thread(cx) {
                         thread.update(cx, |thread, cx| thread.cancel(cx));
@@ -3836,6 +4131,15 @@ impl Workspace {
         }
     }
 
+    /// Pastes `item` into the active thread's composer (development builds
+    /// only).
+    #[cfg(feature = "dev-tools")]
+    pub fn dev_paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active.and_then(|id| self.views.get(&id)).cloned() {
+            view.update(cx, |view, cx| view.dev_paste(item, window, cx));
+        }
+    }
+
     /// Removes the project with this name, without asking (development
     /// builds only).
     #[cfg(feature = "dev-tools")]
@@ -3999,6 +4303,7 @@ impl Workspace {
                 Waiting::Ask(ask) => self.render_ask(ask, cx),
                 Waiting::Merge(swarm, request) => self.render_merge_request(swarm, request, cx),
                 Waiting::Message(swarm, message) => self.render_human_message(swarm, message, cx),
+                Waiting::Issue(issue) => self.render_waiting_issue(issue, cx),
             })
             .collect();
         if cards.is_empty() {
@@ -4362,27 +4667,44 @@ impl Focusable for Workspace {
     }
 }
 
-impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_view = self.active.and_then(|id| self.views.get(&id)).cloned();
-        let title_bar = self.render_title_bar(cx);
+impl Workspace {
+    /// The sidebar, the thread and the rail, side by side.
+    fn render_columns(
+        &mut self,
+        panel: Option<AnyView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let sidebar = self.sidebar_open.then(|| self.render_sidebar(cx));
-        let rail = if self.rail_open {
-            let panel = self.rail_panel(window, cx);
+        // A page has the width to itself.
+        let rail = (self.rail_open && self.page.is_none()).then(|| {
             let width = self.rail_width(window);
-            Some(self.render_rail(panel, width, cx))
-        } else {
-            None
-        };
+            self.render_rail(panel, width, cx)
+        });
         // Big views are kept from frame to frame (cached): the workspace
         // redraws often (a spinner, a thread's status), and they redraw only
         // when they themselves change.
-        let center = match (self.settings.clone(), active_view) {
-            (Some(settings), _) => div()
+        let active_view = self.active.and_then(|id| self.views.get(&id)).cloned();
+        let board = self
+            .shown_board()
+            .and_then(|project| self.board_views.get(&project))
+            .cloned();
+        let cto = self
+            .cto_view
+            .clone()
+            .filter(|_| self.page == Some(Page::Cto));
+        let page = self
+            .settings
+            .clone()
+            .map(AnyView::from)
+            .or_else(|| board.map(AnyView::from))
+            .or_else(|| cto.map(AnyView::from));
+        let center = match (page, active_view) {
+            (Some(page), _) => div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .child(settings.cached(filled()))
+                .child(page.cached(filled()))
                 .into_any_element(),
             (None, Some(view)) => div()
                 .flex_1()
@@ -4391,6 +4713,41 @@ impl Render for Workspace {
                 .child(view.cached(filled()))
                 .into_any_element(),
             (None, None) => self.render_welcome(cx),
+        };
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            // Dragging the rail's edge: it ends at the window's right.
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<DraggedRail>, window, cx| {
+                    this.rail_width = event.bounds.right() - event.event.position.x;
+                    this.rail_width = this.rail_width(window);
+                    cx.notify();
+                }),
+            )
+            .children(sidebar)
+            .child(center)
+            .children(rail)
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title_bar = self.render_title_bar(cx);
+        let full = self.shows_arch_full(cx);
+        let panel = self
+            .rail_open
+            .then(|| self.rail_panel(window, cx))
+            .flatten();
+        let body = if full {
+            div()
+                .debug_selector(|| "arch-full".into())
+                .flex_1()
+                .min_h_0()
+                .bg(palette::panel())
+                .children(panel.map(|panel| panel.cached(filled())))
+        } else {
+            self.render_columns(panel, window, cx)
         };
         let background = cx.theme().colors.background;
         let palette_overlay = self.palette.clone().map(|palette| {
@@ -4471,21 +4828,32 @@ impl Render for Workspace {
                 this.sidebar_open = !this.sidebar_open;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleRail, _, cx| {
-                this.rail_open = !this.rail_open;
-                cx.notify();
+            .on_action(cx.listener(|this, _: &ToggleRail, window, cx| this.toggle_rail(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleBoard, window, cx| {
+                if this.shown_board().is_some() {
+                    this.close_page(window, cx);
+                } else {
+                    this.open_active_board(None, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.swarm_sheet.is_some() {
                     this.close_swarm_sheet(window, cx);
                 } else if this.settings.is_some() {
                     this.close_settings(window, cx);
+                } else if this.arch_full {
+                    this.set_arch_full(false, window, cx);
+                } else if this.page.is_some() {
+                    this.dismiss_page(window, cx);
                 } else {
                     cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &StopTurn, _, cx| {
-                if let Some(thread) = this.active_thread(cx) {
+                // Not one that's out of sight.
+                if this.page.is_none()
+                    && let Some(thread) = this.active_thread(cx)
+                {
                     thread.update(cx, |thread, cx| thread.cancel(cx));
                 }
             }))
@@ -4494,28 +4862,17 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &NextThread, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| {
+                this.arch_full = false;
+                this.page = None;
+                cx.notify();
                 if let Some(view) = this.active.and_then(|id| this.views.get(&id)) {
                     view.update(cx, |view, cx| view.focus_composer(window, cx));
                 }
             }))
             .child(title_bar)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    // Dragging the rail's edge: it ends at the window's right.
-                    .on_drag_move(cx.listener(
-                        |this, event: &DragMoveEvent<DraggedRail>, window, cx| {
-                            this.rail_width = event.bounds.right() - event.event.position.x;
-                            this.rail_width = this.rail_width(window);
-                            cx.notify();
-                        },
-                    ))
-                    .children(sidebar)
-                    .child(center)
-                    .children(rail),
-            )
+            .child(body)
             .on_drop(cx.listener(|this, _: &DraggedRail, _, cx| this.save_rail_width(cx)))
+            .on_drop(cx.listener(|_, _: &DraggedSide, _, cx| save_side_width(cx)))
             .children(sheet_overlay)
             .children(login_overlay)
             .children(palette_overlay)
@@ -4768,4 +5125,58 @@ fn project_name(root: &Path) -> String {
     root.file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| root.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: the GPUI glob import brings its own `test` macro.
+    use super::board::open_for_tests as open;
+    use super::{RailTab, ThreadViewEvent};
+    use crate::app_state::folder_for_tests;
+    use crate::file_links::Found;
+    use gpui_kit::{EntityId, TestAppContext};
+
+    #[gpui_kit::test]
+    fn a_file_named_in_a_thread_opens_in_the_rail(cx: &mut TestAppContext) {
+        let (workspace, cx) = open(cx);
+        let root = workspace.read_with(cx, |this, _| this.projects[0].root.clone());
+        std::fs::write(root.join("notes.md"), "- one").unwrap();
+        let outside = folder_for_tests().join("out.log");
+        std::fs::write(&outside, "built").unwrap();
+        let thread = workspace.read_with(cx, |this, _| this.views[&this.active.unwrap()].clone());
+        let mut click = |path: &std::path::Path, line: Option<u32>| {
+            let path = path.to_path_buf();
+            thread.update(cx, |_, cx| {
+                cx.emit(ThreadViewEvent::Read(Found { path, line }));
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |this, _| -> (usize, String, EntityId) {
+                assert!(this.rail_open);
+                let folder = &this.folders[&root];
+                let files = folder.tabs.iter();
+                let files = files.filter(|tab| matches!(tab, RailTab::File { .. }));
+                match &folder.tabs[folder.active] {
+                    RailTab::File { path, view } => (files.count(), path.clone(), view.entity_id()),
+                    other => panic!("{}", other.label()),
+                }
+            })
+        };
+        let notes = root.join("notes.md");
+        let first = click(&notes, None);
+        assert_eq!((first.0, first.1.as_str()), (1, "notes.md"));
+        assert_eq!(click(&notes, None), first, "it's shown again");
+        assert_ne!(click(&notes, Some(1)).2, first.2, "at the line");
+
+        // It changed since: what's shown is the file as it is now.
+        let before = click(&notes, None);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let file = std::fs::File::options().write(true).open(&notes).unwrap();
+        file.set_modified(later).unwrap();
+        let after = click(&notes, None);
+        assert!(after.0 == 1 && after.2 != before.2);
+
+        // One outside the project opens too, by its whole path.
+        let shown = click(&outside, None);
+        assert_eq!((shown.0, shown.1), (2, outside.display().to_string()));
+    }
 }
